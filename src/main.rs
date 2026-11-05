@@ -2,6 +2,7 @@ mod config;
 mod dome_projection;
 mod engine;
 mod gui;
+mod gui_gpui;
 mod logger;
 mod nomad_elrs;
 mod telemetry_osd;
@@ -23,7 +24,8 @@ fn main() -> Result<()> {
     let log_buffer = GuiLogger::init(&cfg.log_file);
 
     log::info!(
-        "=== Démarrage de SteamFrame FPV v0.2 (Fichier journal : {}) ===",
+        "=== Démarrage de SteamFrame FPV v0.2 (Moteur IHM : {}, Fichier journal : {}) ===",
+        cfg.gui_engine,
         cfg.log_file
     );
 
@@ -37,6 +39,11 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_millis(200));
         }
         return Ok(());
+    }
+
+    if cfg.gui_engine.eq_ignore_ascii_case("gpui") {
+        log::info!("Démarrage de l'interface moderne GPU-accélérée (GPUI)...");
+        return gui_gpui::run_gpui_app(cfg, log_buffer);
     }
 
     let native_options = eframe::NativeOptions {

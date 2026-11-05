@@ -84,6 +84,10 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false)]
     pub head_tracking_enabled: bool,
 
+    /// Moteur d'interface graphique : "gpui" (GPU-accéléré moderne Tailwind) ou "egui" (classique)
+    #[arg(long, default_value = "gpui")]
+    pub gui_engine: String,
+
     /// Adresse IP du Backpack Wi-Fi du module RadioMaster Nomad (en mode AP ELRS : 10.0.0.1)
     #[arg(long, default_value = "10.0.0.1")]
     pub nomad_ip: String,
