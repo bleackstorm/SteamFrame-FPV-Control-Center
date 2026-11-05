@@ -36,6 +36,7 @@ pub struct RuntimeMonitor {
     pub preview_width: u32,
     pub preview_height: u32,
     pub preview_frame_seq: u64,
+    #[allow(dead_code)]
     pub manual_override_enabled: bool,
     pub manual_pan_deg: f32,
     pub manual_tilt_deg: f32,
