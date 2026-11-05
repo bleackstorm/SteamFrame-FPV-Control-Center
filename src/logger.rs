@@ -28,6 +28,7 @@ pub struct LogBuffer {
     pub entries: VecDeque<LogEntry>,
     pub error_count: usize,
     pub warn_count: usize,
+    pub revision: u64,
 }
 
 /// Logger centralisé capturant tous les événements et erreurs pour l'interface graphique
@@ -112,6 +113,7 @@ impl Log for GuiLogger {
             lock.entries.pop_front();
         }
         lock.entries.push_back(entry);
+        lock.revision = lock.revision.wrapping_add(1);
     }
 
     fn flush(&self) {}

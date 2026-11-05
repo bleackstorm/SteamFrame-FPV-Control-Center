@@ -95,15 +95,15 @@ impl FpvEngineController {
     }
 
     pub fn request_recenter(&self) {
-        self.recenter_flag.store(true, Ordering::Relaxed);
+        self.recenter_flag.store(true, Ordering::Release);
     }
 
     pub fn is_telemetry_enabled(&self) -> bool {
-        self.telemetry_enabled_flag.load(Ordering::Relaxed)
+        self.telemetry_enabled_flag.load(Ordering::Acquire)
     }
 
     pub fn set_telemetry_enabled(&self, enabled: bool) {
-        let prev = self.telemetry_enabled_flag.swap(enabled, Ordering::Relaxed);
+        let prev = self.telemetry_enabled_flag.swap(enabled, Ordering::AcqRel);
         if prev != enabled {
             log::info!(
                 "[Action Utilisateur] Télémétrie & OSD basculés sur : {}",
@@ -113,11 +113,11 @@ impl FpvEngineController {
     }
 
     pub fn is_head_tracking_enabled(&self) -> bool {
-        self.head_tracking_enabled_flag.load(Ordering::Relaxed)
+        self.head_tracking_enabled_flag.load(Ordering::Acquire)
     }
 
     pub fn set_head_tracking_enabled(&self, enabled: bool) {
-        let prev = self.head_tracking_enabled_flag.swap(enabled, Ordering::Relaxed);
+        let prev = self.head_tracking_enabled_flag.swap(enabled, Ordering::AcqRel);
         if prev != enabled {
             log::info!(
                 "[Action Utilisateur] Suivi de Tête (RadioMaster Nomad) basculé sur : {}",
@@ -127,12 +127,10 @@ impl FpvEngineController {
     }
 
     pub fn stop(&mut self) {
-        if self.is_running() {
-            log::info!("[Moteur FPV] Arrêt des services demandé par l'utilisateur...");
-            self.stop_flag.store(true, Ordering::Relaxed);
-            if let Some(handle) = self.worker_handle.take() {
-                let _ = handle.join();
-            }
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.worker_handle.take() {
+            log::info!("[Moteur FPV] Arrêt et jonction du thread worker...");
+            let _ = handle.join();
         }
         let mut mon = self.monitor.lock();
         mon.usb_video_status = SubsystemStatus::Stopped;
@@ -563,24 +561,32 @@ fn try_run_openxr_session(
             continue;
         }
 
+        let mut new_raw_frame: Option<Vec<u8>> = None;
+        let mut has_video_stream = false;
+
         if let Some(rx) = video_rx {
             let lock = rx.latest_frame();
             let guard = lock.lock();
             if let Some(ref vf) = *guard {
+                has_video_stream = true;
                 if vf.frame_id != last_frame_id {
                     last_frame_id = vf.frame_id;
                     fps_counter += 1;
+                    new_raw_frame = Some(vf.rgba_data.clone());
                 }
-                dome_lut.apply(&vf.rgba_data, &mut composited_rgba);
-            } else {
-                standby_tick = standby_tick.wrapping_add(1);
-                let pattern = UsbVideoReceiver::generate_standby_pattern(
-                    cfg.video_width,
-                    cfg.video_height,
-                    standby_tick,
-                );
-                composited_rgba.copy_from_slice(&pattern);
             }
+        }
+
+        if let Some(raw) = new_raw_frame {
+            dome_lut.apply(&raw, &mut composited_rgba);
+        } else if !has_video_stream {
+            standby_tick = standby_tick.wrapping_add(1);
+            UsbVideoReceiver::render_standby_pattern(
+                cfg.video_width,
+                cfg.video_height,
+                standby_tick,
+                &mut composited_rgba,
+            );
         }
 
         let telem_snapshot = telem_rx_opt
@@ -759,32 +765,32 @@ fn run_desktop_fallback_loop(
             }
         }
 
+        let mut new_raw_frame: Option<Vec<u8>> = None;
+        let mut has_video_stream = false;
+
         if let Some(rx) = video_rx {
             let lock = rx.latest_frame();
             let guard = lock.lock();
             if let Some(ref vf) = *guard {
+                has_video_stream = true;
                 if vf.frame_id != last_frame_id {
                     last_frame_id = vf.frame_id;
                     fps_counter += 1;
+                    new_raw_frame = Some(vf.rgba_data.clone());
                 }
-                dome_lut.apply(&vf.rgba_data, &mut composited_rgba);
-            } else {
-                standby_tick = standby_tick.wrapping_add(1);
-                let pattern = UsbVideoReceiver::generate_standby_pattern(
-                    cfg.video_width,
-                    cfg.video_height,
-                    standby_tick,
-                );
-                composited_rgba.copy_from_slice(&pattern);
             }
-        } else {
+        }
+
+        if let Some(raw) = new_raw_frame {
+            dome_lut.apply(&raw, &mut composited_rgba);
+        } else if !has_video_stream {
             standby_tick = standby_tick.wrapping_add(1);
-            let pattern = UsbVideoReceiver::generate_standby_pattern(
+            UsbVideoReceiver::render_standby_pattern(
                 cfg.video_width,
                 cfg.video_height,
                 standby_tick,
+                &mut composited_rgba,
             );
-            composited_rgba.copy_from_slice(&pattern);
         }
 
         let telem_snapshot = telem_rx_opt
@@ -814,7 +820,12 @@ fn run_desktop_fallback_loop(
                 fps_counter = 0;
                 fps_timer = Instant::now();
             }
-            if current_pose.send_errors > 0 {
+            if current_pose.last_send_ok {
+                mon.nomad_wifi_status = SubsystemStatus::Running(format!(
+                    "ON - Cible {}:{} ({} paquets)",
+                    cfg.nomad_ip, cfg.nomad_port, current_pose.packets_sent
+                ));
+            } else if current_pose.send_errors > 0 {
                 mon.nomad_wifi_status = SubsystemStatus::Error(format!(
                     "Erreur d'envoi UDP vers {}:{} ({} échecs)",
                     cfg.nomad_ip, cfg.nomad_port, current_pose.send_errors
