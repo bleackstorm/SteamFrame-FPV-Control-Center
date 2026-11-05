@@ -1,6 +1,6 @@
 use crate::config::AppConfig;
 use crate::engine::{FpvEngineController, SubsystemStatus};
-use crate::logger::LogBuffer;
+use crate::logger::{LogBuffer, LogFilter};
 use crate::nomad_elrs::NomadHeadTracker;
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
 use log::Level;
@@ -9,12 +9,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LogFilter {
-    All,
-    WarningsAndErrors,
-    ErrorsOnly,
-}
 
 pub struct SteamFrameGuiApp {
     cfg: AppConfig,
