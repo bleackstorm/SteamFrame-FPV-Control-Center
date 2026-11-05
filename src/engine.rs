@@ -70,16 +70,18 @@ pub struct FpvEngineController {
     stop_flag: Arc<AtomicBool>,
     recenter_flag: Arc<AtomicBool>,
     telemetry_enabled_flag: Arc<AtomicBool>,
+    head_tracking_enabled_flag: Arc<AtomicBool>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
 impl FpvEngineController {
-    pub fn new(initial_telemetry_enabled: bool) -> Self {
+    pub fn new(initial_telemetry_enabled: bool, initial_head_tracking_enabled: bool) -> Self {
         Self {
             monitor: Arc::new(Mutex::new(RuntimeMonitor::default())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             recenter_flag: Arc::new(AtomicBool::new(false)),
             telemetry_enabled_flag: Arc::new(AtomicBool::new(initial_telemetry_enabled)),
+            head_tracking_enabled_flag: Arc::new(AtomicBool::new(initial_head_tracking_enabled)),
             worker_handle: None,
         }
     }
@@ -109,6 +111,20 @@ impl FpvEngineController {
         }
     }
 
+    pub fn is_head_tracking_enabled(&self) -> bool {
+        self.head_tracking_enabled_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_head_tracking_enabled(&self, enabled: bool) {
+        let prev = self.head_tracking_enabled_flag.swap(enabled, Ordering::Relaxed);
+        if prev != enabled {
+            log::info!(
+                "[Action Utilisateur] Suivi de Tête (RadioMaster Nomad) basculé sur : {}",
+                if enabled { "ON (Activé)" } else { "OFF (Désactivé)" }
+            );
+        }
+    }
+
     pub fn stop(&mut self) {
         if self.is_running() {
             log::info!("[Moteur FPV] Arrêt des services demandé par l'utilisateur...");
@@ -120,7 +136,11 @@ impl FpvEngineController {
         let mut mon = self.monitor.lock();
         mon.usb_video_status = SubsystemStatus::Stopped;
         mon.openxr_status = SubsystemStatus::Stopped;
-        mon.nomad_wifi_status = SubsystemStatus::Stopped;
+        mon.nomad_wifi_status = if self.is_head_tracking_enabled() {
+            SubsystemStatus::Stopped
+        } else {
+            SubsystemStatus::Disabled
+        };
         mon.telemetry_status = if self.is_telemetry_enabled() {
             SubsystemStatus::Stopped
         } else {
@@ -135,12 +155,18 @@ impl FpvEngineController {
         self.recenter_flag.store(false, Ordering::Relaxed);
         self.telemetry_enabled_flag
             .store(cfg.telemetry_enabled, Ordering::Relaxed);
+        self.head_tracking_enabled_flag
+            .store(cfg.head_tracking_enabled, Ordering::Relaxed);
 
         {
             let mut mon = self.monitor.lock();
             mon.usb_video_status = SubsystemStatus::Starting;
             mon.openxr_status = SubsystemStatus::Starting;
-            mon.nomad_wifi_status = SubsystemStatus::Starting;
+            mon.nomad_wifi_status = if cfg.head_tracking_enabled {
+                SubsystemStatus::Starting
+            } else {
+                SubsystemStatus::Disabled
+            };
             mon.telemetry_status = if cfg.telemetry_enabled {
                 SubsystemStatus::Starting
             } else {
@@ -152,6 +178,7 @@ impl FpvEngineController {
         let stop_clone = Arc::clone(&self.stop_flag);
         let recenter_clone = Arc::clone(&self.recenter_flag);
         let telem_flag_clone = Arc::clone(&self.telemetry_enabled_flag);
+        let ht_flag_clone = Arc::clone(&self.head_tracking_enabled_flag);
 
         let handle = thread::Builder::new()
             .name("fpv-engine-worker".into())
@@ -162,6 +189,7 @@ impl FpvEngineController {
                     stop_clone,
                     recenter_clone,
                     telem_flag_clone,
+                    ht_flag_clone,
                 );
             })
             .expect("Impossible de créer le thread fpv-engine-worker");
@@ -206,12 +234,49 @@ fn sync_telemetry_receiver(
     }
 }
 
+fn sync_head_tracker(
+    cfg: &AppConfig,
+    ht_enabled: bool,
+    head_tracker_opt: &mut Option<NomadHeadTracker>,
+    monitor: &Arc<Mutex<RuntimeMonitor>>,
+) {
+    if ht_enabled && head_tracker_opt.is_none() {
+        let use_crsf = cfg.ht_protocol.eq_ignore_ascii_case("crsf");
+        match NomadHeadTracker::new(
+            &cfg.nomad_ip,
+            cfg.nomad_port,
+            cfg.max_pan_deg,
+            cfg.max_tilt_deg,
+            cfg.max_roll_deg,
+            use_crsf,
+        ) {
+            Ok(ht) => {
+                monitor.lock().nomad_wifi_status = SubsystemStatus::Running(format!(
+                    "ON - Cible {}:{} ({})",
+                    cfg.nomad_ip,
+                    cfg.nomad_port,
+                    if use_crsf { "CRSF" } else { "MSPv2 0x0383" }
+                ));
+                *head_tracker_opt = Some(ht);
+            }
+            Err(e) => {
+                log::error!("[Wi-Fi Nomad] Erreur initialisation RadioMaster Nomad : {}", e);
+                monitor.lock().nomad_wifi_status = SubsystemStatus::Error(format!("{}", e));
+            }
+        }
+    } else if !ht_enabled && head_tracker_opt.is_some() {
+        *head_tracker_opt = None;
+        monitor.lock().nomad_wifi_status = SubsystemStatus::Disabled;
+    }
+}
+
 fn run_engine_worker(
     cfg: AppConfig,
     monitor: Arc<Mutex<RuntimeMonitor>>,
     stop_flag: Arc<AtomicBool>,
     recenter_flag: Arc<AtomicBool>,
     telem_enabled_flag: Arc<AtomicBool>,
+    ht_enabled_flag: Arc<AtomicBool>,
 ) {
     log::info!(
         "[Moteur FPV] Initialisation (VRX Radxa Zero 3W + 8812EU, Canal {}, Profil {}, Mode USB={})...",
@@ -262,31 +327,14 @@ fn run_engine_worker(
         &monitor,
     );
 
-    // 3. Démarrage Émetteur Wi-Fi RadioMaster Nomad
-    let use_crsf = cfg.ht_protocol.eq_ignore_ascii_case("crsf");
-    let mut head_tracker_opt = match NomadHeadTracker::new(
-        &cfg.nomad_ip,
-        cfg.nomad_port,
-        cfg.max_pan_deg,
-        cfg.max_tilt_deg,
-        cfg.max_roll_deg,
-        use_crsf,
-    ) {
-        Ok(ht) => {
-            monitor.lock().nomad_wifi_status = SubsystemStatus::Running(format!(
-                "Cible {}:{} ({})",
-                cfg.nomad_ip,
-                cfg.nomad_port,
-                if use_crsf { "CRSF" } else { "MSPv2 0x0383" }
-            ));
-            Some(ht)
-        }
-        Err(e) => {
-            log::error!("[Moteur FPV] Erreur initialisation RadioMaster Nomad : {}", e);
-            monitor.lock().nomad_wifi_status = SubsystemStatus::Error(format!("{}", e));
-            None
-        }
-    };
+    // 3. Démarrage optionnel Émetteur Wi-Fi RadioMaster Nomad (Head-Tracking)
+    let mut head_tracker_opt: Option<NomadHeadTracker> = None;
+    sync_head_tracker(
+        &cfg,
+        ht_enabled_flag.load(Ordering::Relaxed),
+        &mut head_tracker_opt,
+        &monitor,
+    );
 
     // 4. Tentative d'initialisation OpenXR sur le Steam Frame
     if let Err(xr_err) = try_run_openxr_session(
@@ -295,9 +343,10 @@ fn run_engine_worker(
         &stop_flag,
         &recenter_flag,
         &telem_enabled_flag,
+        &ht_enabled_flag,
         video_rx_opt.as_ref(),
         &mut telem_rx_opt,
-        head_tracker_opt.as_mut(),
+        &mut head_tracker_opt,
     ) {
         log::warn!(
             "[OpenXR] Session VR indisponible ({}). Bascule automatique en mode Monitoring Bureau / Simulation.",
@@ -312,9 +361,10 @@ fn run_engine_worker(
             &stop_flag,
             &recenter_flag,
             &telem_enabled_flag,
+            &ht_enabled_flag,
             video_rx_opt.as_ref(),
             &mut telem_rx_opt,
-            head_tracker_opt.as_mut(),
+            &mut head_tracker_opt,
         );
     }
 
@@ -328,9 +378,10 @@ fn try_run_openxr_session(
     stop_flag: &Arc<AtomicBool>,
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
+    ht_enabled_flag: &Arc<AtomicBool>,
     video_rx: Option<&UsbVideoReceiver>,
     telem_rx_opt: &mut Option<TelemetryReceiver>,
-    mut head_tracker: Option<&mut NomadHeadTracker>,
+    head_tracker_opt: &mut Option<NomadHeadTracker>,
 ) -> Result<()> {
     let entry = unsafe {
         xr::Entry::load().context("libopenxr_loader.so introuvable sur ce système (normal sur PC sans SteamVR)")?
@@ -440,6 +491,9 @@ fn try_run_openxr_session(
         let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
         sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
 
+        let ht_on = ht_enabled_flag.load(Ordering::Relaxed);
+        sync_head_tracker(cfg, ht_on, head_tracker_opt, monitor);
+
         while let Some(event) = instance.poll_event(&mut event_storage)? {
             use xr::Event::*;
             match event {
@@ -488,7 +542,7 @@ fn try_run_openxr_session(
             let q = location.pose.orientation;
             let quat = Quat::from_xyzw(q.x, q.y, q.z, q.w);
 
-            if let Some(ht) = head_tracker.as_deref_mut() {
+            if let Some(ref mut ht) = head_tracker_opt {
                 if first_pose || recenter_flag.swap(false, Ordering::Relaxed) {
                     ht.recenter(quat);
                     first_pose = false;
@@ -650,9 +704,10 @@ fn run_desktop_fallback_loop(
     stop_flag: &Arc<AtomicBool>,
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
+    ht_enabled_flag: &Arc<AtomicBool>,
     video_rx: Option<&UsbVideoReceiver>,
     telem_rx_opt: &mut Option<TelemetryReceiver>,
-    mut head_tracker: Option<&mut NomadHeadTracker>,
+    head_tracker_opt: &mut Option<NomadHeadTracker>,
 ) {
     let proj_mode = ProjectionMode::from_str(&cfg.projection_mode);
     let dome_lut = DomeWarpLut::new(
@@ -674,13 +729,16 @@ fn run_desktop_fallback_loop(
         let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
         sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
 
+        let ht_on = ht_enabled_flag.load(Ordering::Relaxed);
+        sync_head_tracker(cfg, ht_on, head_tracker_opt, monitor);
+
         let (manual_pan, manual_tilt, manual_roll) = {
             let mut mon = monitor.lock();
             if recenter_flag.swap(false, Ordering::Relaxed) {
                 mon.manual_pan_deg = 0.0;
                 mon.manual_tilt_deg = 0.0;
                 mon.manual_roll_deg = 0.0;
-                if let Some(ht) = head_tracker.as_deref_mut() {
+                if let Some(ref mut ht) = head_tracker_opt {
                     ht.recenter(Quat::IDENTITY);
                 }
             }
@@ -688,7 +746,7 @@ fn run_desktop_fallback_loop(
         };
 
         let mut current_pose = HeadPoseSample::default();
-        if let Some(ht) = head_tracker.as_deref_mut() {
+        if let Some(ref mut ht) = head_tracker_opt {
             let sim_quat = Quat::from_euler(
                 EulerRot::YXZ,
                 (-manual_pan).to_radians(),

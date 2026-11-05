@@ -29,7 +29,7 @@ fn main() -> Result<()> {
 
     if cfg.no_gui {
         log::info!("Mode ligne de commande (--no-gui) activé.");
-        let mut engine = FpvEngineController::new(cfg.telemetry_enabled);
+        let mut engine = FpvEngineController::new(cfg.telemetry_enabled, cfg.head_tracking_enabled);
         engine.start(cfg);
 
         let running = Arc::new(AtomicBool::new(true));

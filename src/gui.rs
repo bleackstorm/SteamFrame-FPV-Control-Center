@@ -34,7 +34,7 @@ impl SteamFrameGuiApp {
     ) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
-        let mut engine = FpvEngineController::new(cfg.telemetry_enabled);
+        let mut engine = FpvEngineController::new(cfg.telemetry_enabled, cfg.head_tracking_enabled);
         engine.start(cfg.clone());
 
         Self {
@@ -53,7 +53,7 @@ impl SteamFrameGuiApp {
             SubsystemStatus::Stopped => (Color32::from_rgb(130, 130, 140), "Arrêté".to_string()),
             SubsystemStatus::Disabled => (
                 Color32::from_rgb(110, 115, 125),
-                "OFF (Désactivée)".to_string(),
+                "OFF (Désactivé)".to_string(),
             ),
             SubsystemStatus::Starting => (
                 Color32::from_rgb(255, 200, 60),
@@ -285,6 +285,24 @@ impl eframe::App for SteamFrameGuiApp {
                     }
 
                     ui.separator();
+
+                    let ht_btn_label = if self.cfg.head_tracking_enabled {
+                        RichText::new("🎯 Suivi Tête : ON")
+                            .color(Color32::from_rgb(70, 245, 130))
+                            .strong()
+                    } else {
+                        RichText::new("🎯 Suivi Tête : OFF")
+                            .color(Color32::from_rgb(180, 180, 190))
+                    };
+
+                    if ui
+                        .button(ht_btn_label)
+                        .on_hover_text("Activer ou désactiver à chaud le suivi de tête et l'envoi UDP vers le RadioMaster Nomad")
+                        .clicked()
+                    {
+                        self.cfg.head_tracking_enabled = !self.cfg.head_tracking_enabled;
+                        self.engine.set_head_tracking_enabled(self.cfg.head_tracking_enabled);
+                    }
 
                     let telem_btn_label = if self.cfg.telemetry_enabled {
                         RichText::new("📶 Télémétrie & OSD : ON")
@@ -639,10 +657,27 @@ impl eframe::App for SteamFrameGuiApp {
 
                     // --- Section 2 : Wi-Fi RadioMaster Nomad (ELRS Backpack) ---
                     egui::CollapsingHeader::new(
-                        RichText::new("📡 2. Wi-Fi RadioMaster Nomad (ELRS)").strong(),
+                        RichText::new("📡 2. Wi-Fi RadioMaster Nomad (Suivi de Tête)").strong(),
                     )
                     .default_open(true)
                     .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Suivi de Tête Nomad :").strong());
+                            let btn_text = if self.cfg.head_tracking_enabled {
+                                RichText::new("🟢 ON (Activé)")
+                                    .color(Color32::from_rgb(80, 240, 120))
+                                    .strong()
+                            } else {
+                                RichText::new("⚪ OFF (Désactivé)")
+                                    .color(Color32::from_rgb(170, 170, 180))
+                            };
+                            if ui.button(btn_text).clicked() {
+                                self.cfg.head_tracking_enabled = !self.cfg.head_tracking_enabled;
+                                self.engine.set_head_tracking_enabled(self.cfg.head_tracking_enabled);
+                            }
+                        });
+                        ui.add_space(4.0);
+
                         egui::Grid::new("nomad_cfg_grid")
                             .num_columns(2)
                             .spacing([8.0, 6.0])
@@ -811,41 +846,60 @@ impl eframe::App for SteamFrameGuiApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.columns(2, |cols| {
                     egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
-                        ui.label(
-                            RichText::new("🎯 Suivi de Tête -> RadioMaster Nomad (172..1811 CRSF)")
-                                .strong(),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("🎯 Suivi de Tête -> RadioMaster Nomad")
+                                    .strong(),
+                            );
+                            let status_text = if self.cfg.head_tracking_enabled {
+                                RichText::new("[ON]")
+                                    .color(Color32::from_rgb(80, 240, 120))
+                                    .strong()
+                            } else {
+                                RichText::new("[OFF]")
+                                    .color(Color32::from_rgb(170, 170, 180))
+                            };
+                            ui.label(status_text);
+                        });
                         ui.add_space(4.0);
 
-                        let pan_norm = (pose.pan_crsf as f32 - 172.0) / (1811.0 - 172.0);
-                        ui.add(
-                            egui::ProgressBar::new(pan_norm.clamp(0.0, 1.0)).text(format!(
-                                "PAN (Lacet) : {:+5.1}°  |  CRSF = {}",
-                                pose.pan_deg, pose.pan_crsf
-                            )),
-                        );
+                        if self.cfg.head_tracking_enabled {
+                            let pan_norm = (pose.pan_crsf as f32 - 172.0) / (1811.0 - 172.0);
+                            ui.add(
+                                egui::ProgressBar::new(pan_norm.clamp(0.0, 1.0)).text(format!(
+                                    "PAN (Lacet) : {:+5.1}°  |  CRSF = {}",
+                                    pose.pan_deg, pose.pan_crsf
+                                )),
+                            );
 
-                        let tilt_norm = (pose.tilt_crsf as f32 - 172.0) / (1811.0 - 172.0);
-                        ui.add(
-                            egui::ProgressBar::new(tilt_norm.clamp(0.0, 1.0)).text(format!(
-                                "TILT (Tangage) : {:+5.1}°  |  CRSF = {}",
-                                pose.tilt_deg, pose.tilt_crsf
-                            )),
-                        );
+                            let tilt_norm = (pose.tilt_crsf as f32 - 172.0) / (1811.0 - 172.0);
+                            ui.add(
+                                egui::ProgressBar::new(tilt_norm.clamp(0.0, 1.0)).text(format!(
+                                    "TILT (Tangage) : {:+5.1}°  |  CRSF = {}",
+                                    pose.tilt_deg, pose.tilt_crsf
+                                )),
+                            );
 
-                        let roll_norm = (pose.roll_crsf as f32 - 172.0) / (1811.0 - 172.0);
-                        ui.add(
-                            egui::ProgressBar::new(roll_norm.clamp(0.0, 1.0)).text(format!(
-                                "ROLL (Roulis) : {:+5.1}°  |  CRSF = {}",
-                                pose.roll_deg, pose.roll_crsf
-                            )),
-                        );
+                            let roll_norm = (pose.roll_crsf as f32 - 172.0) / (1811.0 - 172.0);
+                            ui.add(
+                                egui::ProgressBar::new(roll_norm.clamp(0.0, 1.0)).text(format!(
+                                    "ROLL (Roulis) : {:+5.1}°  |  CRSF = {}",
+                                    pose.roll_deg, pose.roll_crsf
+                                )),
+                            );
 
-                        ui.add_space(4.0);
-                        ui.label(format!(
-                            "Paquets Wi-Fi UDP envoyés : {}   |   Erreurs d'envoi : {}",
-                            pose.packets_sent, pose.send_errors
-                        ));
+                            ui.add_space(4.0);
+                            ui.label(format!(
+                                "Paquets Wi-Fi UDP envoyés : {}   |   Erreurs d'envoi : {}",
+                                pose.packets_sent, pose.send_errors
+                            ));
+                        } else {
+                            ui.colored_label(
+                                Color32::GRAY,
+                                "Suivi de tête désactivé (OFF). Cliquez sur « 🎯 Suivi Tête : OFF » pour l'activer.",
+                            );
+                            ui.add_space(4.0);
+                        }
 
                         ui.collapsing("🕹 Simuler les mouvements de tête (Test Bureau)", |ui| {
                             let mut mon = self.engine.monitor.lock();
