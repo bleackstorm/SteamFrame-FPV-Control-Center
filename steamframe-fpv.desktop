@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=SteamFrame FPV
+GenericName=Station FPV & Centre de contrôle
+Comment=Streaming vidéo ultra-faible latence et contrôle FPV pour Radxa Zero 3W et RadioMaster Nomad
+Exec=/home/bleack/projects/steamframe_fpv/launch.sh
+Path=/home/bleack/projects/steamframe_fpv
+Icon=/home/bleack/projects/steamframe_fpv/assets/icon.png
+Terminal=false
+Categories=Video;AudioVideo;Utility;
+StartupNotify=true
+StartupWMClass=steamframe-fpv
