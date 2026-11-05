@@ -1,0 +1,571 @@
+use anyhow::Result;
+use parking_lot::Mutex;
+use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// État télémétrique temps réel fusionnant MAVLink (OpenIPC / FC) et CRSF (ELRS Nomad)
+#[derive(Debug, Clone)]
+pub struct TelemetryState {
+    pub battery_voltage_v: f32,
+    pub battery_current_a: f32,
+    pub battery_remaining_pct: i8,
+    pub drone_roll_rad: f32,
+    pub drone_pitch_rad: f32,
+    pub drone_heading_deg: f32,
+    pub altitude_m: f32,
+    pub groundspeed_ms: f32,
+    pub climb_ms: f32,
+    pub throttle_pct: u16,
+    pub link_quality_pct: u8,
+    pub rssi_dbm: i8,
+    pub packets_received: u64,
+    pub last_update: Option<Instant>,
+}
+
+impl Default for TelemetryState {
+    fn default() -> Self {
+        Self {
+            battery_voltage_v: 0.0,
+            battery_current_a: 0.0,
+            battery_remaining_pct: -1,
+            drone_roll_rad: 0.0,
+            drone_pitch_rad: 0.0,
+            drone_heading_deg: 0.0,
+            altitude_m: 0.0,
+            groundspeed_ms: 0.0,
+            climb_ms: 0.0,
+            throttle_pct: 0,
+            link_quality_pct: 100,
+            rssi_dbm: -50,
+            packets_received: 0,
+            last_update: None,
+        }
+    }
+}
+
+/// Récepteur UDP non-bloquant décodant les trames MAVLink v1/v2 (OpenIPC) et CRSF (ELRS)
+pub struct TelemetryReceiver {
+    state: Arc<Mutex<TelemetryState>>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl TelemetryReceiver {
+    pub fn start(bind_ip: &str, port: u16) -> Result<Self> {
+        let addr = format!("{}:{}", bind_ip, port);
+        let socket = UdpSocket::bind(&addr).map_err(|e| {
+            log::error!(
+                "[Télémétrie OSD] Impossible d'écouter sur UDP {} (port déjà utilisé ou IP invalide) : {}",
+                addr,
+                e
+            );
+            e
+        })?;
+        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+        log::info!(
+            "[Télémétrie OSD] Récepteur MAVLink / CRSF en écoute sur UDP {}",
+            addr
+        );
+
+        let state = Arc::new(Mutex::new(TelemetryState::default()));
+        let state_clone = Arc::clone(&state);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+
+        thread::Builder::new()
+            .name("telemetry-udp-rx".into())
+            .spawn(move || {
+                let mut buf = [0u8; 1024];
+                while !stop_clone.load(Ordering::Relaxed) {
+                    if let Ok((len, _src)) = socket.recv_from(&mut buf) {
+                        Self::parse_datagram(&buf[..len], &state_clone);
+                    }
+                }
+                log::info!("[Télémétrie OSD] Thread d'écoute UDP arrêté.");
+            })?;
+
+        Ok(Self { state, stop_flag })
+    }
+
+    pub fn state(&self) -> Arc<Mutex<TelemetryState>> {
+        Arc::clone(&self.state)
+    }
+
+    pub fn parse_datagram(data: &[u8], state: &Arc<Mutex<TelemetryState>>) {
+        let mut i = 0;
+        while i < data.len() {
+            match data[i] {
+                0xFE if i + 8 <= data.len() => {
+                    let payload_len = data[i + 1] as usize;
+                    let total_len = 6 + payload_len + 2;
+                    if i + total_len <= data.len() {
+                        let msg_id = data[i + 5] as u32;
+                        let payload = &data[i + 6..i + 6 + payload_len];
+                        Self::handle_mavlink_payload(msg_id, payload, state);
+                        i += total_len;
+                        continue;
+                    }
+                }
+                0xFD if i + 12 <= data.len() => {
+                    let payload_len = data[i + 1] as usize;
+                    let incompat_flags = data[i + 2];
+                    let sig_len = if (incompat_flags & 0x01) != 0 { 13 } else { 0 };
+                    let total_len = 10 + payload_len + 2 + sig_len;
+                    if i + total_len <= data.len() {
+                        let msg_id = (data[i + 7] as u32)
+                            | ((data[i + 8] as u32) << 8)
+                            | ((data[i + 9] as u32) << 16);
+                        let payload = &data[i + 10..i + 10 + payload_len];
+                        Self::handle_mavlink_payload(msg_id, payload, state);
+                        i += total_len;
+                        continue;
+                    }
+                }
+                0xC8 | 0xEA | 0xEE if i + 4 <= data.len() => {
+                    let frame_len = data[i + 1] as usize;
+                    if frame_len >= 2 && frame_len <= 62 && i + 2 + frame_len <= data.len() {
+                        let frame_type = data[i + 2];
+                        let payload = &data[i + 3..i + 2 + frame_len - 1];
+                        Self::handle_crsf_payload(frame_type, payload, state);
+                        i += 2 + frame_len;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn handle_mavlink_payload(msg_id: u32, payload: &[u8], state: &Arc<Mutex<TelemetryState>>) {
+        let mut st = state.lock();
+        st.packets_received = st.packets_received.wrapping_add(1);
+        st.last_update = Some(Instant::now());
+
+        match msg_id {
+            1 if payload.len() >= 31 => {
+                let voltage_mv = u16::from_le_bytes([payload[14], payload[15]]);
+                let current_ca = i16::from_le_bytes([payload[16], payload[17]]);
+                let remaining = payload[30] as i8;
+                if voltage_mv != u16::MAX {
+                    st.battery_voltage_v = voltage_mv as f32 / 1000.0;
+                }
+                if current_ca != -1 {
+                    st.battery_current_a = current_ca as f32 / 100.0;
+                }
+                st.battery_remaining_pct = remaining;
+            }
+            30 if payload.len() >= 16 => {
+                st.drone_roll_rad = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                st.drone_pitch_rad = f32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                let yaw_rad = f32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
+                st.drone_heading_deg = yaw_rad.to_degrees().rem_euclid(360.0);
+            }
+            74 if payload.len() >= 20 => {
+                st.groundspeed_ms = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                st.altitude_m = f32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                st.climb_ms = f32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
+                let heading = i16::from_le_bytes([payload[16], payload[17]]);
+                st.throttle_pct = u16::from_le_bytes([payload[18], payload[19]]);
+                if (0..=360).contains(&heading) {
+                    st.drone_heading_deg = heading as f32;
+                }
+            }
+            109 if payload.len() >= 9 => {
+                let rssi = payload[4];
+                st.link_quality_pct = rssi.min(100);
+                st.rssi_dbm = (payload[5] as i8).min(-10);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_crsf_payload(frame_type: u8, payload: &[u8], state: &Arc<Mutex<TelemetryState>>) {
+        let mut st = state.lock();
+        st.packets_received = st.packets_received.wrapping_add(1);
+        st.last_update = Some(Instant::now());
+
+        match frame_type {
+            0x08 if payload.len() >= 8 => {
+                let mv_div_100 = u16::from_be_bytes([payload[0], payload[1]]);
+                let ma_div_100 = u16::from_be_bytes([payload[2], payload[3]]);
+                st.battery_voltage_v = mv_div_100 as f32 / 10.0;
+                st.battery_current_a = ma_div_100 as f32 / 10.0;
+                st.battery_remaining_pct = payload[7] as i8;
+            }
+            0x14 if payload.len() >= 10 => {
+                let uplink_rssi_1 = payload[0] as i8;
+                let uplink_lq = payload[2];
+                st.rssi_dbm = -uplink_rssi_1.abs();
+                st.link_quality_pct = uplink_lq;
+            }
+            0x1E if payload.len() >= 6 => {
+                let pitch_10000 = i16::from_be_bytes([payload[0], payload[1]]);
+                let roll_10000 = i16::from_be_bytes([payload[2], payload[3]]);
+                let yaw_10000 = i16::from_be_bytes([payload[4], payload[5]]);
+                st.drone_pitch_rad = pitch_10000 as f32 / 10000.0;
+                st.drone_roll_rad = roll_10000 as f32 / 10000.0;
+                st.drone_heading_deg = (yaw_10000 as f32 / 10000.0).to_degrees().rem_euclid(360.0);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for TelemetryReceiver {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Moteur d'incrustation graphique OSD (HUD vectoriel + police bitmap 5x7 avec contour)
+pub struct OsdOverlay;
+
+impl OsdOverlay {
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        telem: &TelemetryState,
+        head_pan_deg: f32,
+        head_tilt_deg: f32,
+        head_roll_deg: f32,
+        max_pan_deg: f32,
+        max_tilt_deg: f32,
+        projection_label: &str,
+    ) {
+        let scale = (height / 360).max(2);
+
+        let bat_color = if telem.battery_voltage_v > 0.1 && telem.battery_voltage_v < 14.0 {
+            [255, 65, 65, 255]
+        } else {
+            [90, 255, 130, 255]
+        };
+
+        let bat_text = if telem.battery_remaining_pct >= 0 {
+            format!(
+                "BAT {:4.1}V  {:4.1}A  {:3}%",
+                telem.battery_voltage_v, telem.battery_current_a, telem.battery_remaining_pct
+            )
+        } else {
+            format!(
+                "BAT {:4.1}V  {:4.1}A",
+                telem.battery_voltage_v, telem.battery_current_a
+            )
+        };
+        Self::draw_text(rgba, width, height, 32, 28, &bat_text, scale, bat_color);
+
+        let lq_color = if telem.link_quality_pct < 70 {
+            [255, 180, 40, 255]
+        } else {
+            [100, 225, 255, 255]
+        };
+        let link_text = format!("LQ {:3}%  RSSI {:3}DBM", telem.link_quality_pct, telem.rssi_dbm);
+        let right_x = width.saturating_sub((link_text.len() as u32) * 6 * scale + 32) as i32;
+        Self::draw_text(rgba, width, height, right_x, 28, &link_text, scale, lq_color);
+
+        Self::draw_gimbal_radar(
+            rgba,
+            width,
+            height,
+            head_pan_deg,
+            head_tilt_deg,
+            max_pan_deg,
+            max_tilt_deg,
+            scale,
+        );
+        let ht_text = format!(
+            "HT PAN {:+4.0}  TILT {:+4.0}  ROLL {:+4.0}",
+            head_pan_deg, head_tilt_deg, head_roll_deg
+        );
+        let ht_x = (width as i32 / 2) - ((ht_text.len() as i32 * 6 * scale as i32) / 2);
+        Self::draw_text(
+            rgba,
+            width,
+            height,
+            ht_x,
+            28 + 46 * scale as i32 / 2,
+            &ht_text,
+            scale,
+            [230, 240, 255, 255],
+        );
+
+        Self::draw_artificial_horizon(
+            rgba,
+            width,
+            height,
+            telem.drone_roll_rad,
+            telem.drone_pitch_rad,
+        );
+
+        let bottom_y = height.saturating_sub(28 + 8 * scale) as i32;
+        let spd_kmh = telem.groundspeed_ms * 3.6;
+        let left_bottom_text = format!("SPD {:4.1}KM/H   THR {:3}%", spd_kmh, telem.throttle_pct);
+        Self::draw_text(
+            rgba,
+            width,
+            height,
+            32,
+            bottom_y,
+            &left_bottom_text,
+            scale,
+            [240, 240, 240, 255],
+        );
+
+        let right_bottom_text = format!(
+            "ALT {:5.1}M  VSI {:+4.1}M/S  [{}]",
+            telem.altitude_m, telem.climb_ms, projection_label
+        );
+        let rb_x = width.saturating_sub((right_bottom_text.len() as u32) * 6 * scale + 32) as i32;
+        Self::draw_text(
+            rgba,
+            width,
+            height,
+            rb_x,
+            bottom_y,
+            &right_bottom_text,
+            scale,
+            [240, 240, 240, 255],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_gimbal_radar(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        pan_deg: f32,
+        tilt_deg: f32,
+        max_pan: f32,
+        max_tilt: f32,
+        scale: u32,
+    ) {
+        let box_w = (44 * scale) as i32;
+        let box_h = (24 * scale) as i32;
+        let cx = width as i32 / 2;
+        let cy = 22 + box_h / 2;
+
+        Self::draw_rect_outline(
+            rgba,
+            width,
+            height,
+            cx - box_w / 2,
+            cy - box_h / 2,
+            box_w,
+            box_h,
+            [160, 190, 220, 220],
+        );
+
+        Self::draw_line(
+            rgba,
+            width,
+            height,
+            cx - 4,
+            cy,
+            cx + 4,
+            cy,
+            [100, 120, 140, 200],
+        );
+        Self::draw_line(
+            rgba,
+            width,
+            height,
+            cx,
+            cy - 4,
+            cx,
+            cy + 4,
+            [100, 120, 140, 200],
+        );
+
+        let norm_x = (pan_deg / max_pan.max(1.0)).clamp(-1.0, 1.0);
+        let norm_y = (-tilt_deg / max_tilt.max(1.0)).clamp(-1.0, 1.0);
+        let dot_x = cx + (norm_x * (box_w as f32 * 0.44)) as i32;
+        let dot_y = cy + (norm_y * (box_h as f32 * 0.42)) as i32;
+
+        let r = (2 * scale as i32).max(3);
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx * dx + dy * dy <= r * r {
+                    Self::put_pixel(rgba, width, height, dot_x + dx, dot_y + dy, [0, 255, 180, 255]);
+                }
+            }
+        }
+    }
+
+    fn draw_artificial_horizon(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        roll_rad: f32,
+        pitch_rad: f32,
+    ) {
+        let cx = width as i32 / 2;
+        let cy = height as i32 / 2;
+        let pitch_offset = (pitch_rad.to_degrees() * (height as f32 / 70.0)) as i32;
+
+        let cos_r = (-roll_rad).cos();
+        let sin_r = (-roll_rad).sin();
+        let half_span = (width as f32 * 0.14) as i32;
+        let gap = (width as f32 * 0.03) as i32;
+
+        for &(r0, r1) in &[(-half_span, -gap), (gap, half_span)] {
+            let x0 = cx + (r0 as f32 * cos_r) as i32;
+            let y0 = cy + pitch_offset + (r0 as f32 * sin_r) as i32;
+            let x1 = cx + (r1 as f32 * cos_r) as i32;
+            let y1 = cy + pitch_offset + (r1 as f32 * sin_r) as i32;
+            Self::draw_line(rgba, width, height, x0, y0, x1, y1, [0, 255, 160, 220]);
+            Self::draw_line(rgba, width, height, x0, y0 + 1, x1, y1 + 1, [0, 80, 50, 200]);
+        }
+    }
+
+    fn draw_rect_outline(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: [u8; 4],
+    ) {
+        Self::draw_line(rgba, width, height, x, y, x + w, y, color);
+        Self::draw_line(rgba, width, height, x, y + h, x + w, y + h, color);
+        Self::draw_line(rgba, width, height, x, y, x, y + h, color);
+        Self::draw_line(rgba, width, height, x + w, y, x + w, y + h, color);
+    }
+
+    fn draw_line(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        mut x0: i32,
+        mut y0: i32,
+        x1: i32,
+        y1: i32,
+        color: [u8; 4],
+    ) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+
+        loop {
+            Self::put_pixel(rgba, width, height, x0, y0, color);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    #[inline]
+    fn put_pixel(rgba: &mut [u8], width: u32, height: u32, x: i32, y: i32, color: [u8; 4]) {
+        if x >= 0 && y >= 0 && (x as u32) < width && (y as u32) < height {
+            let idx = ((y as u32 * width + x as u32) * 4) as usize;
+            if idx + 3 < rgba.len() {
+                rgba[idx] = color[0];
+                rgba[idx + 1] = color[1];
+                rgba[idx + 2] = color[2];
+                rgba[idx + 3] = color[3];
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        text: &str,
+        scale: u32,
+        color: [u8; 4],
+    ) {
+        let s = scale.max(1) as i32;
+        for (i, ch) in text.chars().enumerate() {
+            let glyph = Self::glyph_5x7(ch);
+            let gx = x + (i as i32) * 6 * s;
+            for (row_idx, &row_bits) in glyph.iter().enumerate() {
+                for col_idx in 0..5 {
+                    if (row_bits & (1 << (4 - col_idx))) != 0 {
+                        let px = gx + col_idx * s;
+                        let py = y + (row_idx as i32) * s;
+                        for sy in 0..s {
+                            for sx in 0..s {
+                                Self::put_pixel(
+                                    rgba,
+                                    width,
+                                    height,
+                                    px + sx + 2,
+                                    py + sy + 2,
+                                    [0, 0, 0, 220],
+                                );
+                                Self::put_pixel(rgba, width, height, px + sx, py + sy, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn glyph_5x7(c: char) -> [u8; 7] {
+        match c.to_ascii_uppercase() {
+            '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+            '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+            '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+            '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+            '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+            '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+            '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+            '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+            '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+            'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+            'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+            'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+            'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+            'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+            'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+            'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+            'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+            'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+            'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+            'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+            'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+            'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+            'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+            'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+            'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+            'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+            'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+            '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+            ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+            '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+            '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+            '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+            '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+            '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+            ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+            _ => [0b00000; 7],
+        }
+    }
+}

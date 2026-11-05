@@ -1,0 +1,118 @@
+use clap::Parser;
+
+#[derive(Parser, Debug, Clone)]
+#[command(author, version, about)]
+pub struct AppConfig {
+    /// Mode d'acquisition vidéo USB depuis le VRX Radxa Zero 3W :
+    /// "rndis" (Câble USB-C OTG direct -> flux RTP UDP :5600) ou "uvc" (Mini-HDMI -> Carte capture USB /dev/video0)
+    #[arg(long, default_value = "rndis")]
+    pub usb_video_mode: String,
+
+    /// Périphérique V4L2 si usb_video_mode = "uvc" (carte d'acquisition Mini-HDMI vers USB-C)
+    #[arg(long, default_value = "/dev/video0")]
+    pub uvc_device: String,
+
+    /// Adresse IP d'écoute de l'interface USB RNDIS (0.0.0.0 écoute sur usb0 et toutes les interfaces)
+    #[arg(long, default_value = "0.0.0.0")]
+    pub usb_bind_ip: String,
+
+    /// Adresse IP de la carte Radxa Zero 3W (VRX OpenIPC) sur le réseau USB OTG
+    #[arg(long, default_value = "192.168.1.1")]
+    pub radxa_vrx_ip: String,
+
+    /// Canal 5.8 GHz du récepteur RTL8812EU (Défaut usine Sphere Link : 161)
+    #[arg(long, default_value_t = 161)]
+    pub wifi_channel: u16,
+
+    /// Profil de résolution/FPS du VRX Sphere Link ("720p60", "1080p60", "1080p90", "720p120")
+    #[arg(long, default_value = "720p60")]
+    pub vrx_video_profile: String,
+
+    /// Port UDP du flux RTP OpenIPC envoyé par le VRX Eachine Sphere Link
+    #[arg(long, default_value_t = 5600)]
+    pub video_udp_port: u16,
+
+    /// Activer ou désactiver la réception de télémétrie UDP et l'incrustation OSD (ON/OFF)
+    #[arg(long, default_value_t = false)]
+    pub telemetry_enabled: bool,
+
+    /// Port UDP d'écoute pour la télémétrie MAVLink / CRSF (OSD)
+    #[arg(long, default_value_t = 14551)]
+    pub telemetry_udp_port: u16,
+
+    /// Codec vidéo reçu depuis le VRX OpenIPC / Ruby ("h264" ou "h265")
+    #[arg(long, default_value = "h264")]
+    pub codec: String,
+
+    /// Format de transport du flux vidéo UDP : "raw" (flux NAL direct Ruby FPV / OpenIPC) ou "rtp" (flux RTP standard)
+    #[arg(long, default_value = "raw")]
+    pub stream_transport: String,
+
+    /// Mode de projection VR : "dome" (Sphérique 140° Equirect2), "cylinder" (Incurvé 140°), ou "flat" (Quad plat)
+    #[arg(long, default_value = "dome")]
+    pub projection_mode: String,
+
+    /// Champ de vision horizontal (FOV en degrés) de la caméra Eachine Sphere Link
+    #[arg(long, default_value_t = 140.0)]
+    pub camera_fov_deg: f32,
+
+    /// Coefficient de correction radiale k1 de la lentille M12 140° (0.0 = désactivé, ex: -0.14)
+    #[arg(long, default_value_t = -0.14)]
+    pub lens_k1: f32,
+
+    /// Coefficient de correction radiale k2 de la lentille M12 140°
+    #[arg(long, default_value_t = 0.03)]
+    pub lens_k2: f32,
+
+    /// Largeur de la texture swapchain OpenXR (résolution vidéo cible)
+    #[arg(long, default_value_t = 1280)]
+    pub video_width: u32,
+
+    /// Hauteur de la texture swapchain OpenXR (résolution vidéo cible)
+    #[arg(long, default_value_t = 720)]
+    pub video_height: u32,
+
+    /// Rayon du dôme / cylindre ou distance virtuelle de l'écran FPV devant les yeux en mètres
+    #[arg(long, default_value_t = 1.6)]
+    pub screen_distance_m: f32,
+
+    /// Largeur virtuelle de l'écran FPV en mètres (utilisé en mode flat/quad)
+    #[arg(long, default_value_t = 3.2)]
+    pub screen_width_m: f32,
+
+    /// Adresse IP du Backpack Wi-Fi du module RadioMaster Nomad (en mode AP ELRS : 10.0.0.1)
+    #[arg(long, default_value = "10.0.0.1")]
+    pub nomad_ip: String,
+
+    /// Port UDP du Backpack ELRS du RadioMaster Nomad
+    #[arg(long, default_value_t = 14550)]
+    pub nomad_port: u16,
+
+    /// Protocole Head-Tracking vers le Nomad : "msp" (MSP_ELRS_BACKPACK_SET_PTR 0x0383) ou "crsf"
+    #[arg(long, default_value = "msp")]
+    pub ht_protocol: String,
+
+    /// Angle maximal Pan (Lacet/Yaw) en degrés correspondant à la course complète servo (172..1811 CRSF)
+    #[arg(long, default_value_t = 90.0)]
+    pub max_pan_deg: f32,
+
+    /// Angle maximal Tilt (Tangage/Pitch) en degrés
+    #[arg(long, default_value_t = 60.0)]
+    pub max_tilt_deg: f32,
+
+    /// Angle maximal Roll (Roulis) en degrés
+    #[arg(long, default_value_t = 45.0)]
+    pub max_roll_deg: f32,
+
+    /// Forcer le mode sans affichage VR (Headless) uniquement pour tester le Head-Tracking
+    #[arg(long, default_value_t = false)]
+    pub headless: bool,
+
+    /// Désactiver l'interface graphique de monitoring (lancer directement en ligne de commande)
+    #[arg(long, default_value_t = false)]
+    pub no_gui: bool,
+
+    /// Chemin du fichier journal d'erreurs et de diagnostic
+    #[arg(long, default_value = "steamframe_fpv.log")]
+    pub log_file: String,
+}

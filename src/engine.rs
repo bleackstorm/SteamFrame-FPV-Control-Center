@@ -1,0 +1,779 @@
+use crate::config::AppConfig;
+use crate::dome_projection::{DomeWarpLut, ProjectionMode};
+use crate::nomad_elrs::{HeadPoseSample, NomadHeadTracker};
+use crate::telemetry_osd::{OsdOverlay, TelemetryReceiver, TelemetryState};
+use crate::video_usb::UsbVideoReceiver;
+use crate::vulkan_xr::VulkanXrContext;
+use anyhow::{Context, Result};
+use glam::{EulerRot, Quat};
+use openxr as xr;
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubsystemStatus {
+    Stopped,
+    Disabled,
+    Starting,
+    Running(String),
+    Warning(String),
+    Error(String),
+}
+
+pub struct RuntimeMonitor {
+    pub usb_video_status: SubsystemStatus,
+    pub openxr_status: SubsystemStatus,
+    pub nomad_wifi_status: SubsystemStatus,
+    pub telemetry_status: SubsystemStatus,
+    pub video_fps: f32,
+    pub video_frames_total: u64,
+    pub latest_head_pose: HeadPoseSample,
+    pub latest_telemetry: TelemetryState,
+    pub preview_rgba: Vec<u8>,
+    pub preview_width: u32,
+    pub preview_height: u32,
+    pub preview_frame_seq: u64,
+    pub manual_override_enabled: bool,
+    pub manual_pan_deg: f32,
+    pub manual_tilt_deg: f32,
+    pub manual_roll_deg: f32,
+}
+
+impl Default for RuntimeMonitor {
+    fn default() -> Self {
+        Self {
+            usb_video_status: SubsystemStatus::Stopped,
+            openxr_status: SubsystemStatus::Stopped,
+            nomad_wifi_status: SubsystemStatus::Stopped,
+            telemetry_status: SubsystemStatus::Disabled,
+            video_fps: 0.0,
+            video_frames_total: 0,
+            latest_head_pose: HeadPoseSample::default(),
+            latest_telemetry: TelemetryState::default(),
+            preview_rgba: Vec::new(),
+            preview_width: 0,
+            preview_height: 0,
+            preview_frame_seq: 0,
+            manual_override_enabled: false,
+            manual_pan_deg: 0.0,
+            manual_tilt_deg: 0.0,
+            manual_roll_deg: 0.0,
+        }
+    }
+}
+
+pub struct FpvEngineController {
+    pub monitor: Arc<Mutex<RuntimeMonitor>>,
+    stop_flag: Arc<AtomicBool>,
+    recenter_flag: Arc<AtomicBool>,
+    telemetry_enabled_flag: Arc<AtomicBool>,
+    worker_handle: Option<JoinHandle<()>>,
+}
+
+impl FpvEngineController {
+    pub fn new(initial_telemetry_enabled: bool) -> Self {
+        Self {
+            monitor: Arc::new(Mutex::new(RuntimeMonitor::default())),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            recenter_flag: Arc::new(AtomicBool::new(false)),
+            telemetry_enabled_flag: Arc::new(AtomicBool::new(initial_telemetry_enabled)),
+            worker_handle: None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.worker_handle
+            .as_ref()
+            .map(|h| !h.is_finished())
+            .unwrap_or(false)
+    }
+
+    pub fn request_recenter(&self) {
+        self.recenter_flag.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_telemetry_enabled(&self) -> bool {
+        self.telemetry_enabled_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_telemetry_enabled(&self, enabled: bool) {
+        let prev = self.telemetry_enabled_flag.swap(enabled, Ordering::Relaxed);
+        if prev != enabled {
+            log::info!(
+                "[Action Utilisateur] Télémétrie & OSD basculés sur : {}",
+                if enabled { "ON (Activé)" } else { "OFF (Désactivé)" }
+            );
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if self.is_running() {
+            log::info!("[Moteur FPV] Arrêt des services demandé par l'utilisateur...");
+            self.stop_flag.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.worker_handle.take() {
+                let _ = handle.join();
+            }
+        }
+        let mut mon = self.monitor.lock();
+        mon.usb_video_status = SubsystemStatus::Stopped;
+        mon.openxr_status = SubsystemStatus::Stopped;
+        mon.nomad_wifi_status = SubsystemStatus::Stopped;
+        mon.telemetry_status = if self.is_telemetry_enabled() {
+            SubsystemStatus::Stopped
+        } else {
+            SubsystemStatus::Disabled
+        };
+        mon.video_fps = 0.0;
+    }
+
+    pub fn start(&mut self, cfg: AppConfig) {
+        self.stop();
+        self.stop_flag.store(false, Ordering::Relaxed);
+        self.recenter_flag.store(false, Ordering::Relaxed);
+        self.telemetry_enabled_flag
+            .store(cfg.telemetry_enabled, Ordering::Relaxed);
+
+        {
+            let mut mon = self.monitor.lock();
+            mon.usb_video_status = SubsystemStatus::Starting;
+            mon.openxr_status = SubsystemStatus::Starting;
+            mon.nomad_wifi_status = SubsystemStatus::Starting;
+            mon.telemetry_status = if cfg.telemetry_enabled {
+                SubsystemStatus::Starting
+            } else {
+                SubsystemStatus::Disabled
+            };
+        }
+
+        let monitor_clone = Arc::clone(&self.monitor);
+        let stop_clone = Arc::clone(&self.stop_flag);
+        let recenter_clone = Arc::clone(&self.recenter_flag);
+        let telem_flag_clone = Arc::clone(&self.telemetry_enabled_flag);
+
+        let handle = thread::Builder::new()
+            .name("fpv-engine-worker".into())
+            .spawn(move || {
+                run_engine_worker(
+                    cfg,
+                    monitor_clone,
+                    stop_clone,
+                    recenter_clone,
+                    telem_flag_clone,
+                );
+            })
+            .expect("Impossible de créer le thread fpv-engine-worker");
+
+        self.worker_handle = Some(handle);
+    }
+}
+
+impl Drop for FpvEngineController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn sync_telemetry_receiver(
+    cfg: &AppConfig,
+    telem_enabled: bool,
+    telem_rx_opt: &mut Option<TelemetryReceiver>,
+    monitor: &Arc<Mutex<RuntimeMonitor>>,
+) {
+    if telem_enabled && telem_rx_opt.is_none() {
+        match TelemetryReceiver::start(&cfg.usb_bind_ip, cfg.telemetry_udp_port) {
+            Ok(rx) => {
+                monitor.lock().telemetry_status = SubsystemStatus::Running(format!(
+                    "ON - UDP {}:{}",
+                    cfg.usb_bind_ip, cfg.telemetry_udp_port
+                ));
+                *telem_rx_opt = Some(rx);
+            }
+            Err(e) => {
+                log::error!(
+                    "[Télémétrie OSD] Échec d'activation sur le port {} : {}",
+                    cfg.telemetry_udp_port,
+                    e
+                );
+                monitor.lock().telemetry_status = SubsystemStatus::Error(format!("{}", e));
+            }
+        }
+    } else if !telem_enabled && telem_rx_opt.is_some() {
+        *telem_rx_opt = None;
+        monitor.lock().telemetry_status = SubsystemStatus::Disabled;
+    }
+}
+
+fn run_engine_worker(
+    cfg: AppConfig,
+    monitor: Arc<Mutex<RuntimeMonitor>>,
+    stop_flag: Arc<AtomicBool>,
+    recenter_flag: Arc<AtomicBool>,
+    telem_enabled_flag: Arc<AtomicBool>,
+) {
+    log::info!(
+        "[Moteur FPV] Initialisation (VRX Radxa Zero 3W + 8812EU, Canal {}, Profil {}, Mode USB={})...",
+        cfg.wifi_channel,
+        cfg.vrx_video_profile,
+        cfg.usb_video_mode
+    );
+
+    // 1. Démarrage Vidéo USB (Mode OTG/RNDIS ou Mode Mini-HDMI UVC)
+    let video_rx_opt = match UsbVideoReceiver::start(
+        &cfg.usb_video_mode,
+        &cfg.uvc_device,
+        &cfg.usb_bind_ip,
+        cfg.video_udp_port,
+        &cfg.codec,
+        &cfg.stream_transport,
+        cfg.video_width,
+        cfg.video_height,
+    ) {
+        Ok(rx) => {
+            let status_desc = if cfg.usb_video_mode.eq_ignore_ascii_case("uvc") {
+                format!("Mini-HDMI UVC ({})", cfg.uvc_device)
+            } else {
+                format!(
+                    "USB OTG RNDIS {}:{} ({}/{})",
+                    cfg.usb_bind_ip,
+                    cfg.video_udp_port,
+                    cfg.codec.to_uppercase(),
+                    cfg.stream_transport.to_uppercase()
+                )
+            };
+            monitor.lock().usb_video_status = SubsystemStatus::Running(status_desc);
+            Some(rx)
+        }
+        Err(e) => {
+            log::error!("[Moteur FPV] Erreur initialisation USB Vidéo : {}", e);
+            monitor.lock().usb_video_status = SubsystemStatus::Error(format!("{}", e));
+            None
+        }
+    };
+
+    // 2. Démarrage optionnel Télémétrie OSD
+    let mut telem_rx_opt: Option<TelemetryReceiver> = None;
+    sync_telemetry_receiver(
+        &cfg,
+        telem_enabled_flag.load(Ordering::Relaxed),
+        &mut telem_rx_opt,
+        &monitor,
+    );
+
+    // 3. Démarrage Émetteur Wi-Fi RadioMaster Nomad
+    let use_crsf = cfg.ht_protocol.eq_ignore_ascii_case("crsf");
+    let mut head_tracker_opt = match NomadHeadTracker::new(
+        &cfg.nomad_ip,
+        cfg.nomad_port,
+        cfg.max_pan_deg,
+        cfg.max_tilt_deg,
+        cfg.max_roll_deg,
+        use_crsf,
+    ) {
+        Ok(ht) => {
+            monitor.lock().nomad_wifi_status = SubsystemStatus::Running(format!(
+                "Cible {}:{} ({})",
+                cfg.nomad_ip,
+                cfg.nomad_port,
+                if use_crsf { "CRSF" } else { "MSPv2 0x0383" }
+            ));
+            Some(ht)
+        }
+        Err(e) => {
+            log::error!("[Moteur FPV] Erreur initialisation RadioMaster Nomad : {}", e);
+            monitor.lock().nomad_wifi_status = SubsystemStatus::Error(format!("{}", e));
+            None
+        }
+    };
+
+    // 4. Tentative d'initialisation OpenXR sur le Steam Frame
+    if let Err(xr_err) = try_run_openxr_session(
+        &cfg,
+        &monitor,
+        &stop_flag,
+        &recenter_flag,
+        &telem_enabled_flag,
+        video_rx_opt.as_ref(),
+        &mut telem_rx_opt,
+        head_tracker_opt.as_mut(),
+    ) {
+        log::warn!(
+            "[OpenXR] Session VR indisponible ({}). Bascule automatique en mode Monitoring Bureau / Simulation.",
+            xr_err
+        );
+        monitor.lock().openxr_status =
+            SubsystemStatus::Warning(format!("Mode Bureau (OpenXR inactif : {})", xr_err));
+
+        run_desktop_fallback_loop(
+            &cfg,
+            &monitor,
+            &stop_flag,
+            &recenter_flag,
+            &telem_enabled_flag,
+            video_rx_opt.as_ref(),
+            &mut telem_rx_opt,
+            head_tracker_opt.as_mut(),
+        );
+    }
+
+    log::info!("[Moteur FPV] Tous les sous-systèmes ont été arrêtés.");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_run_openxr_session(
+    cfg: &AppConfig,
+    monitor: &Arc<Mutex<RuntimeMonitor>>,
+    stop_flag: &Arc<AtomicBool>,
+    recenter_flag: &Arc<AtomicBool>,
+    telem_enabled_flag: &Arc<AtomicBool>,
+    video_rx: Option<&UsbVideoReceiver>,
+    telem_rx_opt: &mut Option<TelemetryReceiver>,
+    mut head_tracker: Option<&mut NomadHeadTracker>,
+) -> Result<()> {
+    let entry = unsafe {
+        xr::Entry::load().context("libopenxr_loader.so introuvable sur ce système (normal sur PC sans SteamVR)")?
+    };
+    let available_extensions = entry
+        .enumerate_extensions()
+        .context("Impossible d'énumérer les extensions OpenXR")?;
+
+    let mut enabled_extensions = xr::ExtensionSet::default();
+    let use_vulkan = !cfg.headless && available_extensions.khr_vulkan_enable2;
+
+    if use_vulkan {
+        enabled_extensions.khr_vulkan_enable2 = true;
+        if available_extensions.khr_composition_layer_equirect2 {
+            enabled_extensions.khr_composition_layer_equirect2 = true;
+        }
+        if available_extensions.khr_composition_layer_cylinder {
+            enabled_extensions.khr_composition_layer_cylinder = true;
+        }
+    } else if available_extensions.mnd_headless {
+        enabled_extensions.mnd_headless = true;
+    } else {
+        anyhow::bail!("Runtime OpenXR sans support Vulkan ni Headless");
+    }
+
+    let instance = entry
+        .create_instance(
+            &xr::ApplicationInfo {
+                application_name: "SteamFrameFPV",
+                application_version: 1,
+                engine_name: "SteamFrameNative",
+                engine_version: 1,
+                api_version: xr::Version::new(1, 0, 0),
+            },
+            &enabled_extensions,
+            &[],
+        )
+        .context("Échec xrCreateInstance (SteamVR ou Monado n'est pas lancé)")?;
+
+    let system = instance
+        .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
+        .context("Aucun casque VR détecté par le runtime OpenXR")?;
+
+    let props = instance.system_properties(system)?;
+    log::info!(
+        "[OpenXR] Casque connecté : {} (Vendor ID: {})",
+        props.system_name,
+        props.vendor_id
+    );
+
+    if !use_vulkan {
+        anyhow::bail!("Mode Headless sélectionné");
+    }
+
+    let mut vk_xr = VulkanXrContext::new(&instance, system, cfg.video_width, cfg.video_height)?;
+
+    let requested_proj = ProjectionMode::from_str(&cfg.projection_mode);
+    let active_proj = match requested_proj {
+        ProjectionMode::Dome140 if enabled_extensions.khr_composition_layer_equirect2 => {
+            ProjectionMode::Dome140
+        }
+        ProjectionMode::Dome140 if enabled_extensions.khr_composition_layer_cylinder => {
+            ProjectionMode::Cylinder140
+        }
+        ProjectionMode::Cylinder140 if enabled_extensions.khr_composition_layer_cylinder => {
+            ProjectionMode::Cylinder140
+        }
+        _ => ProjectionMode::FlatQuad,
+    };
+
+    monitor.lock().openxr_status = SubsystemStatus::Running(format!(
+        "{} ({})",
+        props.system_name,
+        active_proj.label()
+    ));
+
+    let dome_lut = DomeWarpLut::new(
+        cfg.video_width,
+        cfg.video_height,
+        cfg.camera_fov_deg,
+        cfg.lens_k1,
+        cfg.lens_k2,
+    );
+    let mut composited_rgba = vec![0u8; (cfg.video_width * cfg.video_height * 4) as usize];
+
+    let local_space = vk_xr
+        .session
+        .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
+    let view_space = vk_xr
+        .session
+        .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)?;
+
+    let aspect = cfg.video_width as f32 / cfg.video_height as f32;
+    let screen_height_m = cfg.screen_width_m / aspect;
+    let horizontal_fov_rad = cfg.camera_fov_deg.to_radians();
+    let half_vert_fov_rad = (horizontal_fov_rad / aspect) * 0.5;
+
+    let mut event_storage = xr::EventDataBuffer::new();
+    let mut session_running = false;
+    let mut first_pose = true;
+    let mut standby_tick: u32 = 0;
+    let mut fps_counter: u32 = 0;
+    let mut fps_timer = Instant::now();
+    let mut last_frame_id: u64 = 0;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
+        sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
+
+        while let Some(event) = instance.poll_event(&mut event_storage)? {
+            use xr::Event::*;
+            match event {
+                SessionStateChanged(e) => {
+                    log::info!("[OpenXR] Changement d'état session : {:?}", e.state());
+                    match e.state() {
+                        xr::SessionState::READY => {
+                            vk_xr
+                                .session
+                                .begin(xr::ViewConfigurationType::PRIMARY_STEREO)?;
+                            session_running = true;
+                        }
+                        xr::SessionState::STOPPING => {
+                            vk_xr.session.end()?;
+                            session_running = false;
+                        }
+                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                ReferenceSpaceChangePending(_) => {
+                    first_pose = true;
+                }
+                InstanceLossPending(_) => return Ok(()),
+                _ => {}
+            }
+        }
+
+        if !session_running {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+
+        let xr_frame_state = vk_xr.frame_wait.wait()?;
+        vk_xr.frame_stream.begin()?;
+
+        let location = view_space.locate(&local_space, xr_frame_state.predicted_display_time)?;
+        let mut current_pose = HeadPoseSample::default();
+
+        if location
+            .location_flags
+            .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+        {
+            let q = location.pose.orientation;
+            let quat = Quat::from_xyzw(q.x, q.y, q.z, q.w);
+
+            if let Some(ht) = head_tracker.as_deref_mut() {
+                if first_pose || recenter_flag.swap(false, Ordering::Relaxed) {
+                    ht.recenter(quat);
+                    first_pose = false;
+                }
+                if let Ok(sample) = ht.send_pose(quat) {
+                    current_pose = sample;
+                }
+            }
+        }
+
+        if !xr_frame_state.should_render {
+            vk_xr.frame_stream.end(
+                xr_frame_state.predicted_display_time,
+                xr::EnvironmentBlendMode::OPAQUE,
+                &[],
+            )?;
+            continue;
+        }
+
+        if let Some(rx) = video_rx {
+            let lock = rx.latest_frame();
+            let guard = lock.lock();
+            if let Some(ref vf) = *guard {
+                if vf.frame_id != last_frame_id {
+                    last_frame_id = vf.frame_id;
+                    fps_counter += 1;
+                }
+                dome_lut.apply(&vf.rgba_data, &mut composited_rgba);
+            } else {
+                standby_tick = standby_tick.wrapping_add(1);
+                let pattern = UsbVideoReceiver::generate_standby_pattern(
+                    cfg.video_width,
+                    cfg.video_height,
+                    standby_tick,
+                );
+                composited_rgba.copy_from_slice(&pattern);
+            }
+        }
+
+        let telem_snapshot = telem_rx_opt
+            .as_ref()
+            .map(|t| t.state().lock().clone())
+            .unwrap_or_default();
+
+        if telem_on {
+            OsdOverlay::render(
+                &mut composited_rgba,
+                cfg.video_width,
+                cfg.video_height,
+                &telem_snapshot,
+                current_pose.pan_deg,
+                current_pose.tilt_deg,
+                current_pose.roll_deg,
+                cfg.max_pan_deg,
+                cfg.max_tilt_deg,
+                active_proj.label(),
+            );
+        }
+
+        vk_xr.upload_rgba_to_swapchain(&composited_rgba)?;
+
+        if standby_tick % 2 == 0 || last_frame_id % 2 == 0 {
+            let mut mon = monitor.lock();
+            if fps_timer.elapsed() >= Duration::from_secs(1) {
+                mon.video_fps = fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
+                fps_counter = 0;
+                fps_timer = Instant::now();
+            }
+            mon.video_frames_total = last_frame_id;
+            mon.latest_head_pose = current_pose;
+            mon.latest_telemetry = telem_snapshot;
+            mon.preview_width = cfg.video_width;
+            mon.preview_height = cfg.video_height;
+            mon.preview_rgba.clone_from(&composited_rgba);
+            mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
+        }
+
+        let sub_image = xr::SwapchainSubImage::new()
+            .swapchain(&vk_xr.swapchain)
+            .image_array_index(0)
+            .image_rect(xr::Rect2Di {
+                offset: xr::Offset2Di { x: 0, y: 0 },
+                extent: xr::Extent2Di {
+                    width: cfg.video_width as i32,
+                    height: cfg.video_height as i32,
+                },
+            });
+
+        match active_proj {
+            ProjectionMode::Dome140 => {
+                let equirect_layer = xr::CompositionLayerEquirect2KHR::new()
+                    .space(&view_space)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .sub_image(sub_image)
+                    .pose(xr::Posef::IDENTITY)
+                    .radius(cfg.screen_distance_m)
+                    .central_horizontal_angle(horizontal_fov_rad)
+                    .upper_vertical_angle(half_vert_fov_rad)
+                    .lower_vertical_angle(-half_vert_fov_rad);
+
+                vk_xr.frame_stream.end(
+                    xr_frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[&equirect_layer],
+                )?;
+            }
+            ProjectionMode::Cylinder140 => {
+                let cylinder_layer = xr::CompositionLayerCylinderKHR::new()
+                    .space(&view_space)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .sub_image(sub_image)
+                    .pose(xr::Posef::IDENTITY)
+                    .radius(cfg.screen_distance_m)
+                    .central_angle(horizontal_fov_rad)
+                    .aspect_ratio(aspect);
+
+                vk_xr.frame_stream.end(
+                    xr_frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[&cylinder_layer],
+                )?;
+            }
+            ProjectionMode::FlatQuad => {
+                let quad_pose = xr::Posef {
+                    orientation: xr::Quaternionf::IDENTITY,
+                    position: xr::Vector3f {
+                        x: 0.0,
+                        y: 0.0,
+                        z: -cfg.screen_distance_m,
+                    },
+                };
+
+                let quad_layer = xr::CompositionLayerQuad::new()
+                    .space(&view_space)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .sub_image(sub_image)
+                    .pose(quad_pose)
+                    .size(xr::Extent2Df {
+                        width: cfg.screen_width_m,
+                        height: screen_height_m,
+                    });
+
+                vk_xr.frame_stream.end(
+                    xr_frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[&quad_layer],
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_desktop_fallback_loop(
+    cfg: &AppConfig,
+    monitor: &Arc<Mutex<RuntimeMonitor>>,
+    stop_flag: &Arc<AtomicBool>,
+    recenter_flag: &Arc<AtomicBool>,
+    telem_enabled_flag: &Arc<AtomicBool>,
+    video_rx: Option<&UsbVideoReceiver>,
+    telem_rx_opt: &mut Option<TelemetryReceiver>,
+    mut head_tracker: Option<&mut NomadHeadTracker>,
+) {
+    let proj_mode = ProjectionMode::from_str(&cfg.projection_mode);
+    let dome_lut = DomeWarpLut::new(
+        cfg.video_width,
+        cfg.video_height,
+        cfg.camera_fov_deg,
+        cfg.lens_k1,
+        cfg.lens_k2,
+    );
+    let mut composited_rgba = vec![0u8; (cfg.video_width * cfg.video_height * 4) as usize];
+    let mut standby_tick: u32 = 0;
+    let mut last_frame_id: u64 = 0;
+    let mut fps_counter: u32 = 0;
+    let mut fps_timer = Instant::now();
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let loop_start = Instant::now();
+
+        let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
+        sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
+
+        let (manual_pan, manual_tilt, manual_roll) = {
+            let mut mon = monitor.lock();
+            if recenter_flag.swap(false, Ordering::Relaxed) {
+                mon.manual_pan_deg = 0.0;
+                mon.manual_tilt_deg = 0.0;
+                mon.manual_roll_deg = 0.0;
+                if let Some(ht) = head_tracker.as_deref_mut() {
+                    ht.recenter(Quat::IDENTITY);
+                }
+            }
+            (mon.manual_pan_deg, mon.manual_tilt_deg, mon.manual_roll_deg)
+        };
+
+        let mut current_pose = HeadPoseSample::default();
+        if let Some(ht) = head_tracker.as_deref_mut() {
+            let sim_quat = Quat::from_euler(
+                EulerRot::YXZ,
+                (-manual_pan).to_radians(),
+                manual_tilt.to_radians(),
+                (-manual_roll).to_radians(),
+            );
+            if let Ok(sample) = ht.send_pose(sim_quat) {
+                current_pose = sample;
+            }
+        }
+
+        if let Some(rx) = video_rx {
+            let lock = rx.latest_frame();
+            let guard = lock.lock();
+            if let Some(ref vf) = *guard {
+                if vf.frame_id != last_frame_id {
+                    last_frame_id = vf.frame_id;
+                    fps_counter += 1;
+                }
+                dome_lut.apply(&vf.rgba_data, &mut composited_rgba);
+            } else {
+                standby_tick = standby_tick.wrapping_add(1);
+                let pattern = UsbVideoReceiver::generate_standby_pattern(
+                    cfg.video_width,
+                    cfg.video_height,
+                    standby_tick,
+                );
+                composited_rgba.copy_from_slice(&pattern);
+            }
+        } else {
+            standby_tick = standby_tick.wrapping_add(1);
+            let pattern = UsbVideoReceiver::generate_standby_pattern(
+                cfg.video_width,
+                cfg.video_height,
+                standby_tick,
+            );
+            composited_rgba.copy_from_slice(&pattern);
+        }
+
+        let telem_snapshot = telem_rx_opt
+            .as_ref()
+            .map(|t| t.state().lock().clone())
+            .unwrap_or_default();
+
+        if telem_on {
+            OsdOverlay::render(
+                &mut composited_rgba,
+                cfg.video_width,
+                cfg.video_height,
+                &telem_snapshot,
+                current_pose.pan_deg,
+                current_pose.tilt_deg,
+                current_pose.roll_deg,
+                cfg.max_pan_deg,
+                cfg.max_tilt_deg,
+                proj_mode.label(),
+            );
+        }
+
+        {
+            let mut mon = monitor.lock();
+            if fps_timer.elapsed() >= Duration::from_secs(1) {
+                mon.video_fps = fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
+                fps_counter = 0;
+                fps_timer = Instant::now();
+            }
+            if current_pose.send_errors > 0 {
+                mon.nomad_wifi_status = SubsystemStatus::Error(format!(
+                    "Erreur d'envoi UDP vers {}:{} ({} échecs)",
+                    cfg.nomad_ip, cfg.nomad_port, current_pose.send_errors
+                ));
+            }
+            mon.video_frames_total = last_frame_id;
+            mon.latest_head_pose = current_pose;
+            mon.latest_telemetry = telem_snapshot;
+            mon.preview_width = cfg.video_width;
+            mon.preview_height = cfg.video_height;
+            mon.preview_rgba.clone_from(&composited_rgba);
+            mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
+        }
+
+        let elapsed = loop_start.elapsed();
+        let target_dt = Duration::from_millis(16);
+        if elapsed < target_dt {
+            thread::sleep(target_dt - elapsed);
+        }
+    }
+}
