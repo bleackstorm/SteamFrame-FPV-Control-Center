@@ -8,6 +8,13 @@ use std::sync::Arc;
 
 const MAX_LOG_ENTRIES: usize = 1000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFilter {
+    All,
+    WarningsAndErrors,
+    ErrorsOnly,
+}
+
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     pub timestamp: String,
@@ -21,6 +28,7 @@ pub struct LogBuffer {
     pub entries: VecDeque<LogEntry>,
     pub error_count: usize,
     pub warn_count: usize,
+    pub revision: u64,
 }
 
 /// Logger centralisé capturant tous les événements et erreurs pour l'interface graphique
@@ -48,6 +56,16 @@ impl GuiLogger {
 
 impl Log for GuiLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
+        let t = metadata.target();
+        if t.starts_with("blade_graphics")
+            || t.starts_with("naga")
+            || t.starts_with("zbus")
+            || t.starts_with("tracing")
+            || t.starts_with("calloop")
+            || t.starts_with("winit")
+        {
+            return metadata.level() <= Level::Warn;
+        }
         metadata.level() <= Level::Info
     }
 
@@ -95,6 +113,7 @@ impl Log for GuiLogger {
             lock.entries.pop_front();
         }
         lock.entries.push_back(entry);
+        lock.revision = lock.revision.wrapping_add(1);
     }
 
     fn flush(&self) {}

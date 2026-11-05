@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Instant;
 
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
@@ -52,7 +53,7 @@ impl UsbVideoReceiver {
                  decodebin ! \
                  videoconvert ! videoscale ! \
                  video/x-raw,format=RGBA,width={target_width},height={target_height} ! \
-                 appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=true"
+                 appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=false"
             )
         } else {
             let codec_lower = codec.to_lowercase();
@@ -69,6 +70,7 @@ impl UsbVideoReceiver {
             let depay_and_parse = if stream_transport.eq_ignore_ascii_case("rtp") {
                 format!(
                     "application/x-rtp,media=video,clock-rate=90000,encoding-name={codec_name},payload=96 ! \
+                     rtpjitterbuffer latency=0 drop-on-latency=true ! \
                      {depay} ! {parser} config-interval=-1"
                 )
             } else {
@@ -81,12 +83,12 @@ impl UsbVideoReceiver {
             );
 
             format!(
-                "udpsrc address={bind_ip} port={port} buffer-size=524288 retrieve-sender-address=false ! \
+                "udpsrc address={bind_ip} port={port} buffer-size=4194304 retrieve-sender-address=false ! \
                  {depay_and_parse} ! \
                  {decoder} ! \
-                 videoconvert n-threads=2 ! videoscale method=1 ! \
+                 videoscale ! videoconvert ! \
                  video/x-raw,format=RGBA,width={target_width},height={target_height} ! \
-                 appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=true"
+                 appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=false"
             )
         };
 
@@ -134,13 +136,22 @@ impl UsbVideoReceiver {
                     }
 
                     let mut lock = frame_store.lock();
-                    *lock = Some(VideoFrame {
-                        width: video_info.width(),
-                        height: video_info.height(),
-                        rgba_data: map.as_slice().to_vec(),
-                        frame_id: sequence,
-                        received_at: Instant::now(),
-                    });
+                    if let Some(ref mut vf) = *lock {
+                        vf.width = video_info.width();
+                        vf.height = video_info.height();
+                        vf.frame_id = sequence;
+                        vf.received_at = Instant::now();
+                        vf.rgba_data.clear();
+                        vf.rgba_data.extend_from_slice(map.as_slice());
+                    } else {
+                        *lock = Some(VideoFrame {
+                            width: video_info.width(),
+                            height: video_info.height(),
+                            rgba_data: map.as_slice().to_vec(),
+                            frame_id: sequence,
+                            received_at: Instant::now(),
+                        });
+                    }
 
                     Ok(gst::FlowSuccess::Ok)
                 })
@@ -203,8 +214,11 @@ impl UsbVideoReceiver {
         Arc::clone(&self.latest_frame)
     }
 
-    pub fn generate_standby_pattern(width: u32, height: u32, tick: u32) -> Vec<u8> {
-        let mut data = vec![0u8; (width * height * 4) as usize];
+    pub fn render_standby_pattern(width: u32, height: u32, tick: u32, data: &mut [u8]) {
+        let expected_len = (width * height * 4) as usize;
+        if data.len() < expected_len {
+            return;
+        }
         let cx = (width / 2) as i32;
         let cy = (height / 2) as i32;
         let pulse = ((tick % 120) as f32 / 120.0 * std::f32::consts::TAU).sin() * 0.5 + 0.5;
@@ -233,7 +247,6 @@ impl UsbVideoReceiver {
                 }
             }
         }
-        data
     }
 }
 
