@@ -23,6 +23,7 @@ pub struct UsbVideoReceiver {
     pipeline: gst::Pipeline,
     latest_frame: Arc<Mutex<Option<VideoFrame>>>,
     stop_flag: Arc<AtomicBool>,
+    has_error: Arc<AtomicBool>,
 }
 
 impl UsbVideoReceiver {
@@ -159,6 +160,9 @@ impl UsbVideoReceiver {
         );
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let has_error = Arc::new(AtomicBool::new(false));
+        let error_clone = Arc::clone(&has_error);
+
         if let Some(bus) = pipeline.bus() {
             let stop_bus = Arc::clone(&stop_flag);
             let _ = thread::Builder::new()
@@ -179,6 +183,11 @@ impl UsbVideoReceiver {
                                         err.error(),
                                         err.debug()
                                     );
+                                    error_clone.store(true, Ordering::Release);
+                                }
+                                MessageView::Eos(..) => {
+                                    log::warn!("[GStreamer] Fin de flux vidéo (EOS) reçu.");
+                                    error_clone.store(true, Ordering::Release);
                                 }
                                 MessageView::Warning(warn) => {
                                     log::warn!(
@@ -207,11 +216,36 @@ impl UsbVideoReceiver {
             pipeline,
             latest_frame,
             stop_flag,
+            has_error,
         })
     }
 
     pub fn latest_frame(&self) -> Arc<Mutex<Option<VideoFrame>>> {
         Arc::clone(&self.latest_frame)
+    }
+
+    pub fn is_broken(&self) -> bool {
+        self.has_error.load(Ordering::Acquire)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_stream_live(&self, timeout: std::time::Duration) -> bool {
+        let lock = self.latest_frame.lock();
+        if let Some(ref vf) = *lock {
+            vf.received_at.elapsed() < timeout
+        } else {
+            false
+        }
+    }
+
+    pub fn restart(&mut self) -> Result<()> {
+        log::info!("[USB Vidéo] Réarmement du pipeline GStreamer (State: NULL -> PLAYING)...");
+        let _ = self.pipeline.set_state(gst::State::Null);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        self.latest_frame.lock().take();
+        self.has_error.store(false, Ordering::Release);
+        self.pipeline.set_state(gst::State::Playing)?;
+        Ok(())
     }
 
     pub fn render_standby_pattern(width: u32, height: u32, tick: u32, data: &mut [u8]) {
