@@ -166,9 +166,16 @@ impl NomadHeadTracker {
 
     #[inline]
     pub fn deg_to_crsf(angle_deg: f32, max_deg: f32) -> u16 {
+        if max_deg <= 0.0 {
+            return CRSF_CHANNEL_MID;
+        }
         let norm = (angle_deg / max_deg).clamp(-1.0, 1.0);
-        let span = (CRSF_CHANNEL_MAX - CRSF_CHANNEL_MIN) as f32 / 2.0;
-        (CRSF_CHANNEL_MID as f32 + norm * span).round() as u16
+        let crsf_val = if norm >= 0.0 {
+            CRSF_CHANNEL_MID as f32 + norm * (CRSF_CHANNEL_MAX - CRSF_CHANNEL_MID) as f32
+        } else {
+            CRSF_CHANNEL_MID as f32 + norm * (CRSF_CHANNEL_MID - CRSF_CHANNEL_MIN) as f32
+        };
+        (crsf_val.round() as u16).clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX)
     }
 
     pub fn encode_mspv2_ptr(pan: u16, tilt: u16, roll: u16) -> [u8; 15] {
