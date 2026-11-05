@@ -19,14 +19,20 @@ if ! grep -q "rk3568-dwc3-peripheral.dtbo" "${EXTLINUX}"; then
     sed -i '/fdtdir/a \	fdtoverlays /boot/dtbo/rk3568-dwc3-peripheral.dtbo' "${EXTLINUX}"
 fi
 
+# 1b. Forcer l'activation de la sortie HDMI en mode headless (sans écran physique)
+echo "[1b/5] Forçage de la sortie HDMI virtuelle (headless) dans extlinux.conf..."
+if ! grep -q "video=HDMI-A-1" "${EXTLINUX}"; then
+    sed -i '/append/ s/$/ video=HDMI-A-1:1920x1080@60e/' "${EXTLINUX}"
+fi
+
 # 2. Charger le module g_cdc au boot
-echo "[2/4] Ajout du module g_cdc dans /etc/modules..."
+echo "[2/5] Ajout du module g_cdc dans /etc/modules..."
 if ! grep -q "g_cdc" "${ROOTFS}/etc/modules"; then
     echo "g_cdc" >> "${ROOTFS}/etc/modules"
 fi
 
 # 3. Configurer l'IP statique 192.168.1.1 sur usb0
-echo "[3/4] Configuration réseau de usb0 (192.168.1.1/24)..."
+echo "[3/5] Configuration réseau de usb0 (192.168.1.1/24)..."
 cat << 'EOF' > "${ROOTFS}/etc/network/interfaces.d/usb0"
 auto usb0
 allow-hotplug usb0
@@ -53,10 +59,12 @@ mkdir -p "${ROOTFS}/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/usb0-setup.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/usb0-setup.service"
 
 # 4. Ajuster le port vidéo dans controller_settings.cfg vers 5600
-echo "[4/4] Configuration du port vidéo Ruby vers 5600..."
+echo "[4/5] Configuration du port vidéo Ruby vers 5600..."
 if [ -f "${ROOTFS}/home/radxa/ruby/config/controller_settings.cfg" ]; then
     sed -i 's/video_usb: 1 [0-9]\+ 1024/video_usb: 1 5600 1024/g' "${ROOTFS}/home/radxa/ruby/config/controller_settings.cfg"
 fi
+
+echo "[5/5] Synchronisation des fichiers..."
 
 sync
 echo "[+] Configuration terminée avec succès !"
