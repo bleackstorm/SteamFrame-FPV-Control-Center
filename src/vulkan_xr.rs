@@ -5,6 +5,7 @@ use std::ffi::CString;
 
 /// Moteur de rendu OpenXR + Vulkan pour afficher le flux vidéo USB Sphere Link
 /// dans les couches de composition OpenXR (`Equirect2`, `Cylinder`, ou `Quad`).
+#[allow(dead_code)]
 pub struct VulkanXrContext {
     pub vk_entry: ash::Entry,
     pub vk_instance: ash::Instance,
