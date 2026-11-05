@@ -285,7 +285,7 @@ fn run_engine_worker(
     );
 
     // 1. Démarrage Vidéo USB (Mode OTG/RNDIS ou Mode Mini-HDMI UVC)
-    let video_rx_opt = match UsbVideoReceiver::start(
+    let mut video_rx_opt = match UsbVideoReceiver::start(
         &cfg.usb_video_mode,
         &cfg.uvc_device,
         &cfg.usb_bind_ip,
@@ -343,7 +343,7 @@ fn run_engine_worker(
         &recenter_flag,
         &telem_enabled_flag,
         &ht_enabled_flag,
-        video_rx_opt.as_ref(),
+        &mut video_rx_opt,
         &mut telem_rx_opt,
         &mut head_tracker_opt,
     ) {
@@ -362,7 +362,7 @@ fn run_engine_worker(
                 &recenter_flag,
                 &telem_enabled_flag,
                 &ht_enabled_flag,
-                video_rx_opt.as_ref(),
+                &mut video_rx_opt,
                 &mut telem_rx_opt,
                 &mut head_tracker_opt,
             );
@@ -380,7 +380,7 @@ fn try_run_openxr_session(
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
     ht_enabled_flag: &Arc<AtomicBool>,
-    video_rx: Option<&UsbVideoReceiver>,
+    video_rx_opt: &mut Option<UsbVideoReceiver>,
     telem_rx_opt: &mut Option<TelemetryReceiver>,
     head_tracker_opt: &mut Option<NomadHeadTracker>,
 ) -> Result<()> {
@@ -487,6 +487,7 @@ fn try_run_openxr_session(
     let mut fps_counter: u32 = 0;
     let mut fps_timer = Instant::now();
     let mut last_frame_id: u64 = 0;
+    let mut last_rx_retry = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
         let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
@@ -566,15 +567,17 @@ fn try_run_openxr_session(
         let mut new_raw_frame: Option<Vec<u8>> = None;
         let mut has_video_stream = false;
 
-        if let Some(rx) = video_rx {
+        if let Some(rx) = video_rx_opt.as_mut() {
             let lock = rx.latest_frame();
             let guard = lock.lock();
             if let Some(ref vf) = *guard {
-                has_video_stream = true;
-                if vf.frame_id != last_frame_id {
-                    last_frame_id = vf.frame_id;
-                    fps_counter += 1;
-                    new_raw_frame = Some(vf.rgba_data.clone());
+                if vf.received_at.elapsed() < Duration::from_millis(600) {
+                    has_video_stream = true;
+                    if vf.frame_id != last_frame_id {
+                        last_frame_id = vf.frame_id;
+                        fps_counter += 1;
+                        new_raw_frame = Some(vf.rgba_data.clone());
+                    }
                 }
             }
         }
@@ -589,6 +592,48 @@ fn try_run_openxr_session(
                 standby_tick,
                 &mut composited_rgba,
             );
+            OsdOverlay::draw_text(
+                &mut composited_rgba,
+                cfg.video_width,
+                cfg.video_height,
+                (cfg.video_width as i32 / 2) - 230,
+                (cfg.video_height as i32 / 2) + 70,
+                "SIGNAL VRX PERDU - RECHERCHE FLUX UDP 5600...",
+                (cfg.video_height / 360).max(2),
+                [255, 180, 40, 255],
+            );
+
+            // Réarmement / reconnexion automatique du pipeline GStreamer toutes les 2 secondes
+            if last_rx_retry.elapsed() > Duration::from_millis(2000) {
+                last_rx_retry = Instant::now();
+                if let Some(rx) = video_rx_opt.as_mut() {
+                    log::info!("[USB Vidéo] Flux vidéo inactif, réarmement automatique du pipeline...");
+                    if rx.restart().is_err() || rx.is_broken() {
+                        log::warn!("[USB Vidéo] Échec redémarrage doux, reconstruction complète du pipeline...");
+                        *video_rx_opt = UsbVideoReceiver::start(
+                            &cfg.usb_video_mode,
+                            &cfg.uvc_device,
+                            &cfg.usb_bind_ip,
+                            cfg.video_udp_port,
+                            &cfg.codec,
+                            &cfg.stream_transport,
+                            cfg.video_width,
+                            cfg.video_height,
+                        ).ok();
+                    }
+                } else {
+                    *video_rx_opt = UsbVideoReceiver::start(
+                        &cfg.usb_video_mode,
+                        &cfg.uvc_device,
+                        &cfg.usb_bind_ip,
+                        cfg.video_udp_port,
+                        &cfg.codec,
+                        &cfg.stream_transport,
+                        cfg.video_width,
+                        cfg.video_height,
+                    ).ok();
+                }
+            }
         }
 
         let telem_snapshot = telem_rx_opt
@@ -616,7 +661,11 @@ fn try_run_openxr_session(
         if standby_tick % 2 == 0 || last_frame_id % 2 == 0 {
             let mut mon = monitor.lock();
             if fps_timer.elapsed() >= Duration::from_secs(1) {
-                mon.video_fps = fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
+                if has_video_stream {
+                    mon.video_fps = fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
+                } else {
+                    mon.video_fps = 0.0;
+                }
                 fps_counter = 0;
                 fps_timer = Instant::now();
             }
@@ -714,7 +763,7 @@ fn run_desktop_fallback_loop(
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
     ht_enabled_flag: &Arc<AtomicBool>,
-    video_rx: Option<&UsbVideoReceiver>,
+    video_rx_opt: &mut Option<UsbVideoReceiver>,
     telem_rx_opt: &mut Option<TelemetryReceiver>,
     head_tracker_opt: &mut Option<NomadHeadTracker>,
 ) {
@@ -731,6 +780,7 @@ fn run_desktop_fallback_loop(
     let mut last_frame_id: u64 = 0;
     let mut fps_counter: u32 = 0;
     let mut fps_timer = Instant::now();
+    let mut last_rx_retry = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
         let loop_start = Instant::now();
@@ -770,15 +820,17 @@ fn run_desktop_fallback_loop(
         let mut new_raw_frame: Option<Vec<u8>> = None;
         let mut has_video_stream = false;
 
-        if let Some(rx) = video_rx {
+        if let Some(rx) = video_rx_opt.as_mut() {
             let lock = rx.latest_frame();
             let guard = lock.lock();
             if let Some(ref vf) = *guard {
-                has_video_stream = true;
-                if vf.frame_id != last_frame_id {
-                    last_frame_id = vf.frame_id;
-                    fps_counter += 1;
-                    new_raw_frame = Some(vf.rgba_data.clone());
+                if vf.received_at.elapsed() < Duration::from_millis(600) {
+                    has_video_stream = true;
+                    if vf.frame_id != last_frame_id {
+                        last_frame_id = vf.frame_id;
+                        fps_counter += 1;
+                        new_raw_frame = Some(vf.rgba_data.clone());
+                    }
                 }
             }
         }
@@ -793,6 +845,48 @@ fn run_desktop_fallback_loop(
                 standby_tick,
                 &mut composited_rgba,
             );
+            OsdOverlay::draw_text(
+                &mut composited_rgba,
+                cfg.video_width,
+                cfg.video_height,
+                (cfg.video_width as i32 / 2) - 230,
+                (cfg.video_height as i32 / 2) + 70,
+                "SIGNAL VRX PERDU - RECHERCHE FLUX UDP 5600...",
+                (cfg.video_height / 360).max(2),
+                [255, 180, 40, 255],
+            );
+
+            // Réarmement / reconnexion automatique du pipeline GStreamer toutes les 2 secondes
+            if last_rx_retry.elapsed() > Duration::from_millis(2000) {
+                last_rx_retry = Instant::now();
+                if let Some(rx) = video_rx_opt.as_mut() {
+                    log::info!("[USB Vidéo] Flux vidéo inactif, réarmement automatique du pipeline...");
+                    if rx.restart().is_err() || rx.is_broken() {
+                        log::warn!("[USB Vidéo] Échec redémarrage doux, reconstruction complète du pipeline...");
+                        *video_rx_opt = UsbVideoReceiver::start(
+                            &cfg.usb_video_mode,
+                            &cfg.uvc_device,
+                            &cfg.usb_bind_ip,
+                            cfg.video_udp_port,
+                            &cfg.codec,
+                            &cfg.stream_transport,
+                            cfg.video_width,
+                            cfg.video_height,
+                        ).ok();
+                    }
+                } else {
+                    *video_rx_opt = UsbVideoReceiver::start(
+                        &cfg.usb_video_mode,
+                        &cfg.uvc_device,
+                        &cfg.usb_bind_ip,
+                        cfg.video_udp_port,
+                        &cfg.codec,
+                        &cfg.stream_transport,
+                        cfg.video_width,
+                        cfg.video_height,
+                    ).ok();
+                }
+            }
         }
 
         let telem_snapshot = telem_rx_opt
@@ -818,7 +912,11 @@ fn run_desktop_fallback_loop(
         {
             let mut mon = monitor.lock();
             if fps_timer.elapsed() >= Duration::from_secs(1) {
-                mon.video_fps = fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
+                if has_video_stream {
+                    mon.video_fps = fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
+                } else {
+                    mon.video_fps = 0.0;
+                }
                 fps_counter = 0;
                 fps_timer = Instant::now();
             }
