@@ -77,15 +77,19 @@ impl DomeWarpLut {
     }
 
     pub fn apply(&self, input_rgba: &[u8], output_rgba: &mut [u8]) {
-        if !self.enabled || input_rgba.len() < (self.width * self.height * 4) as usize {
-            output_rgba.copy_from_slice(input_rgba);
+        let expected_len = (self.width * self.height * 4) as usize;
+        if !self.enabled || input_rgba.len() < expected_len || output_rgba.len() < expected_len {
+            let copy_len = output_rgba.len().min(input_rgba.len());
+            output_rgba[..copy_len].copy_from_slice(&input_rgba[..copy_len]);
             return;
         }
 
         for (dst_pixel_idx, &src_byte_idx) in self.src_byte_offsets.iter().enumerate() {
             let dst_byte_idx = dst_pixel_idx * 4;
-            output_rgba[dst_byte_idx..dst_byte_idx + 4]
-                .copy_from_slice(&input_rgba[src_byte_idx..src_byte_idx + 4]);
+            if src_byte_idx + 4 <= input_rgba.len() && dst_byte_idx + 4 <= output_rgba.len() {
+                output_rgba[dst_byte_idx..dst_byte_idx + 4]
+                    .copy_from_slice(&input_rgba[src_byte_idx..src_byte_idx + 4]);
+            }
         }
     }
 }
