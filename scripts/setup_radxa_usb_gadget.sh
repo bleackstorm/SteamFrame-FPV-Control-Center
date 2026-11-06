@@ -1,28 +1,46 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOTFS="/run/media/bleack/rootfs"
+ROOTFS="${1:-/run/media/${USER:-bleack}/rootfs}"
 
 if [ ! -d "${ROOTFS}/etc" ]; then
     echo "Erreur : La partition rootfs n'est pas montée dans ${ROOTFS}"
+    echo "Usage  : $0 [/chemin/vers/rootfs]"
     exit 1
 fi
 
-echo "=== Configuration du mode USB Gadget (RNDIS / CDC) sur la Radxa Zero 3W ==="
+echo "=== Configuration du mode USB Gadget (RNDIS / CDC) sur la Radxa Zero 3W (${ROOTFS}) ==="
 
 # 1. Activer l'overlay device-tree rk3568-dwc3-peripheral
-echo "[1/4] Activation de l'overlay DWC3 Peripheral mode..."
-cp "${ROOTFS}/boot/dtbo/rk3568-dwc3-peripheral.dtbo.disabled" "${ROOTFS}/boot/dtbo/rk3568-dwc3-peripheral.dtbo"
+echo "[1/5] Activation de l'overlay DWC3 Peripheral mode..."
+if [ -f "${ROOTFS}/boot/dtbo/rk3568-dwc3-peripheral.dtbo.disabled" ]; then
+    cp "${ROOTFS}/boot/dtbo/rk3568-dwc3-peripheral.dtbo.disabled" "${ROOTFS}/boot/dtbo/rk3568-dwc3-peripheral.dtbo"
+fi
 
 EXTLINUX="${ROOTFS}/boot/extlinux/extlinux.conf"
-if ! grep -q "rk3568-dwc3-peripheral.dtbo" "${EXTLINUX}"; then
+if [ -f "${EXTLINUX}" ] && ! grep -q "rk3568-dwc3-peripheral.dtbo" "${EXTLINUX}"; then
     sed -i '/fdtdir/a \	fdtoverlays /boot/dtbo/rk3568-dwc3-peripheral.dtbo' "${EXTLINUX}"
 fi
 
-# 1b. Forcer l'activation de la sortie HDMI en mode headless (sans écran physique)
-echo "[1b/5] Forçage de la sortie HDMI virtuelle (headless) dans extlinux.conf..."
-if ! grep -q "video=HDMI-A-1" "${EXTLINUX}"; then
-    sed -i '/append/ s/$/ video=HDMI-A-1:1920x1080@60e/' "${EXTLINUX}"
+# 1b. Forcer l'activation de la sortie HDMI en mode headless (1280x720@60e cohérent avec Ruby)
+# et persister dans /etc/default/u-boot pour survivre à u-boot-update
+echo "[1b/5] Forçage de la sortie HDMI virtuelle (headless 1280x720@60e)..."
+HDMI_PARAMS="drm.edid_firmware=HDMI-A-1:edid/edid.bin video=HDMI-A-1:1280x720@60e"
+if [ -f "${EXTLINUX}" ]; then
+    if ! grep -q "video=HDMI-A-1" "${EXTLINUX}"; then
+        sed -i "/append/ s|\$| ${HDMI_PARAMS}|" "${EXTLINUX}"
+    else
+        sed -i "s|video=HDMI-A-1:[^ ]*|video=HDMI-A-1:1280x720@60e|g" "${EXTLINUX}"
+    fi
+fi
+
+UBOOT_DEFAULT="${ROOTFS}/etc/default/u-boot"
+if [ -f "${UBOOT_DEFAULT}" ]; then
+    if ! grep -q "video=HDMI-A-1" "${UBOOT_DEFAULT}"; then
+        sed -i "s|^U_BOOT_PARAMETERS=\"\\(.*\\)\"|U_BOOT_PARAMETERS=\"\\1 ${HDMI_PARAMS}\"|" "${UBOOT_DEFAULT}"
+    else
+        sed -i "s|video=HDMI-A-1:[^ \"]*|video=HDMI-A-1:1280x720@60e|g" "${UBOOT_DEFAULT}"
+    fi
 fi
 
 # 2. Charger le module g_cdc au boot

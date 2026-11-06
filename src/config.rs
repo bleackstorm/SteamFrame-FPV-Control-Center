@@ -57,11 +57,11 @@ pub struct AppConfig {
     pub camera_fov_deg: f32,
 
     /// Coefficient de correction radiale k1 de la lentille M12 140° (0.0 = désactivé, ex: -0.14)
-    #[arg(long, default_value_t = -0.14)]
+    #[arg(long, default_value_t = -0.14, allow_hyphen_values = true)]
     pub lens_k1: f32,
 
     /// Coefficient de correction radiale k2 de la lentille M12 140°
-    #[arg(long, default_value_t = 0.03)]
+    #[arg(long, default_value_t = 0.03, allow_hyphen_values = true)]
     pub lens_k2: f32,
 
     /// Largeur de la texture swapchain OpenXR (résolution vidéo cible)

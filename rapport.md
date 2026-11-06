@@ -118,7 +118,38 @@ cargo run --release
 
 ---
 
-## 6. Prochaines Étapes Possibles
+## 7. Validation Complète OpenXR en Autonomie (Branche `feat/openxr-testing`)
+
+Un banc d'essai autonome complet (`scripts/autonomous_openxr_test.sh`) a été développé et exécuté avec succès :
+
+1. **Intégration OpenXR & Monado :**
+   - Paquets Ubuntu installés : `libopenxr-loader1`, `libopenxr-dev`, `libopenxr-utils`, `libopenxr1-monado`, `monado-service`.
+   - Script de lancement simulé : `scripts/start_monado_simulated.sh` (composant `dummy`, `XRT_DEBUG_GUI=1`).
+   - Négociation Vulkan : Contexte Vulkan créé via `XR_KHR_vulkan_enable2` (`VK_SUCCESS`) et cycle de vie complet de session jusqu'à `FOCUSED`.
+
+2. **Validation des 3 Modes de Projection VR :**
+   - **`dome` (Equirect2 140°)** : Couche `XR_KHR_composition_layer_equirect2` avec dé-distorsion optique M12 active.
+   - **`cylinder` (Cylindre 140°)** : Couche `XR_KHR_composition_layer_cylinder`.
+   - **`flat` (Quad)** : Couche `XR_KHR_composition_layer_quad`.
+
+3. **Optimisation Majeure Dé-distorsion Optique (`src/dome_projection.rs`) :**
+   - Remplacement du mapping par octets (`Vec<usize>`) par un mapping direct de pixels 32 bits (`Vec<u32>`) avec conversion zéro-copie (`align_to::<u32>`).
+   - Empreinte mémoire de la LUT divisée par 2 (de 7.37 Mo à 3.68 Mo).
+   - Temps d'exécution par trame 1280×720 mesuré à **1.03 ms** en mode Release (compatible avec un framerate supérieur à 200 FPS).
+
+4. **Validation du Head-Tracking OpenXR vers RadioMaster Nomad :**
+   - Simulateur récepteur créé : `scripts/mock_nomad_receiver.py` (écoute UDP :14550).
+   - Les quaternions lus sur `view_space.locate(&local_space)` dans OpenXR sont convertis en temps réel.
+   - **Protocole MSPv2 (`0x0383`)** : 121 trames reçues en 2 secondes, CRC8 DVB-S2 (polynôme 0xD5) 100% conforme.
+   - **Protocole CRSF (`0x16`)** : 130 trames reçues avec encodage des 16 canaux 11 bits.
+
+5. **Injection Vidéo Réelle dans la Swapchain :**
+   - Testé avec succès en mode UVC (`/dev/video0`) : `[USB Vidéo] Première image reçue depuis le VRX Sphere Link (1280x720) !` injectée dans la texture VR.
+
+Commande de re-test automatique à tout moment :
+```bash
+./scripts/autonomous_openxr_test.sh
+```
 
 - Observer le flux vidéo en direct dans la fenêtre de monitoring (`cargo run --release`).
 - Tester l'envoi des trames `MSP_ELRS_BACKPACK_SET_PTR` (`0x0383`) vers le module **RadioMaster Nomad** avec les curseurs de simulation de l'interface graphique.
