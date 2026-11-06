@@ -547,11 +547,13 @@ fn try_run_openxr_session(
     );
     let mut composited_rgba = vec![0u8; (cfg.video_width * cfg.video_height * 4) as usize];
 
-    let local_space = vk_xr
+    let session = vk_xr
         .session
+        .as_ref()
+        .context("Session OpenXR non initialisée")?;
+    let local_space = session
         .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
-    let view_space = vk_xr
-        .session
+    let view_space = session
         .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)?;
 
     let aspect = cfg.video_width as f32 / cfg.video_height as f32;
@@ -561,18 +563,58 @@ fn try_run_openxr_session(
 
     let mut event_storage = xr::EventDataBuffer::new();
     let mut session_running = false;
+    let mut exiting = false;
+    let mut exit_deadline: Option<Instant> = None;
     let mut first_pose = true;
     let mut standby_tick: u32 = 0;
     let mut fps_counter: u32 = 0;
     let mut fps_timer = Instant::now();
     let mut last_frame_id: u64 = 0;
 
-    while !stop_flag.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Relaxed) || session_running {
         let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
         sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
 
         let ht_on = ht_enabled_flag.load(Ordering::Relaxed);
         sync_head_tracker(cfg, ht_on, head_tracker_opt, monitor);
+
+        // Si l'arrêt de l'application est demandé et que la session tourne encore, notifier proprement le runtime
+        if stop_flag.load(Ordering::Relaxed) && !exiting {
+            exiting = true;
+            exit_deadline = Some(Instant::now() + Duration::from_millis(1500));
+            log::info!("[OpenXR] Arrêt demandé, notification du runtime (request_exit)...");
+            if let Some(ref s) = vk_xr.session {
+                match s.request_exit() {
+                    Ok(()) => {}
+                    Err(xr::sys::Result::ERROR_SESSION_NOT_RUNNING) => {
+                        session_running = false;
+                        break;
+                    }
+                    Err(e) => {
+                        log::warn!("[OpenXR] Erreur lors de request_exit : {}", e);
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Si en cours de sortie et dépassement du délai de grâce
+        if exiting {
+            if let Some(deadline) = exit_deadline {
+                if Instant::now() > deadline {
+                    log::warn!("[OpenXR] Timeout attente transition STOPPING, fin de session forcée.");
+                    if session_running {
+                        if let Some(ref s) = vk_xr.session {
+                            let _ = s.end();
+                        }
+                        session_running = false;
+                    }
+                    break;
+                }
+            }
+        }
 
         while let Some(event) = instance.poll_event(&mut event_storage)? {
             use xr::Event::*;
@@ -581,17 +623,26 @@ fn try_run_openxr_session(
                     log::info!("[OpenXR] Changement d'état session : {:?}", e.state());
                     match e.state() {
                         xr::SessionState::READY => {
-                            vk_xr
-                                .session
-                                .begin(xr::ViewConfigurationType::PRIMARY_STEREO)?;
-                            session_running = true;
+                            if !exiting {
+                                if let Some(ref s) = vk_xr.session {
+                                    s.begin(xr::ViewConfigurationType::PRIMARY_STEREO)?;
+                                    session_running = true;
+                                }
+                            }
                         }
                         xr::SessionState::STOPPING => {
-                            vk_xr.session.end()?;
+                            log::info!("[OpenXR] État STOPPING reçu, appel de session.end()...");
+                            if let Some(ref s) = vk_xr.session {
+                                let _ = s.end();
+                            }
                             session_running = false;
+                            if exiting {
+                                break;
+                            }
                         }
                         xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
-                            return Ok(());
+                            session_running = false;
+                            break;
                         }
                         _ => {}
                     }
@@ -599,18 +650,29 @@ fn try_run_openxr_session(
                 ReferenceSpaceChangePending(_) => {
                     first_pose = true;
                 }
-                InstanceLossPending(_) => return Ok(()),
+                InstanceLossPending(_) => {
+                    session_running = false;
+                    break;
+                }
                 _ => {}
             }
         }
 
-        if !session_running {
+        if !session_running || exiting {
             thread::sleep(Duration::from_millis(10));
             continue;
         }
 
-        let xr_frame_state = vk_xr.frame_wait.wait()?;
-        vk_xr.frame_stream.begin()?;
+        let xr_frame_state = vk_xr
+            .frame_wait
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("FrameWaiter absent"))?
+            .wait()?;
+        let frame_stream = vk_xr
+            .frame_stream
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
+        frame_stream.begin()?;
 
         let location = view_space.locate(&local_space, xr_frame_state.predicted_display_time)?;
         let mut current_pose = HeadPoseSample::default();
@@ -634,11 +696,15 @@ fn try_run_openxr_session(
         }
 
         if !xr_frame_state.should_render {
-            vk_xr.frame_stream.end(
-                xr_frame_state.predicted_display_time,
-                xr::EnvironmentBlendMode::OPAQUE,
-                &[],
-            )?;
+            vk_xr
+                .frame_stream
+                .as_mut()
+                .unwrap()
+                .end(
+                    xr_frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[],
+                )?;
             continue;
         }
 
@@ -725,8 +791,12 @@ fn try_run_openxr_session(
             mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
         }
 
+        let swapchain_ref = vk_xr
+            .swapchain
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Swapchain absent"))?;
         let sub_image = xr::SwapchainSubImage::new()
-            .swapchain(&vk_xr.swapchain)
+            .swapchain(swapchain_ref)
             .image_array_index(0)
             .image_rect(xr::Rect2Di {
                 offset: xr::Offset2Di { x: 0, y: 0 },
@@ -736,6 +806,10 @@ fn try_run_openxr_session(
                 },
             });
 
+        let frame_stream = vk_xr
+            .frame_stream
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
         match active_proj {
             ProjectionMode::Dome140 => {
                 let equirect_layer = xr::CompositionLayerEquirect2KHR::new()
@@ -748,7 +822,7 @@ fn try_run_openxr_session(
                     .upper_vertical_angle(half_vert_fov_rad)
                     .lower_vertical_angle(-half_vert_fov_rad);
 
-                vk_xr.frame_stream.end(
+                frame_stream.end(
                     xr_frame_state.predicted_display_time,
                     xr::EnvironmentBlendMode::OPAQUE,
                     &[&equirect_layer],
@@ -764,7 +838,7 @@ fn try_run_openxr_session(
                     .central_angle(horizontal_fov_rad)
                     .aspect_ratio(aspect);
 
-                vk_xr.frame_stream.end(
+                frame_stream.end(
                     xr_frame_state.predicted_display_time,
                     xr::EnvironmentBlendMode::OPAQUE,
                     &[&cylinder_layer],
@@ -790,7 +864,7 @@ fn try_run_openxr_session(
                         height: screen_height_m,
                     });
 
-                vk_xr.frame_stream.end(
+                frame_stream.end(
                     xr_frame_state.predicted_display_time,
                     xr::EnvironmentBlendMode::OPAQUE,
                     &[&quad_layer],
@@ -798,6 +872,18 @@ fn try_run_openxr_session(
             }
         }
     }
+
+    if session_running {
+        log::warn!("[OpenXR] Sortie de boucle avec session encore active, appel de session.end()...");
+        if let Some(ref s) = vk_xr.session {
+            let _ = s.end();
+        }
+    }
+
+    // Libération stricte dans l'ordre hiérarchique : Espaces -> Swapchain/Session -> Vulkan
+    drop(view_space);
+    drop(local_space);
+    drop(vk_xr);
 
     Ok(())
 }
