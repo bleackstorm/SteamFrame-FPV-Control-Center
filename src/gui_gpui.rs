@@ -69,14 +69,14 @@ pub struct SteamFrameGpuiApp {
 }
 
 impl SteamFrameGpuiApp {
-    pub fn new(cfg: AppConfig, log_buffer: Arc<Mutex<LogBuffer>>) -> Self {
+    pub fn new(
+        cfg: AppConfig,
+        log_buffer: Arc<Mutex<LogBuffer>>,
+        engine: Arc<Mutex<FpvEngineController>>,
+        controls: EngineControlHandle,
+        engine_monitor: Arc<Mutex<RuntimeMonitor>>,
+    ) -> Self {
         let log_revision = log_buffer.lock().revision.clone();
-        let mut engine =
-            FpvEngineController::new(cfg.telemetry_enabled, cfg.head_tracking_enabled);
-        engine.start(cfg.clone());
-        let controls = engine.control_handle();
-        let engine_monitor = Arc::clone(&engine.monitor);
-        let engine = Arc::new(Mutex::new(engine));
 
         Self {
             cfg,
@@ -282,6 +282,13 @@ impl SteamFrameGpuiApp {
         ) {
             let _ = ht.send_pose(glam::Quat::IDENTITY);
         }
+    }
+}
+
+impl Drop for SteamFrameGpuiApp {
+    fn drop(&mut self) {
+        log::info!("[SteamFrameGpuiApp] Fermeture de l'interface IHM, arrêt propre du moteur FPV...");
+        self.engine.lock().stop();
     }
 }
 
@@ -1706,8 +1713,18 @@ impl SteamFrameGpuiApp {
 
 pub fn run_gpui_app(cfg: AppConfig, log_buffer: Arc<Mutex<LogBuffer>>) -> Result<()> {
     Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
+        let mut engine =
+            FpvEngineController::new(cfg.telemetry_enabled, cfg.head_tracking_enabled);
+        engine.start(cfg.clone());
+        let controls = engine.control_handle();
+        let engine_monitor = Arc::clone(&engine.monitor);
+        let engine = Arc::new(Mutex::new(engine));
+        let engine_for_close = Arc::clone(&engine);
+
+        cx.on_window_closed(move |cx| {
             if cx.windows().is_empty() {
+                log::info!("[GPUI] Dernière fenêtre fermée, arrêt propre et complet du moteur FPV...");
+                engine_for_close.lock().stop();
                 cx.quit();
             }
         })
@@ -1723,7 +1740,15 @@ pub fn run_gpui_app(cfg: AppConfig, log_buffer: Arc<Mutex<LogBuffer>>) -> Result
             },
             |window, cx| {
                 // Création du modèle réactif de l'application
-                let app_view = cx.new(|_| SteamFrameGpuiApp::new(cfg.clone(), log_buffer.clone()));
+                let app_view = cx.new(|_| {
+                    SteamFrameGpuiApp::new(
+                        cfg.clone(),
+                        log_buffer.clone(),
+                        engine,
+                        controls,
+                        engine_monitor,
+                    )
+                });
 
                 // Boucle de rafraîchissement 60 FPS synchronisée avec le moteur FPV
                 let weak_view = app_view.downgrade();
