@@ -176,6 +176,15 @@ impl FpvEngineController {
             log::info!("[Moteur FPV] Arrêt et jonction du thread worker...");
             let _ = handle.join();
         }
+
+        // Sur Linux, s'assurer que la fenêtre de simulation de Monado ne reste pas bloquée
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "monado.service"])
+                .output();
+        }
+
         let mut mon = self.monitor.lock();
         mon.usb_video_status = SubsystemStatus::Stopped;
         mon.openxr_status = SubsystemStatus::Stopped;
