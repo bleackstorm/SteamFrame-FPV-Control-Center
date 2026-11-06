@@ -15,6 +15,8 @@ fi
 # Variables Monado pour activer le pilote simulé et l'affichage fenêtré de debug
 export U_DRIVER=dummy
 export XRT_COMPOSITOR_COMPUTE=0
+export XRT_DEBUG_GUI=1
+export XRT_CURATED_GUI=1
 export IPC_USE_DEBUG_GUI=1
 export IPC_EXIT_ON_DISCONNECT=0
 
