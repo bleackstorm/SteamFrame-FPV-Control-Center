@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::dome_projection::{DomeWarpLut, ProjectionMode};
 use crate::nomad_elrs::{HeadPoseSample, NomadHeadTracker};
 use crate::telemetry_osd::{OsdOverlay, TelemetryReceiver, TelemetryState};
-use crate::video_usb::UsbVideoReceiver;
+use crate::video_usb::{UsbVideoReceiver, VideoLinkState};
 use crate::vulkan_xr::VulkanXrContext;
 use anyhow::{Context, Result};
 use glam::{EulerRot, Quat};
@@ -66,6 +66,42 @@ impl Default for RuntimeMonitor {
     }
 }
 
+/// Poignée légère et sans verrou permettant à l'interface graphique de piloter
+/// les commandes temps réel (Tare, OSD, Head-Tracking) sans jamais bloquer sur
+/// le Mutex de cycle de vie du moteur (`start` / `stop`).
+#[derive(Clone)]
+pub struct EngineControlHandle {
+    recenter_flag: Arc<AtomicBool>,
+    telemetry_enabled_flag: Arc<AtomicBool>,
+    head_tracking_enabled_flag: Arc<AtomicBool>,
+}
+
+impl EngineControlHandle {
+    pub fn request_recenter(&self) {
+        self.recenter_flag.store(true, Ordering::Release);
+    }
+
+    pub fn set_telemetry_enabled(&self, enabled: bool) {
+        let prev = self.telemetry_enabled_flag.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            log::info!(
+                "[Action Utilisateur] Télémétrie & OSD basculés sur : {}",
+                if enabled { "ON (Activé)" } else { "OFF (Désactivé)" }
+            );
+        }
+    }
+
+    pub fn set_head_tracking_enabled(&self, enabled: bool) {
+        let prev = self.head_tracking_enabled_flag.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            log::info!(
+                "[Action Utilisateur] Suivi de Tête (RadioMaster Nomad) basculé sur : {}",
+                if enabled { "ON (Activé)" } else { "OFF (Désactivé)" }
+            );
+        }
+    }
+}
+
 pub struct FpvEngineController {
     pub monitor: Arc<Mutex<RuntimeMonitor>>,
     stop_flag: Arc<AtomicBool>,
@@ -84,6 +120,14 @@ impl FpvEngineController {
             telemetry_enabled_flag: Arc::new(AtomicBool::new(initial_telemetry_enabled)),
             head_tracking_enabled_flag: Arc::new(AtomicBool::new(initial_head_tracking_enabled)),
             worker_handle: None,
+        }
+    }
+
+    pub fn control_handle(&self) -> EngineControlHandle {
+        EngineControlHandle {
+            recenter_flag: Arc::clone(&self.recenter_flag),
+            telemetry_enabled_flag: Arc::clone(&self.telemetry_enabled_flag),
+            head_tracking_enabled_flag: Arc::clone(&self.head_tracking_enabled_flag),
         }
     }
 
@@ -132,6 +176,15 @@ impl FpvEngineController {
             log::info!("[Moteur FPV] Arrêt et jonction du thread worker...");
             let _ = handle.join();
         }
+
+        // Sur Linux, s'assurer que la fenêtre de simulation de Monado ne reste pas bloquée
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", "monado.service"])
+                .output();
+        }
+
         let mut mon = self.monitor.lock();
         mon.usb_video_status = SubsystemStatus::Stopped;
         mon.openxr_status = SubsystemStatus::Stopped;
@@ -269,6 +322,41 @@ fn sync_head_tracker(
     }
 }
 
+fn sync_video_status(
+    cfg: &AppConfig,
+    video_rx_opt: Option<&UsbVideoReceiver>,
+    monitor: &Arc<Mutex<RuntimeMonitor>>,
+) {
+    let status_desc = if cfg.usb_video_mode.eq_ignore_ascii_case("uvc") {
+        format!("Mini-HDMI UVC ({})", cfg.uvc_device)
+    } else {
+        format!(
+            "USB OTG RNDIS {}:{} ({}/{})",
+            cfg.usb_bind_ip,
+            cfg.video_udp_port,
+            cfg.codec.to_uppercase(),
+            cfg.stream_transport.to_uppercase()
+        )
+    };
+
+    let next_status = match video_rx_opt.map(|rx| rx.link_state()) {
+        Some(VideoLinkState::Live) => SubsystemStatus::Running(status_desc),
+        Some(VideoLinkState::Waiting) => {
+            SubsystemStatus::Warning(format!("En attente flux ({})", status_desc))
+        }
+        Some(VideoLinkState::Lost) => {
+            SubsystemStatus::Warning(format!("Signal perdu ({})", status_desc))
+        }
+        Some(VideoLinkState::Error(e)) => SubsystemStatus::Error(e),
+        None => SubsystemStatus::Error("Pipeline vidéo non initialisé".to_string()),
+    };
+
+    let mut mon = monitor.lock();
+    if mon.usb_video_status != next_status {
+        mon.usb_video_status = next_status;
+    }
+}
+
 fn run_engine_worker(
     cfg: AppConfig,
     monitor: Arc<Mutex<RuntimeMonitor>>,
@@ -284,8 +372,8 @@ fn run_engine_worker(
         cfg.usb_video_mode
     );
 
-    // 1. Démarrage Vidéo USB (Mode OTG/RNDIS ou Mode Mini-HDMI UVC)
-    let mut video_rx_opt = match UsbVideoReceiver::start(
+    // 1. Démarrage Vidéo USB (Mode OTG/RNDIS ou Mode Mini-HDMI UVC) avec superviseur autonome
+    let video_rx_opt = match UsbVideoReceiver::start(
         &cfg.usb_video_mode,
         &cfg.uvc_device,
         &cfg.usb_bind_ip,
@@ -296,18 +384,7 @@ fn run_engine_worker(
         cfg.video_height,
     ) {
         Ok(rx) => {
-            let status_desc = if cfg.usb_video_mode.eq_ignore_ascii_case("uvc") {
-                format!("Mini-HDMI UVC ({})", cfg.uvc_device)
-            } else {
-                format!(
-                    "USB OTG RNDIS {}:{} ({}/{})",
-                    cfg.usb_bind_ip,
-                    cfg.video_udp_port,
-                    cfg.codec.to_uppercase(),
-                    cfg.stream_transport.to_uppercase()
-                )
-            };
-            monitor.lock().usb_video_status = SubsystemStatus::Running(status_desc);
+            sync_video_status(&cfg, Some(&rx), &monitor);
             Some(rx)
         }
         Err(e) => {
@@ -336,37 +413,48 @@ fn run_engine_worker(
     );
 
     // 4. Tentative d'initialisation OpenXR sur le Steam Frame
-    if let Err(xr_err) = try_run_openxr_session(
+    let xr_res = try_run_openxr_session(
         &cfg,
         &monitor,
         &stop_flag,
         &recenter_flag,
         &telem_enabled_flag,
         &ht_enabled_flag,
-        &mut video_rx_opt,
+        video_rx_opt.as_ref(),
         &mut telem_rx_opt,
         &mut head_tracker_opt,
-    ) {
-        if !stop_flag.load(Ordering::Relaxed) {
-            log::warn!(
-                "[OpenXR] Session VR indisponible ({}). Bascule automatique en mode Monitoring Bureau / Simulation.",
-                xr_err
-            );
-            monitor.lock().openxr_status =
-                SubsystemStatus::Warning(format!("Mode Bureau (OpenXR inactif : {})", xr_err));
+    );
 
-            run_desktop_fallback_loop(
-                &cfg,
-                &monitor,
-                &stop_flag,
-                &recenter_flag,
-                &telem_enabled_flag,
-                &ht_enabled_flag,
-                &mut video_rx_opt,
-                &mut telem_rx_opt,
-                &mut head_tracker_opt,
-            );
+    if !stop_flag.load(Ordering::Acquire) {
+        match xr_res {
+            Err(xr_err) => {
+                log::warn!(
+                    "[OpenXR] Session VR indisponible ({}). Bascule automatique en mode Monitoring Bureau / Simulation.",
+                    xr_err
+                );
+                monitor.lock().openxr_status =
+                    SubsystemStatus::Warning(format!("Mode Bureau (OpenXR inactif : {})", xr_err));
+            }
+            Ok(()) => {
+                log::warn!(
+                    "[OpenXR] Session VR terminée par le runtime. Bascule automatique en mode Monitoring Bureau / Simulation."
+                );
+                monitor.lock().openxr_status =
+                    SubsystemStatus::Warning("Mode Bureau (Session OpenXR terminée)".to_string());
+            }
         }
+
+        run_desktop_fallback_loop(
+            &cfg,
+            &monitor,
+            &stop_flag,
+            &recenter_flag,
+            &telem_enabled_flag,
+            &ht_enabled_flag,
+            video_rx_opt.as_ref(),
+            &mut telem_rx_opt,
+            &mut head_tracker_opt,
+        );
     }
 
     log::info!("[Moteur FPV] Tous les sous-systèmes ont été arrêtés.");
@@ -380,7 +468,7 @@ fn try_run_openxr_session(
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
     ht_enabled_flag: &Arc<AtomicBool>,
-    video_rx_opt: &mut Option<UsbVideoReceiver>,
+    video_rx_opt: Option<&UsbVideoReceiver>,
     telem_rx_opt: &mut Option<TelemetryReceiver>,
     head_tracker_opt: &mut Option<NomadHeadTracker>,
 ) -> Result<()> {
@@ -468,11 +556,13 @@ fn try_run_openxr_session(
     );
     let mut composited_rgba = vec![0u8; (cfg.video_width * cfg.video_height * 4) as usize];
 
-    let local_space = vk_xr
+    let session = vk_xr
         .session
+        .as_ref()
+        .context("Session OpenXR non initialisée")?;
+    let local_space = session
         .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
-    let view_space = vk_xr
-        .session
+    let view_space = session
         .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)?;
 
     let aspect = cfg.video_width as f32 / cfg.video_height as f32;
@@ -482,19 +572,58 @@ fn try_run_openxr_session(
 
     let mut event_storage = xr::EventDataBuffer::new();
     let mut session_running = false;
+    let mut exiting = false;
+    let mut exit_deadline: Option<Instant> = None;
     let mut first_pose = true;
     let mut standby_tick: u32 = 0;
     let mut fps_counter: u32 = 0;
     let mut fps_timer = Instant::now();
     let mut last_frame_id: u64 = 0;
-    let mut last_rx_retry = Instant::now();
 
-    while !stop_flag.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Relaxed) || session_running {
         let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
         sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
 
         let ht_on = ht_enabled_flag.load(Ordering::Relaxed);
         sync_head_tracker(cfg, ht_on, head_tracker_opt, monitor);
+
+        // Si l'arrêt de l'application est demandé et que la session tourne encore, notifier proprement le runtime
+        if stop_flag.load(Ordering::Relaxed) && !exiting {
+            exiting = true;
+            exit_deadline = Some(Instant::now() + Duration::from_millis(1500));
+            log::info!("[OpenXR] Arrêt demandé, notification du runtime (request_exit)...");
+            if let Some(ref s) = vk_xr.session {
+                match s.request_exit() {
+                    Ok(()) => {}
+                    Err(xr::sys::Result::ERROR_SESSION_NOT_RUNNING) => {
+                        session_running = false;
+                        break;
+                    }
+                    Err(e) => {
+                        log::warn!("[OpenXR] Erreur lors de request_exit : {}", e);
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Si en cours de sortie et dépassement du délai de grâce
+        if exiting {
+            if let Some(deadline) = exit_deadline {
+                if Instant::now() > deadline {
+                    log::warn!("[OpenXR] Timeout attente transition STOPPING, fin de session forcée.");
+                    if session_running {
+                        if let Some(ref s) = vk_xr.session {
+                            let _ = s.end();
+                        }
+                        session_running = false;
+                    }
+                    break;
+                }
+            }
+        }
 
         while let Some(event) = instance.poll_event(&mut event_storage)? {
             use xr::Event::*;
@@ -503,17 +632,26 @@ fn try_run_openxr_session(
                     log::info!("[OpenXR] Changement d'état session : {:?}", e.state());
                     match e.state() {
                         xr::SessionState::READY => {
-                            vk_xr
-                                .session
-                                .begin(xr::ViewConfigurationType::PRIMARY_STEREO)?;
-                            session_running = true;
+                            if !exiting {
+                                if let Some(ref s) = vk_xr.session {
+                                    s.begin(xr::ViewConfigurationType::PRIMARY_STEREO)?;
+                                    session_running = true;
+                                }
+                            }
                         }
                         xr::SessionState::STOPPING => {
-                            vk_xr.session.end()?;
+                            log::info!("[OpenXR] État STOPPING reçu, appel de session.end()...");
+                            if let Some(ref s) = vk_xr.session {
+                                let _ = s.end();
+                            }
                             session_running = false;
+                            if exiting {
+                                break;
+                            }
                         }
                         xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
-                            return Ok(());
+                            session_running = false;
+                            break;
                         }
                         _ => {}
                     }
@@ -521,18 +659,29 @@ fn try_run_openxr_session(
                 ReferenceSpaceChangePending(_) => {
                     first_pose = true;
                 }
-                InstanceLossPending(_) => return Ok(()),
+                InstanceLossPending(_) => {
+                    session_running = false;
+                    break;
+                }
                 _ => {}
             }
         }
 
-        if !session_running {
+        if !session_running || exiting {
             thread::sleep(Duration::from_millis(10));
             continue;
         }
 
-        let xr_frame_state = vk_xr.frame_wait.wait()?;
-        vk_xr.frame_stream.begin()?;
+        let xr_frame_state = vk_xr
+            .frame_wait
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("FrameWaiter absent"))?
+            .wait()?;
+        let frame_stream = vk_xr
+            .frame_stream
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
+        frame_stream.begin()?;
 
         let location = view_space.locate(&local_space, xr_frame_state.predicted_display_time)?;
         let mut current_pose = HeadPoseSample::default();
@@ -556,18 +705,22 @@ fn try_run_openxr_session(
         }
 
         if !xr_frame_state.should_render {
-            vk_xr.frame_stream.end(
-                xr_frame_state.predicted_display_time,
-                xr::EnvironmentBlendMode::OPAQUE,
-                &[],
-            )?;
+            vk_xr
+                .frame_stream
+                .as_mut()
+                .unwrap()
+                .end(
+                    xr_frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[],
+                )?;
             continue;
         }
 
         let mut new_raw_frame: Option<Vec<u8>> = None;
         let mut has_video_stream = false;
 
-        if let Some(rx) = video_rx_opt.as_mut() {
+        if let Some(rx) = video_rx_opt {
             let lock = rx.latest_frame();
             let guard = lock.lock();
             if let Some(ref vf) = *guard {
@@ -602,38 +755,6 @@ fn try_run_openxr_session(
                 (cfg.video_height / 360).max(2),
                 [255, 180, 40, 255],
             );
-
-            // Réarmement / reconnexion automatique du pipeline GStreamer toutes les 2 secondes
-            if last_rx_retry.elapsed() > Duration::from_millis(2000) {
-                last_rx_retry = Instant::now();
-                if let Some(rx) = video_rx_opt.as_mut() {
-                    log::info!("[USB Vidéo] Flux vidéo inactif, réarmement automatique du pipeline...");
-                    if rx.restart().is_err() || rx.is_broken() {
-                        log::warn!("[USB Vidéo] Échec redémarrage doux, reconstruction complète du pipeline...");
-                        *video_rx_opt = UsbVideoReceiver::start(
-                            &cfg.usb_video_mode,
-                            &cfg.uvc_device,
-                            &cfg.usb_bind_ip,
-                            cfg.video_udp_port,
-                            &cfg.codec,
-                            &cfg.stream_transport,
-                            cfg.video_width,
-                            cfg.video_height,
-                        ).ok();
-                    }
-                } else {
-                    *video_rx_opt = UsbVideoReceiver::start(
-                        &cfg.usb_video_mode,
-                        &cfg.uvc_device,
-                        &cfg.usb_bind_ip,
-                        cfg.video_udp_port,
-                        &cfg.codec,
-                        &cfg.stream_transport,
-                        cfg.video_width,
-                        cfg.video_height,
-                    ).ok();
-                }
-            }
         }
 
         let telem_snapshot = telem_rx_opt
@@ -659,6 +780,7 @@ fn try_run_openxr_session(
         vk_xr.upload_rgba_to_swapchain(&composited_rgba)?;
 
         if standby_tick % 2 == 0 || last_frame_id % 2 == 0 {
+            sync_video_status(cfg, video_rx_opt, monitor);
             let mut mon = monitor.lock();
             if fps_timer.elapsed() >= Duration::from_secs(1) {
                 if has_video_stream {
@@ -678,8 +800,12 @@ fn try_run_openxr_session(
             mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
         }
 
+        let swapchain_ref = vk_xr
+            .swapchain
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Swapchain absent"))?;
         let sub_image = xr::SwapchainSubImage::new()
-            .swapchain(&vk_xr.swapchain)
+            .swapchain(swapchain_ref)
             .image_array_index(0)
             .image_rect(xr::Rect2Di {
                 offset: xr::Offset2Di { x: 0, y: 0 },
@@ -689,6 +815,10 @@ fn try_run_openxr_session(
                 },
             });
 
+        let frame_stream = vk_xr
+            .frame_stream
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
         match active_proj {
             ProjectionMode::Dome140 => {
                 let equirect_layer = xr::CompositionLayerEquirect2KHR::new()
@@ -701,7 +831,7 @@ fn try_run_openxr_session(
                     .upper_vertical_angle(half_vert_fov_rad)
                     .lower_vertical_angle(-half_vert_fov_rad);
 
-                vk_xr.frame_stream.end(
+                frame_stream.end(
                     xr_frame_state.predicted_display_time,
                     xr::EnvironmentBlendMode::OPAQUE,
                     &[&equirect_layer],
@@ -717,7 +847,7 @@ fn try_run_openxr_session(
                     .central_angle(horizontal_fov_rad)
                     .aspect_ratio(aspect);
 
-                vk_xr.frame_stream.end(
+                frame_stream.end(
                     xr_frame_state.predicted_display_time,
                     xr::EnvironmentBlendMode::OPAQUE,
                     &[&cylinder_layer],
@@ -743,7 +873,7 @@ fn try_run_openxr_session(
                         height: screen_height_m,
                     });
 
-                vk_xr.frame_stream.end(
+                frame_stream.end(
                     xr_frame_state.predicted_display_time,
                     xr::EnvironmentBlendMode::OPAQUE,
                     &[&quad_layer],
@@ -751,6 +881,18 @@ fn try_run_openxr_session(
             }
         }
     }
+
+    if session_running {
+        log::warn!("[OpenXR] Sortie de boucle avec session encore active, appel de session.end()...");
+        if let Some(ref s) = vk_xr.session {
+            let _ = s.end();
+        }
+    }
+
+    // Libération stricte dans l'ordre hiérarchique : Espaces -> Swapchain/Session -> Vulkan
+    drop(view_space);
+    drop(local_space);
+    drop(vk_xr);
 
     Ok(())
 }
@@ -763,7 +905,7 @@ fn run_desktop_fallback_loop(
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
     ht_enabled_flag: &Arc<AtomicBool>,
-    video_rx_opt: &mut Option<UsbVideoReceiver>,
+    video_rx_opt: Option<&UsbVideoReceiver>,
     telem_rx_opt: &mut Option<TelemetryReceiver>,
     head_tracker_opt: &mut Option<NomadHeadTracker>,
 ) {
@@ -780,7 +922,6 @@ fn run_desktop_fallback_loop(
     let mut last_frame_id: u64 = 0;
     let mut fps_counter: u32 = 0;
     let mut fps_timer = Instant::now();
-    let mut last_rx_retry = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
         let loop_start = Instant::now();
@@ -820,7 +961,7 @@ fn run_desktop_fallback_loop(
         let mut new_raw_frame: Option<Vec<u8>> = None;
         let mut has_video_stream = false;
 
-        if let Some(rx) = video_rx_opt.as_mut() {
+        if let Some(rx) = video_rx_opt {
             let lock = rx.latest_frame();
             let guard = lock.lock();
             if let Some(ref vf) = *guard {
@@ -855,38 +996,6 @@ fn run_desktop_fallback_loop(
                 (cfg.video_height / 360).max(2),
                 [255, 180, 40, 255],
             );
-
-            // Réarmement / reconnexion automatique du pipeline GStreamer toutes les 2 secondes
-            if last_rx_retry.elapsed() > Duration::from_millis(2000) {
-                last_rx_retry = Instant::now();
-                if let Some(rx) = video_rx_opt.as_mut() {
-                    log::info!("[USB Vidéo] Flux vidéo inactif, réarmement automatique du pipeline...");
-                    if rx.restart().is_err() || rx.is_broken() {
-                        log::warn!("[USB Vidéo] Échec redémarrage doux, reconstruction complète du pipeline...");
-                        *video_rx_opt = UsbVideoReceiver::start(
-                            &cfg.usb_video_mode,
-                            &cfg.uvc_device,
-                            &cfg.usb_bind_ip,
-                            cfg.video_udp_port,
-                            &cfg.codec,
-                            &cfg.stream_transport,
-                            cfg.video_width,
-                            cfg.video_height,
-                        ).ok();
-                    }
-                } else {
-                    *video_rx_opt = UsbVideoReceiver::start(
-                        &cfg.usb_video_mode,
-                        &cfg.uvc_device,
-                        &cfg.usb_bind_ip,
-                        cfg.video_udp_port,
-                        &cfg.codec,
-                        &cfg.stream_transport,
-                        cfg.video_width,
-                        cfg.video_height,
-                    ).ok();
-                }
-            }
         }
 
         let telem_snapshot = telem_rx_opt
@@ -909,6 +1018,7 @@ fn run_desktop_fallback_loop(
             );
         }
 
+        sync_video_status(cfg, video_rx_opt, monitor);
         {
             let mut mon = monitor.lock();
             if fps_timer.elapsed() >= Duration::from_secs(1) {

@@ -187,6 +187,11 @@ impl SteamFrameGuiApp {
 }
 
 impl eframe::App for SteamFrameGuiApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        log::info!("[eframe] Fermeture de la fenêtre principale, arrêt propre du moteur FPV...");
+        self.engine.stop();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(16));
 

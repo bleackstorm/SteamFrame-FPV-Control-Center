@@ -19,11 +19,11 @@ pub struct VulkanXrContext {
     pub staging_memory: vk::DeviceMemory,
     pub staging_mapped_ptr: *mut u8,
     pub staging_size: usize,
-    pub session: xr::Session<xr::Vulkan>,
-    pub frame_wait: xr::FrameWaiter,
-    pub frame_stream: xr::FrameStream<xr::Vulkan>,
-    pub swapchain: xr::Swapchain<xr::Vulkan>,
+    pub swapchain: Option<xr::Swapchain<xr::Vulkan>>,
     pub swapchain_images: Vec<vk::Image>,
+    pub frame_stream: Option<xr::FrameStream<xr::Vulkan>>,
+    pub frame_wait: Option<xr::FrameWaiter>,
+    pub session: Option<xr::Session<xr::Vulkan>>,
     pub width: u32,
     pub height: u32,
 }
@@ -244,10 +244,10 @@ impl VulkanXrContext {
             staging_memory,
             staging_mapped_ptr,
             staging_size,
-            session,
-            frame_wait,
-            frame_stream,
-            swapchain,
+            session: Some(session),
+            frame_wait: Some(frame_wait),
+            frame_stream: Some(frame_stream),
+            swapchain: Some(swapchain),
             swapchain_images,
             width,
             height,
@@ -256,8 +256,12 @@ impl VulkanXrContext {
 
     /// Copie les pixels RGBA de la frame vidéo dans l'image active du Swapchain OpenXR
     pub fn upload_rgba_to_swapchain(&mut self, rgba_bytes: &[u8]) -> Result<()> {
-        let img_idx = self.swapchain.acquire_image()?;
-        self.swapchain.wait_image(xr::Duration::INFINITE)?;
+        let swapchain = self
+            .swapchain
+            .as_mut()
+            .ok_or_else(|| anyhow!("Swapchain OpenXR indisponible"))?;
+        let img_idx = swapchain.acquire_image()?;
+        swapchain.wait_image(xr::Duration::INFINITE)?;
 
         let copy_len = rgba_bytes.len().min(self.staging_size);
         unsafe {
@@ -357,20 +361,46 @@ impl VulkanXrContext {
                 .wait_for_fences(&[self.upload_fence], true, u64::MAX)?;
         }
 
-        self.swapchain.release_image()?;
+        swapchain.release_image()?;
         Ok(())
     }
 }
 
 impl Drop for VulkanXrContext {
     fn drop(&mut self) {
+        log::info!("[VulkanXrContext] Nettoyage ordonné des ressources OpenXR et Vulkan...");
         unsafe {
+            // 1. Attendre l'inactivité complète de la file GPU
             let _ = self.vk_device.device_wait_idle();
-            self.vk_device.unmap_memory(self.staging_memory);
+
+            // 2. Détruire le swapchain OpenXR EN PREMIER (doit impérativement précéder la destruction de la session)
+            drop(self.swapchain.take());
+            self.swapchain_images.clear();
+
+            // 3. Détruire frame_stream et frame_wait
+            drop(self.frame_stream.take());
+            drop(self.frame_wait.take());
+
+            // 4. Détruire la session OpenXR (doit impérativement être détruite avant le VkDevice)
+            drop(self.session.take());
+
+            // 5. Attendre que le runtime et le pilote Vulkan aient achevé leurs libérations
+            let _ = self.vk_device.device_wait_idle();
+
+            // 6. Libérer les ressources de staging Vulkan
+            if !self.staging_mapped_ptr.is_null() {
+                self.vk_device.unmap_memory(self.staging_memory);
+                self.staging_mapped_ptr = std::ptr::null_mut();
+            }
             self.vk_device.destroy_buffer(self.staging_buffer, None);
             self.vk_device.free_memory(self.staging_memory, None);
             self.vk_device.destroy_fence(self.upload_fence, None);
             self.vk_device.destroy_command_pool(self.command_pool, None);
+
+            // 7. Détruire le VkDevice et le VkInstance (conformément à XR_KHR_vulkan_enable2)
+            self.vk_device.destroy_device(None);
+            self.vk_instance.destroy_instance(None);
+            log::info!("[VulkanXrContext] Ressources OpenXR/Vulkan libérées proprement.");
         }
     }
 }
