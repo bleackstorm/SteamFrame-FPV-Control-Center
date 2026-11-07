@@ -23,3 +23,9 @@ smallvec = "1.16"
 
 [patch.crates-io]
 xattr = { path = "patches/xattr" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

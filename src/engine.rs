@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::dome_projection::{DomeWarpLut, ProjectionMode};
+use crate::dvr::{DvrContainer, DvrMode, DvrRecorder};
 use crate::nomad_elrs::{HeadPoseSample, NomadHeadTracker};
 use crate::telemetry_osd::{OsdOverlay, TelemetryReceiver, TelemetryState};
 use crate::video_usb::{UsbVideoReceiver, VideoLinkState};
@@ -23,11 +24,35 @@ pub enum SubsystemStatus {
     Error(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct LiveOpticalParams {
+    pub camera_fov_deg: f32,
+    pub lens_k1: f32,
+    pub lens_k2: f32,
+    pub screen_distance_m: f32,
+    pub screen_width_m: f32,
+    pub projection_mode: ProjectionMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct DvrConfig {
+    pub dir: String,
+    pub container: DvrContainer,
+    pub mode: DvrMode,
+}
+
 pub struct RuntimeMonitor {
     pub usb_video_status: SubsystemStatus,
     pub openxr_status: SubsystemStatus,
     pub nomad_wifi_status: SubsystemStatus,
     pub telemetry_status: SubsystemStatus,
+    pub dvr_status: SubsystemStatus,
+    pub dvr_recording: bool,
+    pub dvr_elapsed_secs: u64,
+    pub dvr_file_size_bytes: u64,
+    pub dvr_frames_recorded: u64,
+    pub dvr_filename: String,
+    pub dvr_file_path: String,
     pub video_fps: f32,
     pub video_frames_total: u64,
     pub latest_head_pose: HeadPoseSample,
@@ -50,6 +75,13 @@ impl Default for RuntimeMonitor {
             openxr_status: SubsystemStatus::Stopped,
             nomad_wifi_status: SubsystemStatus::Stopped,
             telemetry_status: SubsystemStatus::Disabled,
+            dvr_status: SubsystemStatus::Stopped,
+            dvr_recording: false,
+            dvr_elapsed_secs: 0,
+            dvr_file_size_bytes: 0,
+            dvr_frames_recorded: 0,
+            dvr_filename: String::new(),
+            dvr_file_path: String::new(),
             video_fps: 0.0,
             video_frames_total: 0,
             latest_head_pose: HeadPoseSample::default(),
@@ -67,13 +99,16 @@ impl Default for RuntimeMonitor {
 }
 
 /// Poignée légère et sans verrou permettant à l'interface graphique de piloter
-/// les commandes temps réel (Tare, OSD, Head-Tracking) sans jamais bloquer sur
+/// les commandes temps réel (Tare, OSD, Head-Tracking, DVR, Optique) sans jamais bloquer sur
 /// le Mutex de cycle de vie du moteur (`start` / `stop`).
 #[derive(Clone)]
 pub struct EngineControlHandle {
     recenter_flag: Arc<AtomicBool>,
     telemetry_enabled_flag: Arc<AtomicBool>,
     head_tracking_enabled_flag: Arc<AtomicBool>,
+    optical_params: Arc<Mutex<LiveOpticalParams>>,
+    dvr_toggle_cmd: Arc<Mutex<Option<bool>>>,
+    dvr_config: Arc<Mutex<DvrConfig>>,
 }
 
 impl EngineControlHandle {
@@ -100,10 +135,29 @@ impl EngineControlHandle {
             );
         }
     }
+
+    pub fn update_optical_params(&self, opt: LiveOpticalParams) {
+        *self.optical_params.lock() = opt;
+    }
+
+    pub fn update_dvr_config(&self, dir: String, container: DvrContainer, mode: DvrMode) {
+        *self.dvr_config.lock() = DvrConfig { dir, container, mode };
+    }
+
+    pub fn start_dvr(&self) {
+        *self.dvr_toggle_cmd.lock() = Some(true);
+    }
+
+    pub fn stop_dvr(&self) {
+        *self.dvr_toggle_cmd.lock() = Some(false);
+    }
 }
 
 pub struct FpvEngineController {
     pub monitor: Arc<Mutex<RuntimeMonitor>>,
+    optical_params: Arc<Mutex<LiveOpticalParams>>,
+    dvr_toggle_cmd: Arc<Mutex<Option<bool>>>,
+    dvr_config: Arc<Mutex<DvrConfig>>,
     stop_flag: Arc<AtomicBool>,
     recenter_flag: Arc<AtomicBool>,
     telemetry_enabled_flag: Arc<AtomicBool>,
@@ -113,8 +167,25 @@ pub struct FpvEngineController {
 
 impl FpvEngineController {
     pub fn new(initial_telemetry_enabled: bool, initial_head_tracking_enabled: bool) -> Self {
+        let opt = LiveOpticalParams {
+            camera_fov_deg: 140.0,
+            lens_k1: -0.14,
+            lens_k2: 0.03,
+            screen_distance_m: 1.6,
+            screen_width_m: 3.2,
+            projection_mode: ProjectionMode::Dome140,
+        };
+        let dvr_cfg = DvrConfig {
+            dir: "recordings".to_string(),
+            container: DvrContainer::Mkv,
+            mode: DvrMode::StreamCopy,
+        };
+
         Self {
             monitor: Arc::new(Mutex::new(RuntimeMonitor::default())),
+            optical_params: Arc::new(Mutex::new(opt)),
+            dvr_toggle_cmd: Arc::new(Mutex::new(None)),
+            dvr_config: Arc::new(Mutex::new(dvr_cfg)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             recenter_flag: Arc::new(AtomicBool::new(false)),
             telemetry_enabled_flag: Arc::new(AtomicBool::new(initial_telemetry_enabled)),
@@ -128,7 +199,31 @@ impl FpvEngineController {
             recenter_flag: Arc::clone(&self.recenter_flag),
             telemetry_enabled_flag: Arc::clone(&self.telemetry_enabled_flag),
             head_tracking_enabled_flag: Arc::clone(&self.head_tracking_enabled_flag),
+            optical_params: Arc::clone(&self.optical_params),
+            dvr_toggle_cmd: Arc::clone(&self.dvr_toggle_cmd),
+            dvr_config: Arc::clone(&self.dvr_config),
         }
+    }
+
+    pub fn update_optical_params(&self, opt: LiveOpticalParams) {
+        *self.optical_params.lock() = opt;
+    }
+
+    pub fn update_dvr_config(&self, dir: String, container: DvrContainer, mode: DvrMode) {
+        *self.dvr_config.lock() = DvrConfig { dir, container, mode };
+    }
+
+    pub fn start_dvr(&self) {
+        *self.dvr_toggle_cmd.lock() = Some(true);
+    }
+
+    pub fn stop_dvr(&self) {
+        *self.dvr_toggle_cmd.lock() = Some(false);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_dvr_recording(&self) -> bool {
+        self.monitor.lock().dvr_recording
     }
 
     pub fn is_running(&self) -> bool {
@@ -210,6 +305,20 @@ impl FpvEngineController {
         self.head_tracking_enabled_flag
             .store(cfg.head_tracking_enabled, Ordering::Relaxed);
 
+        *self.optical_params.lock() = LiveOpticalParams {
+            camera_fov_deg: cfg.camera_fov_deg,
+            lens_k1: cfg.lens_k1,
+            lens_k2: cfg.lens_k2,
+            screen_distance_m: cfg.screen_distance_m,
+            screen_width_m: cfg.screen_width_m,
+            projection_mode: ProjectionMode::from_str(&cfg.projection_mode),
+        };
+        *self.dvr_config.lock() = DvrConfig {
+            dir: cfg.dvr_dir.clone(),
+            container: DvrContainer::from_str(&cfg.dvr_format),
+            mode: DvrMode::from_str(&cfg.dvr_mode),
+        };
+
         {
             let mut mon = self.monitor.lock();
             mon.usb_video_status = SubsystemStatus::Starting;
@@ -227,6 +336,9 @@ impl FpvEngineController {
         }
 
         let monitor_clone = Arc::clone(&self.monitor);
+        let optical_clone = Arc::clone(&self.optical_params);
+        let dvr_cmd_clone = Arc::clone(&self.dvr_toggle_cmd);
+        let dvr_cfg_clone = Arc::clone(&self.dvr_config);
         let stop_clone = Arc::clone(&self.stop_flag);
         let recenter_clone = Arc::clone(&self.recenter_flag);
         let telem_flag_clone = Arc::clone(&self.telemetry_enabled_flag);
@@ -238,6 +350,9 @@ impl FpvEngineController {
                 run_engine_worker(
                     cfg,
                     monitor_clone,
+                    optical_clone,
+                    dvr_cmd_clone,
+                    dvr_cfg_clone,
                     stop_clone,
                     recenter_clone,
                     telem_flag_clone,
@@ -357,14 +472,97 @@ fn sync_video_status(
     }
 }
 
+fn handle_dvr_lifecycle(
+    dvr_cmd: &Arc<Mutex<Option<bool>>>,
+    dvr_cfg: &Arc<Mutex<DvrConfig>>,
+    active_dvr: &mut Option<Arc<DvrRecorder>>,
+    video_rx: Option<&UsbVideoReceiver>,
+    cfg: &AppConfig,
+    monitor: &Arc<Mutex<RuntimeMonitor>>,
+) {
+    let cmd = { dvr_cmd.lock().take() };
+    if let Some(start) = cmd {
+        if start && active_dvr.is_none() {
+            let (dir, container, mode) = {
+                let conf = dvr_cfg.lock();
+                (conf.dir.clone(), conf.container, conf.mode)
+            };
+
+            let start_res = match mode {
+                DvrMode::StreamCopy if cfg.usb_video_mode.eq_ignore_ascii_case("rndis") => {
+                    DvrRecorder::start_stream_copy(&dir, container, &cfg.codec)
+                }
+                _ => DvrRecorder::start_composited_osd(
+                    &dir,
+                    container,
+                    cfg.video_width,
+                    cfg.video_height,
+                ),
+            };
+
+            match start_res {
+                Ok(recorder) => {
+                    log::info!("[DVR] Enregistrement démarré : {:?}", recorder.file_path());
+                    if let Some(rx) = video_rx {
+                        if recorder.mode() == DvrMode::StreamCopy {
+                            rx.set_dvr_sink(Some(Arc::clone(&recorder)));
+                        }
+                    }
+                    let mut mon = monitor.lock();
+                    mon.dvr_recording = true;
+                    mon.dvr_file_path = recorder.file_path().to_string_lossy().to_string();
+                    mon.dvr_filename = recorder
+                        .file_path()
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    mon.dvr_status = SubsystemStatus::Running(format!(
+                        "REC ({:?}) -> {}",
+                        recorder.mode(),
+                        mon.dvr_filename
+                    ));
+                    *active_dvr = Some(recorder);
+                }
+                Err(e) => {
+                    log::error!("[DVR] Échec démarrage enregistrement : {}", e);
+                    monitor.lock().dvr_status = SubsystemStatus::Error(format!("Erreur DVR : {}", e));
+                }
+            }
+        } else if !start && active_dvr.is_some() {
+            if let Some(recorder) = active_dvr.take() {
+                if let Some(rx) = video_rx {
+                    rx.set_dvr_sink(None);
+                }
+                recorder.stop();
+                log::info!("[DVR] Enregistrement finalisé avec succès : {:?}", recorder.file_path());
+                let mut mon = monitor.lock();
+                mon.dvr_recording = false;
+                mon.dvr_status = SubsystemStatus::Stopped;
+            }
+        }
+    }
+
+    if let Some(ref dvr) = *active_dvr {
+        let mut mon = monitor.lock();
+        mon.dvr_recording = true;
+        mon.dvr_elapsed_secs = dvr.elapsed_secs();
+        mon.dvr_file_size_bytes = dvr.bytes_written();
+        mon.dvr_frames_recorded = dvr.frames_recorded();
+    }
+}
+
 fn run_engine_worker(
     cfg: AppConfig,
     monitor: Arc<Mutex<RuntimeMonitor>>,
+    optical_params: Arc<Mutex<LiveOpticalParams>>,
+    dvr_cmd: Arc<Mutex<Option<bool>>>,
+    dvr_cfg: Arc<Mutex<DvrConfig>>,
     stop_flag: Arc<AtomicBool>,
     recenter_flag: Arc<AtomicBool>,
     telem_enabled_flag: Arc<AtomicBool>,
     ht_enabled_flag: Arc<AtomicBool>,
 ) {
+    let mut active_dvr: Option<Arc<DvrRecorder>> = None;
     log::info!(
         "[Moteur FPV] Initialisation (VRX Radxa Zero 3W + 8812EU, Canal {}, Profil {}, Mode USB={})...",
         cfg.wifi_channel,
@@ -416,6 +614,10 @@ fn run_engine_worker(
     let xr_res = try_run_openxr_session(
         &cfg,
         &monitor,
+        &optical_params,
+        &dvr_cmd,
+        &dvr_cfg,
+        &mut active_dvr,
         &stop_flag,
         &recenter_flag,
         &telem_enabled_flag,
@@ -447,6 +649,10 @@ fn run_engine_worker(
         run_desktop_fallback_loop(
             &cfg,
             &monitor,
+            &optical_params,
+            &dvr_cmd,
+            &dvr_cfg,
+            &mut active_dvr,
             &stop_flag,
             &recenter_flag,
             &telem_enabled_flag,
@@ -457,6 +663,13 @@ fn run_engine_worker(
         );
     }
 
+    if let Some(dvr) = active_dvr.take() {
+        if let Some(ref rx) = video_rx_opt {
+            rx.set_dvr_sink(None);
+        }
+        let _ = dvr.stop();
+    }
+
     log::info!("[Moteur FPV] Tous les sous-systèmes ont été arrêtés.");
 }
 
@@ -464,6 +677,10 @@ fn run_engine_worker(
 fn try_run_openxr_session(
     cfg: &AppConfig,
     monitor: &Arc<Mutex<RuntimeMonitor>>,
+    optical_params: &Arc<Mutex<LiveOpticalParams>>,
+    dvr_cmd: &Arc<Mutex<Option<bool>>>,
+    dvr_cfg: &Arc<Mutex<DvrConfig>>,
+    active_dvr: &mut Option<Arc<DvrRecorder>>,
     stop_flag: &Arc<AtomicBool>,
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
@@ -547,7 +764,7 @@ fn try_run_openxr_session(
         active_proj.label()
     ));
 
-    let dome_lut = DomeWarpLut::new(
+    let mut dome_lut = DomeWarpLut::new(
         cfg.video_width,
         cfg.video_height,
         cfg.camera_fov_deg,
@@ -566,9 +783,6 @@ fn try_run_openxr_session(
         .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)?;
 
     let aspect = cfg.video_width as f32 / cfg.video_height as f32;
-    let screen_height_m = cfg.screen_width_m / aspect;
-    let horizontal_fov_rad = cfg.camera_fov_deg.to_radians();
-    let half_vert_fov_rad = (horizontal_fov_rad / aspect) * 0.5;
 
     let mut event_storage = xr::EventDataBuffer::new();
     let mut session_running = false;
@@ -581,6 +795,45 @@ fn try_run_openxr_session(
     let mut last_frame_id: u64 = 0;
 
     while !stop_flag.load(Ordering::Relaxed) || session_running {
+        let cur_opt = optical_params.lock().clone();
+        if !dome_lut.matches_params(
+            cfg.video_width,
+            cfg.video_height,
+            cur_opt.camera_fov_deg,
+            cur_opt.lens_k1,
+            cur_opt.lens_k2,
+        ) {
+            dome_lut = DomeWarpLut::new(
+                cfg.video_width,
+                cfg.video_height,
+                cur_opt.camera_fov_deg,
+                cur_opt.lens_k1,
+                cur_opt.lens_k2,
+            );
+        }
+
+        let active_proj = match cur_opt.projection_mode {
+            ProjectionMode::Dome140 if enabled_extensions.khr_composition_layer_equirect2 => {
+                ProjectionMode::Dome140
+            }
+            ProjectionMode::Dome140 if enabled_extensions.khr_composition_layer_cylinder => {
+                ProjectionMode::Cylinder140
+            }
+            ProjectionMode::Cylinder140 if enabled_extensions.khr_composition_layer_cylinder => {
+                ProjectionMode::Cylinder140
+            }
+            _ => ProjectionMode::FlatQuad,
+        };
+
+        handle_dvr_lifecycle(
+            dvr_cmd,
+            dvr_cfg,
+            active_dvr,
+            video_rx_opt,
+            cfg,
+            monitor,
+        );
+
         let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
         sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
 
@@ -735,7 +988,7 @@ fn try_run_openxr_session(
             }
         }
 
-        if let Some(raw) = new_raw_frame {
+        if let Some(ref raw) = new_raw_frame {
             dome_lut.apply(&raw, &mut composited_rgba);
         } else if !has_video_stream {
             standby_tick = standby_tick.wrapping_add(1);
@@ -762,6 +1015,11 @@ fn try_run_openxr_session(
             .map(|t| t.state().lock().clone())
             .unwrap_or_default();
 
+        let (dvr_rec, dvr_secs) = {
+            let mon = monitor.lock();
+            (mon.dvr_recording, mon.dvr_elapsed_secs)
+        };
+
         if telem_on {
             OsdOverlay::render(
                 &mut composited_rgba,
@@ -774,7 +1032,15 @@ fn try_run_openxr_session(
                 cfg.max_pan_deg,
                 cfg.max_tilt_deg,
                 active_proj.label(),
+                dvr_rec,
+                dvr_secs,
             );
+        }
+
+        if let Some(ref dvr) = *active_dvr {
+            if dvr.mode() == DvrMode::CompositedOsd && new_raw_frame.is_some() {
+                dvr.push_slice(&composited_rgba);
+            }
         }
 
         vk_xr.upload_rgba_to_swapchain(&composited_rgba)?;
@@ -815,6 +1081,10 @@ fn try_run_openxr_session(
                 },
             });
 
+        let horizontal_fov_rad = cur_opt.camera_fov_deg.to_radians();
+        let half_vert_fov_rad = (horizontal_fov_rad / aspect) * 0.5;
+        let screen_height_m = cur_opt.screen_width_m / aspect;
+
         let frame_stream = vk_xr
             .frame_stream
             .as_mut()
@@ -826,7 +1096,7 @@ fn try_run_openxr_session(
                     .eye_visibility(xr::EyeVisibility::BOTH)
                     .sub_image(sub_image)
                     .pose(xr::Posef::IDENTITY)
-                    .radius(cfg.screen_distance_m)
+                    .radius(cur_opt.screen_distance_m)
                     .central_horizontal_angle(horizontal_fov_rad)
                     .upper_vertical_angle(half_vert_fov_rad)
                     .lower_vertical_angle(-half_vert_fov_rad);
@@ -843,7 +1113,7 @@ fn try_run_openxr_session(
                     .eye_visibility(xr::EyeVisibility::BOTH)
                     .sub_image(sub_image)
                     .pose(xr::Posef::IDENTITY)
-                    .radius(cfg.screen_distance_m)
+                    .radius(cur_opt.screen_distance_m)
                     .central_angle(horizontal_fov_rad)
                     .aspect_ratio(aspect);
 
@@ -859,7 +1129,7 @@ fn try_run_openxr_session(
                     position: xr::Vector3f {
                         x: 0.0,
                         y: 0.0,
-                        z: -cfg.screen_distance_m,
+                        z: -cur_opt.screen_distance_m,
                     },
                 };
 
@@ -869,7 +1139,7 @@ fn try_run_openxr_session(
                     .sub_image(sub_image)
                     .pose(quad_pose)
                     .size(xr::Extent2Df {
-                        width: cfg.screen_width_m,
+                        width: cur_opt.screen_width_m,
                         height: screen_height_m,
                     });
 
@@ -901,6 +1171,10 @@ fn try_run_openxr_session(
 fn run_desktop_fallback_loop(
     cfg: &AppConfig,
     monitor: &Arc<Mutex<RuntimeMonitor>>,
+    optical_params: &Arc<Mutex<LiveOpticalParams>>,
+    dvr_cmd: &Arc<Mutex<Option<bool>>>,
+    dvr_cfg: &Arc<Mutex<DvrConfig>>,
+    active_dvr: &mut Option<Arc<DvrRecorder>>,
     stop_flag: &Arc<AtomicBool>,
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
@@ -909,8 +1183,7 @@ fn run_desktop_fallback_loop(
     telem_rx_opt: &mut Option<TelemetryReceiver>,
     head_tracker_opt: &mut Option<NomadHeadTracker>,
 ) {
-    let proj_mode = ProjectionMode::from_str(&cfg.projection_mode);
-    let dome_lut = DomeWarpLut::new(
+    let mut dome_lut = DomeWarpLut::new(
         cfg.video_width,
         cfg.video_height,
         cfg.camera_fov_deg,
@@ -925,6 +1198,33 @@ fn run_desktop_fallback_loop(
 
     while !stop_flag.load(Ordering::Relaxed) {
         let loop_start = Instant::now();
+
+        let cur_opt = optical_params.lock().clone();
+        if !dome_lut.matches_params(
+            cfg.video_width,
+            cfg.video_height,
+            cur_opt.camera_fov_deg,
+            cur_opt.lens_k1,
+            cur_opt.lens_k2,
+        ) {
+            dome_lut = DomeWarpLut::new(
+                cfg.video_width,
+                cfg.video_height,
+                cur_opt.camera_fov_deg,
+                cur_opt.lens_k1,
+                cur_opt.lens_k2,
+            );
+        }
+        let active_proj = cur_opt.projection_mode;
+
+        handle_dvr_lifecycle(
+            dvr_cmd,
+            dvr_cfg,
+            active_dvr,
+            video_rx_opt,
+            cfg,
+            monitor,
+        );
 
         let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
         sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
@@ -976,7 +1276,7 @@ fn run_desktop_fallback_loop(
             }
         }
 
-        if let Some(raw) = new_raw_frame {
+        if let Some(ref raw) = new_raw_frame {
             dome_lut.apply(&raw, &mut composited_rgba);
         } else if !has_video_stream {
             standby_tick = standby_tick.wrapping_add(1);
@@ -1003,6 +1303,11 @@ fn run_desktop_fallback_loop(
             .map(|t| t.state().lock().clone())
             .unwrap_or_default();
 
+        let (dvr_rec, dvr_secs) = {
+            let mon = monitor.lock();
+            (mon.dvr_recording, mon.dvr_elapsed_secs)
+        };
+
         if telem_on {
             OsdOverlay::render(
                 &mut composited_rgba,
@@ -1014,8 +1319,16 @@ fn run_desktop_fallback_loop(
                 current_pose.roll_deg,
                 cfg.max_pan_deg,
                 cfg.max_tilt_deg,
-                proj_mode.label(),
+                active_proj.label(),
+                dvr_rec,
+                dvr_secs,
             );
+        }
+
+        if let Some(ref dvr) = *active_dvr {
+            if dvr.mode() == DvrMode::CompositedOsd && new_raw_frame.is_some() {
+                dvr.push_slice(&composited_rgba);
+            }
         }
 
         sync_video_status(cfg, video_rx_opt, monitor);

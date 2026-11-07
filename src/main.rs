@@ -1,5 +1,6 @@
 mod config;
 mod dome_projection;
+mod dvr;
 mod engine;
 mod gui;
 mod gui_gpui;

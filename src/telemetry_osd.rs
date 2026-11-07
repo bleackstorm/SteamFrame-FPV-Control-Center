@@ -1,10 +1,41 @@
 use anyhow::Result;
 use parking_lot::Mutex;
+use std::fmt::Write as FmtWrite;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Tampon de formatage rapide sur la pile pour éliminer toute allocation sur le tas dans l'OSD
+struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [0u8; N], len: 0 }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackStr<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        let to_copy = bytes.len().min(avail);
+        self.buf[self.len..self.len + to_copy].copy_from_slice(&bytes[..to_copy]);
+        self.len += to_copy;
+        Ok(())
+    }
+}
 
 /// État télémétrique temps réel fusionnant MAVLink (OpenIPC / FC) et CRSF (ELRS Nomad)
 #[derive(Debug, Clone)]
@@ -224,6 +255,27 @@ impl Drop for TelemetryReceiver {
 pub struct OsdOverlay;
 
 impl OsdOverlay {
+    fn draw_heading_ribbon(rgba: &mut [u8], width: u32, height: u32, heading_deg: f32, scale: u32) {
+        let cx = width as i32 / 2;
+        let y = 14;
+        let norm_hdg = heading_deg.rem_euclid(360.0);
+        let card_label = match norm_hdg.round() as i32 {
+            338..=360 | 0..=22 => "N",
+            23..=67 => "NE",
+            68..=112 => "E",
+            113..=157 => "SE",
+            158..=202 => "S",
+            203..=247 => "SW",
+            248..=292 => "W",
+            293..=337 => "NW",
+            _ => "N",
+        };
+        let mut hdg_buf = StackStr::<32>::new();
+        let _ = write!(hdg_buf, "{:03}° {}", norm_hdg.round() as i32, card_label);
+        let hx = cx - ((hdg_buf.as_str().len() as i32 * 6 * scale as i32) / 2);
+        Self::draw_text(rgba, width, height, hx, y, hdg_buf.as_str(), scale, [210, 230, 255, 240]);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         rgba: &mut [u8],
@@ -236,8 +288,35 @@ impl OsdOverlay {
         max_pan_deg: f32,
         max_tilt_deg: f32,
         projection_label: &str,
+        dvr_recording: bool,
+        dvr_elapsed_secs: u64,
     ) {
         let scale = (height / 360).max(2);
+
+        // Indicateur d'enregistrement DVR en direct
+        if dvr_recording {
+            let mins = dvr_elapsed_secs / 60;
+            let secs = dvr_elapsed_secs % 60;
+            let mut rec_buf = StackStr::<32>::new();
+            let _ = write!(rec_buf, "* REC {:02}:{:02}", mins, secs);
+            Self::draw_text(rgba, width, height, 32, 12, rec_buf.as_str(), scale, [255, 45, 45, 255]);
+        }
+
+        // État de la connexion télémétrie (Attente ou Perte de signal)
+        if telem.packets_received == 0 {
+            let wait_text = "WAIT TELEM";
+            let wx = (width as i32 / 2) - ((wait_text.len() as i32 * 6 * scale as i32) / 2);
+            Self::draw_text(rgba, width, height, wx, 8, wait_text, scale, [255, 210, 50, 255]);
+        } else if let Some(last) = telem.last_update {
+            if last.elapsed() > Duration::from_millis(2500) {
+                let lost_text = "! TELEM LOST !";
+                let lx = (width as i32 / 2) - ((lost_text.len() as i32 * 6 * scale as i32) / 2);
+                Self::draw_text(rgba, width, height, lx, 8, lost_text, scale, [255, 60, 60, 255]);
+            }
+        }
+
+        // Ruban de Cap / Boussole en haut
+        Self::draw_heading_ribbon(rgba, width, height, telem.drone_heading_deg, scale);
 
         let bat_color = if telem.battery_voltage_v > 0.1 && telem.battery_voltage_v < 14.0 {
             [255, 65, 65, 255]
@@ -245,27 +324,31 @@ impl OsdOverlay {
             [90, 255, 130, 255]
         };
 
-        let bat_text = if telem.battery_remaining_pct >= 0 {
-            format!(
+        let mut bat_buf = StackStr::<48>::new();
+        if telem.battery_remaining_pct >= 0 {
+            let _ = write!(
+                bat_buf,
                 "BAT {:4.1}V  {:4.1}A  {:3}%",
                 telem.battery_voltage_v, telem.battery_current_a, telem.battery_remaining_pct
-            )
+            );
         } else {
-            format!(
+            let _ = write!(
+                bat_buf,
                 "BAT {:4.1}V  {:4.1}A",
                 telem.battery_voltage_v, telem.battery_current_a
-            )
-        };
-        Self::draw_text(rgba, width, height, 32, 28, &bat_text, scale, bat_color);
+            );
+        }
+        Self::draw_text(rgba, width, height, 32, 28, bat_buf.as_str(), scale, bat_color);
 
         let lq_color = if telem.link_quality_pct < 70 {
             [255, 180, 40, 255]
         } else {
             [100, 225, 255, 255]
         };
-        let link_text = format!("LQ {:3}%  RSSI {:3}DBM", telem.link_quality_pct, telem.rssi_dbm);
-        let right_x = width.saturating_sub((link_text.len() as u32) * 6 * scale + 32) as i32;
-        Self::draw_text(rgba, width, height, right_x, 28, &link_text, scale, lq_color);
+        let mut link_buf = StackStr::<48>::new();
+        let _ = write!(link_buf, "LQ {:3}%  RSSI {:3}DBM", telem.link_quality_pct, telem.rssi_dbm);
+        let right_x = width.saturating_sub((link_buf.as_str().len() as u32) * 6 * scale + 32) as i32;
+        Self::draw_text(rgba, width, height, right_x, 28, link_buf.as_str(), scale, lq_color);
 
         Self::draw_gimbal_radar(
             rgba,
@@ -277,18 +360,20 @@ impl OsdOverlay {
             max_tilt_deg,
             scale,
         );
-        let ht_text = format!(
+        let mut ht_buf = StackStr::<64>::new();
+        let _ = write!(
+            ht_buf,
             "HT PAN {:+4.0}  TILT {:+4.0}  ROLL {:+4.0}",
             head_pan_deg, head_tilt_deg, head_roll_deg
         );
-        let ht_x = (width as i32 / 2) - ((ht_text.len() as i32 * 6 * scale as i32) / 2);
+        let ht_x = (width as i32 / 2) - ((ht_buf.as_str().len() as i32 * 6 * scale as i32) / 2);
         Self::draw_text(
             rgba,
             width,
             height,
             ht_x,
             28 + 46 * scale as i32 / 2,
-            &ht_text,
+            ht_buf.as_str(),
             scale,
             [230, 240, 255, 255],
         );
@@ -303,30 +388,33 @@ impl OsdOverlay {
 
         let bottom_y = height.saturating_sub(28 + 8 * scale) as i32;
         let spd_kmh = telem.groundspeed_ms * 3.6;
-        let left_bottom_text = format!("SPD {:4.1}KM/H   THR {:3}%", spd_kmh, telem.throttle_pct);
+        let mut left_bottom_buf = StackStr::<48>::new();
+        let _ = write!(left_bottom_buf, "SPD {:4.1}KM/H   THR {:3}%", spd_kmh, telem.throttle_pct);
         Self::draw_text(
             rgba,
             width,
             height,
             32,
             bottom_y,
-            &left_bottom_text,
+            left_bottom_buf.as_str(),
             scale,
             [240, 240, 240, 255],
         );
 
-        let right_bottom_text = format!(
+        let mut right_bottom_buf = StackStr::<64>::new();
+        let _ = write!(
+            right_bottom_buf,
             "ALT {:5.1}M  VSI {:+4.1}M/S  [{}]",
             telem.altitude_m, telem.climb_ms, projection_label
         );
-        let rb_x = width.saturating_sub((right_bottom_text.len() as u32) * 6 * scale + 32) as i32;
+        let rb_x = width.saturating_sub((right_bottom_buf.as_str().len() as u32) * 6 * scale + 32) as i32;
         Self::draw_text(
             rgba,
             width,
             height,
             rb_x,
             bottom_y,
-            &right_bottom_text,
+            right_bottom_buf.as_str(),
             scale,
             [240, 240, 240, 255],
         );
@@ -543,6 +631,7 @@ impl OsdOverlay {
             'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
             'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
             'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            'J' => [0b00001, 0b00001, 0b00001, 0b00001, 0b10001, 0b10001, 0b01110],
             'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
             'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
             'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
@@ -556,7 +645,9 @@ impl OsdOverlay {
             'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
             'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
             'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+            'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
             'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+            'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
             '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
             ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
             '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
@@ -565,6 +656,13 @@ impl OsdOverlay {
             '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
             '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
             ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+            '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+            ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+            '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+            ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b01000],
+            '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+            '°' => [0b01100, 0b10010, 0b10010, 0b01100, 0b00000, 0b00000, 0b00000],
+
             _ => [0b00000; 7],
         }
     }

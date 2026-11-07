@@ -116,6 +116,18 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false)]
     pub headless: bool,
 
+    /// Dossier d'enregistrement des vidéos DVR (ex: "recordings/")
+    #[arg(long, default_value = "recordings")]
+    pub dvr_dir: String,
+
+    /// Format de conteneur DVR : "mkv" (Matroska résistant aux coupures) ou "mp4"
+    #[arg(long, default_value = "mkv")]
+    pub dvr_format: String,
+
+    /// Mode d'enregistrement DVR : "copy" (flux H.264/H.265 direct 0% CPU) ou "composited" (avec OSD incrusté)
+    #[arg(long, default_value = "copy")]
+    pub dvr_mode: String,
+
     /// Désactiver l'interface graphique de monitoring (lancer directement en ligne de commande)
     #[arg(long, default_value_t = false)]
     pub no_gui: bool,

@@ -228,17 +228,31 @@ impl NomadHeadTracker {
         frame
     }
 
+    #[inline]
     pub fn crc8_dvb_s2(data: &[u8]) -> u8 {
+        const TABLE: [u8; 256] = {
+            let mut table = [0u8; 256];
+            let mut i = 0;
+            while i < 256 {
+                let mut curr = i as u8;
+                let mut j = 0;
+                while j < 8 {
+                    if (curr & 0x80) != 0 {
+                        curr = (curr << 1) ^ 0xD5;
+                    } else {
+                        curr <<= 1;
+                    }
+                    j += 1;
+                }
+                table[i] = curr;
+                i += 1;
+            }
+            table
+        };
+
         let mut crc: u8 = 0;
         for &byte in data {
-            crc ^= byte;
-            for _ in 0..8 {
-                if (crc & 0x80) != 0 {
-                    crc = (crc << 1) ^ 0xD5;
-                } else {
-                    crc <<= 1;
-                }
-            }
+            crc = TABLE[(crc ^ byte) as usize];
         }
         crc
     }

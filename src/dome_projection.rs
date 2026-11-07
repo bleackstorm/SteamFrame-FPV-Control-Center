@@ -32,6 +32,9 @@ impl ProjectionMode {
 pub struct DomeWarpLut {
     pub width: u32,
     pub height: u32,
+    pub fov_deg: f32,
+    pub k1: f32,
+    pub k2: f32,
     pub src_pixel_offsets: Vec<u32>,
     pub enabled: bool,
 }
@@ -71,9 +74,21 @@ impl DomeWarpLut {
         Self {
             width,
             height,
+            fov_deg,
+            k1,
+            k2,
             src_pixel_offsets,
             enabled,
         }
+    }
+
+    /// Vérifie rapidement si la table courante correspond déjà aux paramètres optiques demandés
+    pub fn matches_params(&self, width: u32, height: u32, fov_deg: f32, k1: f32, k2: f32) -> bool {
+        self.width == width
+            && self.height == height
+            && (self.fov_deg - fov_deg).abs() < 1e-4
+            && (self.k1 - k1).abs() < 1e-4
+            && (self.k2 - k2).abs() < 1e-4
     }
 
     #[inline]
