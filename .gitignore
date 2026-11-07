@@ -3,4 +3,6 @@ target/
 *.log
 steamframe_fpv.log
 *.bin
+dist/
+recordings/
 .DS_Store

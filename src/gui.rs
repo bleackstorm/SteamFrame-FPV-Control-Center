@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
-use crate::engine::{FpvEngineController, SubsystemStatus};
+use crate::dome_projection::ProjectionMode;
+use crate::dvr::{DvrContainer, DvrMode};
+use crate::engine::{FpvEngineController, LiveOpticalParams, SubsystemStatus};
 use crate::logger::{LogBuffer, LogFilter};
 use crate::nomad_elrs::NomadHeadTracker;
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
@@ -8,7 +10,6 @@ use parking_lot::Mutex;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
-
 
 pub struct SteamFrameGuiApp {
     cfg: AppConfig,
@@ -40,6 +41,25 @@ impl SteamFrameGuiApp {
             video_texture: None,
             last_displayed_frame_seq: 0,
         }
+    }
+
+    pub fn sync_optical_params(&self) {
+        self.engine.update_optical_params(LiveOpticalParams {
+            projection_mode: ProjectionMode::from_str(&self.cfg.projection_mode),
+            camera_fov_deg: self.cfg.camera_fov_deg,
+            lens_k1: self.cfg.lens_k1,
+            lens_k2: self.cfg.lens_k2,
+            screen_distance_m: self.cfg.screen_distance_m,
+            screen_width_m: self.cfg.screen_width_m,
+        });
+    }
+
+    pub fn sync_dvr_config(&self) {
+        self.engine.update_dvr_config(
+            self.cfg.dvr_dir.clone(),
+            DvrContainer::from_str(&self.cfg.dvr_format),
+            DvrMode::from_str(&self.cfg.dvr_mode),
+        );
     }
 
     fn status_badge(ui: &mut egui::Ui, title: &str, status: &SubsystemStatus) {
@@ -200,6 +220,11 @@ impl eframe::App for SteamFrameGuiApp {
             xr_status,
             nomad_status,
             telem_status,
+            dvr_status,
+            dvr_recording,
+            dvr_secs,
+            dvr_bytes,
+            dvr_frames,
             fps,
             total_frames,
             pose,
@@ -230,6 +255,11 @@ impl eframe::App for SteamFrameGuiApp {
                 mon.openxr_status.clone(),
                 mon.nomad_wifi_status.clone(),
                 mon.telemetry_status.clone(),
+                mon.dvr_status.clone(),
+                mon.dvr_recording,
+                mon.dvr_elapsed_secs,
+                mon.dvr_file_size_bytes,
+                mon.dvr_frames_recorded,
                 mon.video_fps,
                 mon.video_frames_total,
                 mon.latest_head_pose,
@@ -321,6 +351,33 @@ impl eframe::App for SteamFrameGuiApp {
                         self.engine.set_telemetry_enabled(self.cfg.telemetry_enabled);
                     }
 
+                    ui.separator();
+
+                    let dvr_btn_label = if dvr_recording {
+                        let mb = dvr_bytes as f64 / (1024.0 * 1024.0);
+                        let mins = dvr_secs / 60;
+                        let secs = dvr_secs % 60;
+                        RichText::new(format!("⏹ Arrêter DVR ({:02}:{:02} - {:.1} Mo)", mins, secs, mb))
+                            .color(Color32::from_rgb(255, 80, 80))
+                            .strong()
+                    } else {
+                        RichText::new("🔴 Enregistrer DVR")
+                            .color(Color32::from_rgb(255, 120, 120))
+                            .strong()
+                    };
+
+                    if ui
+                        .button(dvr_btn_label)
+                        .on_hover_text("Démarrer ou arrêter l'enregistrement vidéo DVR à chaud")
+                        .clicked()
+                    {
+                        if dvr_recording {
+                            self.engine.stop_dvr();
+                        } else {
+                            self.engine.start_dvr();
+                        }
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .button(
@@ -343,6 +400,7 @@ impl eframe::App for SteamFrameGuiApp {
                     Self::status_badge(ui, "Casque OpenXR", &xr_status);
                     Self::status_badge(ui, "Wi-Fi Nomad ELRS", &nomad_status);
                     Self::status_badge(ui, "Télémétrie OSD", &telem_status);
+                    Self::status_badge(ui, "DVR Vidéo", &dvr_status);
                 });
             });
 
@@ -805,34 +863,166 @@ impl eframe::App for SteamFrameGuiApp {
                                 ui.end_row();
 
                                 ui.label("FOV Caméra (°) :");
-                                ui.add(
-                                    egui::Slider::new(&mut self.cfg.camera_fov_deg, 70.0..=180.0)
-                                        .suffix("°"),
-                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.cfg.camera_fov_deg, 70.0..=180.0)
+                                            .suffix("°"),
+                                    )
+                                    .changed()
+                                {
+                                    self.sync_optical_params();
+                                }
                                 ui.end_row();
 
                                 ui.label("Correction Lentille k1 :");
-                                ui.add(egui::Slider::new(&mut self.cfg.lens_k1, -0.50..=0.50));
+                                if ui
+                                    .add(egui::Slider::new(&mut self.cfg.lens_k1, -0.50..=0.50))
+                                    .changed()
+                                {
+                                    self.sync_optical_params();
+                                }
                                 ui.end_row();
 
                                 ui.label("Correction Lentille k2 :");
-                                ui.add(egui::Slider::new(&mut self.cfg.lens_k2, -0.25..=0.25));
+                                if ui
+                                    .add(egui::Slider::new(&mut self.cfg.lens_k2, -0.25..=0.25))
+                                    .changed()
+                                {
+                                    self.sync_optical_params();
+                                }
                                 ui.end_row();
 
                                 ui.label("Rayon / Distance (m) :");
-                                ui.add(
-                                    egui::Slider::new(&mut self.cfg.screen_distance_m, 0.8..=4.0)
-                                        .suffix(" m"),
-                                );
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut self.cfg.screen_distance_m, 0.8..=4.0)
+                                            .suffix(" m"),
+                                    )
+                                    .changed()
+                                {
+                                    self.sync_optical_params();
+                                }
                                 ui.end_row();
                             });
 
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         if ui
                             .button(RichText::new("✔ Appliquer les changements").strong())
                             .clicked()
                         {
                             self.engine.start(self.cfg.clone());
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // --- Section 4 : Enregistrement DVR Vidéo ---
+                    egui::CollapsingHeader::new(
+                        RichText::new("🔴 4. Enregistrement Vidéo DVR").strong(),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        egui::Grid::new("dvr_cfg_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Dossier Vidéo :");
+                                ui.text_edit_singleline(&mut self.cfg.dvr_dir);
+                                ui.end_row();
+
+                                ui.label("Format Conteneur :");
+                                egui::ComboBox::from_id_salt("dvr_fmt_combo")
+                                    .selected_text(self.cfg.dvr_format.to_uppercase())
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.cfg.dvr_format,
+                                                "mkv".to_string(),
+                                                "MKV (Matroska - Résistant coupure batterie)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.sync_dvr_config();
+                                        }
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.cfg.dvr_format,
+                                                "mp4".to_string(),
+                                                "MP4 (Fragmenté)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.sync_dvr_config();
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Mode DVR :");
+                                let mode_label = if self.cfg.dvr_mode == "composited" || self.cfg.dvr_mode == "osd" {
+                                    "Avec OSD incrusté (Re-encodage rapide)"
+                                } else {
+                                    "Flux natif Zéro-CPU (StreamCopy direct)"
+                                };
+                                egui::ComboBox::from_id_salt("dvr_mode_combo")
+                                    .selected_text(mode_label)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.cfg.dvr_mode,
+                                                "copy".to_string(),
+                                                "Flux natif Zéro-CPU (StreamCopy direct)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.sync_dvr_config();
+                                        }
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.cfg.dvr_mode,
+                                                "composited".to_string(),
+                                                "Avec OSD incrusté (Re-encodage rapide)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.sync_dvr_config();
+                                        }
+                                    });
+                                ui.end_row();
+                            });
+
+                        ui.add_space(4.0);
+                        if dvr_recording {
+                            let mb = dvr_bytes as f64 / (1024.0 * 1024.0);
+                            let mins = dvr_secs / 60;
+                            let secs = dvr_secs % 60;
+                            ui.colored_label(
+                                Color32::from_rgb(255, 75, 75),
+                                format!(
+                                    "● ENREGISTREMENT ACTIF : {:02}:{:02} ({} trames, {:.1} Mo)",
+                                    mins, secs, dvr_frames, mb
+                                ),
+                            );
+                            if ui
+                                .button(
+                                    RichText::new("⏹ Arrêter l'enregistrement DVR")
+                                        .color(Color32::from_rgb(255, 80, 80))
+                                        .strong(),
+                                )
+                                .clicked()
+                            {
+                                self.engine.stop_dvr();
+                            }
+                        } else {
+                            if ui
+                                .button(
+                                    RichText::new("🔴 Démarrer l'enregistrement DVR")
+                                        .color(Color32::from_rgb(255, 110, 110))
+                                        .strong(),
+                                )
+                                .clicked()
+                            {
+                                self.engine.start_dvr();
+                            }
                         }
                     });
                 });

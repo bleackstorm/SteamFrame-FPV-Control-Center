@@ -1,3 +1,4 @@
+use crate::dvr::DvrRecorder;
 use anyhow::{Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -65,6 +66,7 @@ struct PipelineParams {
 pub struct UsbVideoReceiver {
     latest_frame: Arc<Mutex<Option<VideoFrame>>>,
     link_state: Arc<Mutex<VideoLinkState>>,
+    dvr_sink: Arc<Mutex<Option<Arc<DvrRecorder>>>>,
     stop_flag: Arc<AtomicBool>,
     supervisor: Option<JoinHandle<()>>,
 }
@@ -104,21 +106,24 @@ impl UsbVideoReceiver {
 
         let latest_frame: Arc<Mutex<Option<VideoFrame>>> = Arc::new(Mutex::new(None));
         let link_state = Arc::new(Mutex::new(VideoLinkState::Waiting));
+        let dvr_sink = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let supervisor = {
             let latest_frame = Arc::clone(&latest_frame);
             let link_state = Arc::clone(&link_state);
+            let dvr_sink = Arc::clone(&dvr_sink);
             let stop_flag = Arc::clone(&stop_flag);
             thread::Builder::new()
                 .name("gst-video-supervisor".into())
-                .spawn(move || supervisor_loop(params, latest_frame, link_state, stop_flag))
+                .spawn(move || supervisor_loop(params, latest_frame, link_state, dvr_sink, stop_flag))
                 .context("Impossible de créer le thread superviseur vidéo")?
         };
 
         Ok(Self {
             latest_frame,
             link_state,
+            dvr_sink,
             stop_flag,
             supervisor: Some(supervisor),
         })
@@ -126,6 +131,11 @@ impl UsbVideoReceiver {
 
     pub fn latest_frame(&self) -> Arc<Mutex<Option<VideoFrame>>> {
         Arc::clone(&self.latest_frame)
+    }
+
+    pub fn set_dvr_sink(&self, dvr: Option<Arc<DvrRecorder>>) {
+        let mut lock = self.dvr_sink.lock();
+        *lock = dvr;
     }
 
     /// État courant de la liaison vidéo (mis à jour par le superviseur).
@@ -194,7 +204,7 @@ fn pipeline_description(p: &PipelineParams) -> String {
     }
 
     let is_h264 = p.codec.eq_ignore_ascii_case("h264");
-    let parser = if is_h264 { "h264parse" } else { "h265parse" };
+    let parser = if is_h264 { "h264parse name=nal_parser" } else { "h265parse name=nal_parser" };
     let codec_name = if is_h264 { "H264" } else { "H265" };
     let depay = if is_h264 { "rtph264depay" } else { "rtph265depay" };
     let decoder = if is_h264 {
@@ -230,6 +240,7 @@ fn build_pipeline(
     params: &PipelineParams,
     latest_frame: &Arc<Mutex<Option<VideoFrame>>>,
     sequence: &Arc<AtomicU64>,
+    dvr_sink: &Arc<Mutex<Option<Arc<DvrRecorder>>>>,
 ) -> Result<gst::Pipeline> {
     let pipeline_str = pipeline_description(params);
 
@@ -245,6 +256,23 @@ fn build_pipeline(
         .context("Appsink 'fpv_sink' introuvable dans le pipeline")?
         .dynamic_cast::<gst_app::AppSink>()
         .map_err(|_| anyhow::anyhow!("Impossible de convertir fpv_sink en AppSink"))?;
+
+    if let Some(nal_parser) = pipeline.by_name("nal_parser") {
+        if let Some(src_pad) = nal_parser.static_pad("src") {
+            let dvr_slot = Arc::clone(dvr_sink);
+            src_pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
+                if let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data {
+                    let guard = dvr_slot.lock();
+                    if let Some(ref dvr) = *guard {
+                        if dvr.mode() == crate::dvr::DvrMode::StreamCopy {
+                            dvr.push_buffer(buffer.clone());
+                        }
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+    }
 
     let frame_store = Arc::clone(latest_frame);
     // Compteur partagé entre les reconstructions : les identifiants de trame restent
@@ -313,6 +341,7 @@ fn supervisor_loop(
     params: PipelineParams,
     latest_frame: Arc<Mutex<Option<VideoFrame>>>,
     link_state: Arc<Mutex<VideoLinkState>>,
+    dvr_sink: Arc<Mutex<Option<Arc<DvrRecorder>>>>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let source_desc = if params.usb_video_mode.eq_ignore_ascii_case("uvc") {
@@ -356,7 +385,7 @@ fn supervisor_loop(
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            match build_pipeline(&params, &latest_frame, &sequence) {
+            match build_pipeline(&params, &latest_frame, &sequence, &dvr_sink) {
                 Ok(p) => {
                     if last_build_error.take().is_some() {
                         log::info!("[USB Vidéo] Pipeline reconstruit avec succès ({source_desc}).");
