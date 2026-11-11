@@ -106,9 +106,9 @@ volatile bool logRejetRequis = false;
 volatile uint16_t rejet_vid = 0;
 volatile uint16_t rejet_pid = 0;
 
-uint8_t dernierMasqueLedG29 = 0xFF;
-uint8_t etapeEnvoiLed = 0;
-uint8_t etapeInitMoteur = 0;
+volatile uint8_t dernierMasqueLedG29 = 0xFF;
+volatile uint8_t etapeEnvoiLed = 0;
+volatile uint8_t etapeInitMoteur = 0;
 
 char serialBuffer[32];
 uint8_t serialBufferIdx = 0;
@@ -394,13 +394,10 @@ void gererInitMoteurG29() {
   uint16_t angle = (uint16_t)ANGLE_SOUHAITE_TOTAL;
   const uint8_t cmdRange[7]  = {0xF8, 0x81, (uint8_t)(angle & 0xFF), (uint8_t)(angle >> 8), 0x00, 0x00, 0x00};
   const uint8_t cmdSpring[7] = {0xFE, 0x0D, (uint8_t)(PENTE_RESSORT_G29 & 0x07), (uint8_t)(PENTE_RESSORT_G29 & 0x07), (uint8_t)FORCE_RESSORT_G29, 0x00, 0x00};
-  const uint8_t cmdEnable[7] = {0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 
   switch (etapeInitMoteur) {
     case 0: if (envoyerTrameG29_0x30(cmdRange))  etapeInitMoteur++; break;
-    case 1: if (envoyerTrameG29_0x30(cmdSpring)) etapeInitMoteur++; break;
-    case 2: if (envoyerTrameG29_0x30(cmdEnable)) etapeInitMoteur++; break;
-    case 3: etapeInitMoteur = 6; break;
+    case 1: if (envoyerTrameG29_0x30(cmdSpring)) etapeInitMoteur = 6; break;
   }
 }
 
