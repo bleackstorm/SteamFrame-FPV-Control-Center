@@ -57,6 +57,9 @@ const uint16_t GAZ_AVANT_MAX_PAR_VITESSE[3] = {
 #define EXPO_DEFAUT           0.25f  // 0.0f = Linéaire, 0.25f = Doux au centre (FPU RP2350)
 #define FORCE_RESSORT_DEFAUT  140    // Force du retour au centre : 0 à 255
 #define PENTE_RESSORT_G29     7      // Raideur autour du centre : 1 à 7
+#define ETAPES_INIT_FFB_TOTAL 2      // Nombre d'étapes d'init FFB (0=Range, 1=Spring)
+#define VIBRATION_DEFAUT      100    // Intensité par défaut des vibrations (0 à 100%)
+#define MAGIC_NUMBER_CONFIG   0x48   // Identifiant de validité en EEPROM
 
 Adafruit_NeoPixel rgb_led(NUM_PIXELS, PIN_LED_RGB, NEO_GRB + NEO_KHZ800);
 Adafruit_USBH_Host USBHost;
@@ -76,10 +79,11 @@ struct ConfigG29 {
   uint8_t  forceRessort;        // Force du retour au centre : 0 à 255
   uint16_t angleSouhaiteTotal;  // Plage totale en degrés : 40 à 900
   float    expoVolant;          // Expo volant : 0.0f à 0.8f
-  uint8_t  magicNumber;         // Identifiant de validité en EEPROM (0x47)
+  uint8_t  intensiteVibration;  // Intensité globale des vibrations : 0 à 100%
+  uint8_t  magicNumber;         // Identifiant de validité en EEPROM (0x48)
 };
 
-ConfigG29 configSysteme;
+volatile ConfigG29 configSysteme;
 volatile int32_t maxDeltaVolant = 0;
 
 void recalculerParametresVolant() {
@@ -132,6 +136,14 @@ volatile uint32_t momentDernierChangementDurete_ms = 0;
 volatile bool logDureteRequis = false;
 volatile bool demandeSauvegardeEEPROM = false;
 
+// Variables pour les vibrations haptiques et la télémétrie
+volatile uint8_t  rugositeTerrainExterne = 0;      // 0 à 255 (pilotable via CRSF télémétrie / FC)
+volatile float    dernierAccelPct = 0.0f;          // 0.0 à 100.0%
+volatile float    dernierFreinPct = 0.0f;          // 0.0 à 100.0%
+volatile uint32_t momentDernierChocRapport_ms = 0; // Horodatage du passage de vitesse
+volatile int8_t   directionDernierChocRapport = 0; // -1 gauche, +1 droite
+volatile bool     forceEstAuNeutre = false;
+
 char serialBuffer[32];
 uint8_t serialBufferIdx = 0;
 
@@ -143,6 +155,7 @@ void reinitialiserCanauxCRSF() {
 }
 
 void reinitialiserConfigurationDefaut() {
+  memset((void*)&configSysteme, 0, sizeof(ConfigG29));
   configSysteme.volant             = 1;
   configSysteme.accel              = 2;
   configSysteme.frein              = 3;
@@ -150,13 +163,26 @@ void reinitialiserConfigurationDefaut() {
   configSysteme.forceRessort       = FORCE_RESSORT_DEFAUT;
   configSysteme.angleSouhaiteTotal = ANGLE_DEFAUT_TOTAL;
   configSysteme.expoVolant         = EXPO_DEFAUT;
-  configSysteme.magicNumber        = 0x47;
+  configSysteme.intensiteVibration = VIBRATION_DEFAUT;
+  configSysteme.magicNumber        = MAGIC_NUMBER_CONFIG;
   recalculerParametresVolant();
 }
 
 void sauvegarderConfiguration() {
+  ConfigG29 cfgActuelle;
+  memcpy(&cfgActuelle, (const void*)&configSysteme, sizeof(ConfigG29));
+
+  ConfigG29 cfgStockee;
+  EEPROM.get(0, cfgStockee);
+
+  if (memcmp(&cfgActuelle, &cfgStockee, sizeof(ConfigG29)) == 0) {
+    return; // Déjà synchronisé : évite un gel du Cœur 1 et préserve les cycles Flash
+  }
+
+  rp2040.wdt_reset();
   rp2040.idleOtherCore();
-  EEPROM.put(0, configSysteme);
+  memcpy(&cfgActuelle, (const void*)&configSysteme, sizeof(ConfigG29));
+  EEPROM.put(0, cfgActuelle);
   EEPROM.commit();
   rp2040.resumeOtherCore();
   Serial.println(">> Configuration sauvegardée en mémoire Flash !");
@@ -173,16 +199,43 @@ void afficherConfiguration() {
                 configSysteme.forceRessort, (configSysteme.forceRessort * 100) / 255);
   Serial.printf("Plage Volant(P): %d degres [P=40..900]\n", configSysteme.angleSouhaiteTotal);
   Serial.printf("Expo Volant(X) : %.2f [X=0.00..0.80]\n", configSysteme.expoVolant);
-  Serial.println("Commandes : V=ch, A=ch, F=ch, E=ch, D=val, P=val, X=val, S(save), R(reset), ?");
+  Serial.printf("Vibrations (T) : %d%% [T=0..100] (Mix 12Hz/60Hz + Telemetrie)\n", configSysteme.intensiteVibration);
+  Serial.println("Commandes : V=ch, A=ch, F=ch, E=ch, D=val, P=val, X=val, T=val, S(save), R(reset), ?");
 }
 
 void chargerConfiguration() {
-  EEPROM.get(0, configSysteme);
+  ConfigG29 cfgStockee;
+  EEPROM.get(0, cfgStockee);
+  memcpy((void*)&configSysteme, &cfgStockee, sizeof(ConfigG29));
+
   bool conflitArm = configSysteme.volant == CANAL_ARM || configSysteme.accel == CANAL_ARM ||
                     configSysteme.frein == CANAL_ARM || configSysteme.embrayage == CANAL_ARM;
-  if (configSysteme.magicNumber != 0x47 || conflitArm ||
-      configSysteme.angleSouhaiteTotal < 40 || configSysteme.angleSouhaiteTotal > 900) {
+
+  bool canauxValides = (configSysteme.volant >= 1 && configSysteme.volant <= 16) &&
+                       (configSysteme.accel >= 1 && configSysteme.accel <= 16) &&
+                       (configSysteme.frein >= 1 && configSysteme.frein <= 16) &&
+                       (configSysteme.embrayage >= 1 && configSysteme.embrayage <= 16);
+
+  bool canauxDistincts = (configSysteme.volant != configSysteme.accel) &&
+                         (configSysteme.volant != configSysteme.frein) &&
+                         (configSysteme.volant != configSysteme.embrayage) &&
+                         (configSysteme.accel != configSysteme.frein) &&
+                         (configSysteme.accel != configSysteme.embrayage) &&
+                         (configSysteme.frein != configSysteme.embrayage);
+
+  bool expoValide = !isnan(configSysteme.expoVolant) &&
+                    (configSysteme.expoVolant >= 0.0f) &&
+                    (configSysteme.expoVolant <= 0.8f);
+
+  bool angleValide = (configSysteme.angleSouhaiteTotal >= 40) &&
+                     (configSysteme.angleSouhaiteTotal <= 900);
+
+  bool vibValide = (configSysteme.intensiteVibration <= 100);
+
+  if (configSysteme.magicNumber != MAGIC_NUMBER_CONFIG || conflitArm || !canauxValides || !canauxDistincts || !expoValide || !angleValide || !vibValide) {
     if (conflitArm) Serial.println("!! Un axe etait mappe sur le canal ARM : configuration reinitialisee !!");
+    else if (!canauxValides || !canauxDistincts) Serial.println("!! Conflit ou canal invalide en EEPROM : configuration reinitialisee !!");
+    else if (!expoValide || !angleValide || !vibValide) Serial.println("!! Valeur invalide en EEPROM : configuration reinitialisee !!");
     else Serial.println(">> Initialisation configuration d'usine par defaut...");
     reinitialiserConfigurationDefaut();
     sauvegarderConfiguration();
@@ -219,23 +272,42 @@ void traiterLigneSerie(char* commande) {
     if (periph == 'V' || periph == 'v' || periph == 'A' || periph == 'a' ||
         periph == 'F' || periph == 'f' || periph == 'E' || periph == 'e') {
       int nouveauCanal = atoi(&commande[2]);
+      if (nouveauCanal < 1 || nouveauCanal > 16) {
+        Serial.println("!! Canal invalide : doit etre entre 1 et 16 !!");
+        return;
+      }
       if (nouveauCanal == CANAL_ARM) {
         Serial.printf("!! Canal %d reserve a l'armement (R2) !!\n", CANAL_ARM);
         return;
       }
-      if (nouveauCanal >= 1 && nouveauCanal <= 16) {
-        rp2040.idleOtherCore();
-        switch (periph) {
-          case 'V': case 'v': configSysteme.volant = nouveauCanal; break;
-          case 'A': case 'a': configSysteme.accel = nouveauCanal; break;
-          case 'F': case 'f': configSysteme.frein = nouveauCanal; break;
-          case 'E': case 'e': configSysteme.embrayage = nouveauCanal; break;
-        }
-        reinitialiserCanauxCRSF();
-        rp2040.resumeOtherCore();
-        sauvegarderConfiguration();
-        afficherConfiguration();
+
+      uint8_t cV = configSysteme.volant;
+      uint8_t cA = configSysteme.accel;
+      uint8_t cF = configSysteme.frein;
+      uint8_t cE = configSysteme.embrayage;
+      bool conflit = false;
+      switch (periph) {
+        case 'V': case 'v': if (nouveauCanal == cA || nouveauCanal == cF || nouveauCanal == cE) conflit = true; break;
+        case 'A': case 'a': if (nouveauCanal == cV || nouveauCanal == cF || nouveauCanal == cE) conflit = true; break;
+        case 'F': case 'f': if (nouveauCanal == cV || nouveauCanal == cA || nouveauCanal == cE) conflit = true; break;
+        case 'E': case 'e': if (nouveauCanal == cV || nouveauCanal == cA || nouveauCanal == cF) conflit = true; break;
       }
+      if (conflit) {
+        Serial.printf("!! Conflit : le canal %d est deja utilise par un autre axe !!\n", nouveauCanal);
+        return;
+      }
+
+      rp2040.idleOtherCore();
+      switch (periph) {
+        case 'V': case 'v': configSysteme.volant = nouveauCanal; break;
+        case 'A': case 'a': configSysteme.accel = nouveauCanal; break;
+        case 'F': case 'f': configSysteme.frein = nouveauCanal; break;
+        case 'E': case 'e': configSysteme.embrayage = nouveauCanal; break;
+      }
+      reinitialiserCanauxCRSF();
+      rp2040.resumeOtherCore();
+      sauvegarderConfiguration();
+      afficherConfiguration();
     } else if (periph == 'D' || periph == 'd') {
       int val = atoi(&commande[2]);
       if (val >= 0 && val <= 255) {
@@ -271,6 +343,17 @@ void traiterLigneSerie(char* commande) {
         afficherConfiguration();
       } else {
         Serial.println("!! Expo volant (X) doit etre entre 0.0 et 0.8 !!");
+      }
+    } else if (periph == 'T' || periph == 't') {
+      int val = atoi(&commande[2]);
+      if (val >= 0 && val <= 100) {
+        rp2040.idleOtherCore();
+        configSysteme.intensiteVibration = (uint8_t)val;
+        rp2040.resumeOtherCore();
+        sauvegarderConfiguration();
+        afficherConfiguration();
+      } else {
+        Serial.println("!! Vibrations (T) doit etre entre 0 et 100% !!");
       }
     }
   }
@@ -417,14 +500,90 @@ bool evaluerFailsafe() {
   return stale;
 }
 
+// -------------------------------------------------------------------------
+// RÉCEPTION TÉLÉMÉTRIE CRSF SUR GP1 (Serial1 RX)
+// -------------------------------------------------------------------------
+void traiterTelemetrieCRSF() {
+  static uint8_t crsfRxBuffer[64];
+  static uint8_t crsfRxIdx = 0;
+  static uint8_t paquetLongueurAttendue = 0;
+  static int16_t prevPitch = 0;
+  static int16_t prevRoll  = 0;
+  static uint32_t dernierPaquetTelemetrie_ms = 0;
+
+  while (Serial1.available() > 0) {
+    uint8_t b = Serial1.read();
+
+    if (crsfRxIdx == 0) {
+      // Les trames CRSF débutent par une adresse connue (0xC8, 0xEE, 0xEA, etc.)
+      if (b == 0xC8 || b == 0xEE || b == 0xEA) {
+        crsfRxBuffer[0] = b;
+        crsfRxIdx = 1;
+        paquetLongueurAttendue = 0;
+      }
+    } else if (crsfRxIdx == 1) {
+      paquetLongueurAttendue = b;
+      if (paquetLongueurAttendue < 2 || paquetLongueurAttendue > 62) {
+        crsfRxIdx = 0; // Trame invalide, rejet
+      } else {
+        crsfRxBuffer[1] = b;
+        crsfRxIdx = 2;
+      }
+    } else {
+      crsfRxBuffer[crsfRxIdx++] = b;
+      // Trame complète reçue : taille totale = 2 octets d'en-tête + longueur indiquée
+      if (crsfRxIdx >= (paquetLongueurAttendue + 2)) {
+        dernierPaquetTelemetrie_ms = millis();
+        uint8_t frameType = crsfRxBuffer[2];
+        
+        // Trame d'attitude (0x1E) : Pitch (int16), Roll (int16), Yaw (int16)
+        if (frameType == 0x1E && paquetLongueurAttendue >= 8) {
+          int16_t pitch = (int16_t)((crsfRxBuffer[3] << 8) | crsfRxBuffer[4]);
+          int16_t roll  = (int16_t)((crsfRxBuffer[5] << 8) | crsfRxBuffer[6]);
+          int16_t deltaPitch = abs(pitch - prevPitch);
+          int16_t deltaRoll  = abs(roll - prevRoll);
+          prevPitch = pitch;
+          prevRoll  = roll;
+          
+          uint16_t secousses = deltaPitch + deltaRoll;
+          rugositeTerrainExterne = (uint8_t)constrain(map(secousses, 15, 250, 0, 255), 0, 255);
+        }
+        // Trame personnalisée (0x7F ou 0x2A pour accéléromètre brut / rugosité)
+        else if ((frameType == 0x7F || frameType == 0x2A) && paquetLongueurAttendue >= 3) {
+          rugositeTerrainExterne = crsfRxBuffer[3];
+        }
+
+        crsfRxIdx = 0;
+      }
+      if (crsfRxIdx >= sizeof(crsfRxBuffer)) {
+        crsfRxIdx = 0;
+      }
+    }
+  }
+
+  // Décroissance douce de la rugosité si la télémétrie ne transmet plus depuis > 200 ms
+  if (rugositeTerrainExterne > 0 && (millis() - dernierPaquetTelemetrie_ms > 200)) {
+    static uint32_t dernierDecul = 0;
+    if (millis() - dernierDecul >= 50) {
+      dernierDecul = millis();
+      rugositeTerrainExterne = (rugositeTerrainExterne > 10) ? (rugositeTerrainExterne - 10) : 0;
+    }
+  }
+}
+
 void loop() {
   rp2040.wdt_reset();
   verifierCommandesSerie();
+  traiterTelemetrieCRSF();
 
+  static int8_t dernierRapportLog = 0xFF;
   if (majLedRequise) {
     majLedRequise = false;
     actualiserLED();
-    Serial.printf("[BOITE] Rapport engage : %d\n", rapportEngage);
+    if (rapportEngage != dernierRapportLog) {
+      dernierRapportLog = rapportEngage;
+      Serial.printf("[BOITE] Rapport engage : %d\n", rapportEngage);
+    }
   }
 
   if (logMountRequis) {
@@ -453,17 +612,24 @@ void loop() {
                   configSysteme.forceRessort, (configSysteme.forceRessort * 100) / 255);
   }
 
-  // Sauvegarde automatique 2s après la fin du réglage à la molette
-  if (momentDernierChangementDurete_ms > 0 && (millis() - momentDernierChangementDurete_ms >= 2000)) {
+  // Sauvegarde automatique 2s après la fin du réglage à la molette.
+  // Sécurité : différée tant que le véhicule est armé pour éviter un gel Flash en conduite.
+  uint32_t momentChgt = momentDernierChangementDurete_ms;
+  if (!estArme && momentChgt > 0 && (millis() - momentChgt >= 2000)) {
     momentDernierChangementDurete_ms = 0;
     sauvegarderConfiguration();
   }
 
   // Sauvegarde immédiate lors d'un appui sur le bouton central Enter de la molette
+  // (uniquement autorisée si désarmé pour des raisons de sécurité)
   if (demandeSauvegardeEEPROM) {
     demandeSauvegardeEEPROM = false;
-    momentDernierChangementDurete_ms = 0;
-    sauvegarderConfiguration();
+    if (estArme) {
+      Serial.println("!! Sauvegarde Flash refusee pendant la conduite (desarmer d'abord) !!");
+    } else {
+      momentDernierChangementDurete_ms = 0;
+      sauvegarderConfiguration();
+    }
   }
 
   static uint32_t dernierHeartbeat = 0;
@@ -474,16 +640,25 @@ void loop() {
     uint32_t compteOK = compteurRapportsOK;
     uint32_t rapportsParSec = ((compteOK - dernierCompteOK) * 1000UL) / (dt ? dt : 1);
     dernierCompteOK = compteOK;
-    Serial.printf("[ETAT] G29_Pret=%d (PID=%04X) | InitFFB=%d/6 | Durete=%d/255 | Plage=%d deg | Rapport=%d | Arme=%d | Statut_LED=%d | USB=%lu rap/s | Rejetes=%lu | Failsafe=%d\n", 
-                  volant_est_pret, g29_pid, etapeInitMoteur, configSysteme.forceRessort, configSysteme.angleSouhaiteTotal,
+    Serial.printf("[ETAT] G29_Pret=%d (PID=%04X) | InitFFB=%d/%d | Durete=%d/255 | Vib=%d%% | Rugosite=%d | Plage=%d deg | Rapport=%d | Arme=%d | Statut_LED=%d | USB=%lu rap/s | Rejetes=%lu | Failsafe=%d\n", 
+                  volant_est_pret, g29_pid, etapeInitMoteur, ETAPES_INIT_FFB_TOTAL, configSysteme.forceRessort,
+                  configSysteme.intensiteVibration, rugositeTerrainExterne, configSysteme.angleSouhaiteTotal,
                   rapportEngage, estArme, statutEnvoiLed,
                   (unsigned long)rapportsParSec, (unsigned long)compteurRapportsRejetes, failsafeActif);
   }
 
-  // Transmission CRSF précise à 166.67 Hz (toutes les 6000 µs sans dérive)
+  // Transmission CRSF précise à 166.67 Hz (toutes les 6000 µs sans dérive ni burst)
   static uint32_t dernier_envoi_us = 0;
-  if (micros() - dernier_envoi_us >= 6000) {
-    dernier_envoi_us += 6000;
+  if (dernier_envoi_us == 0) {
+    dernier_envoi_us = micros();
+  }
+  uint32_t now_us = micros();
+  if (now_us - dernier_envoi_us >= 6000) {
+    if (now_us - dernier_envoi_us >= 12000) {
+      dernier_envoi_us = now_us;
+    } else {
+      dernier_envoi_us += 6000;
+    }
     envoyer_paquet_crsf(evaluerFailsafe());
   }
 }
@@ -500,7 +675,7 @@ bool envoyerTrameG29_0x30(const uint8_t cmd7[7]) {
 }
 
 void gererInitMoteurG29() {
-  if (!volant_est_pret || etapeInitMoteur >= 6) return;
+  if (!volant_est_pret || etapeInitMoteur >= ETAPES_INIT_FFB_TOTAL) return;
   if (millis() - momentConnexionUSB_ms < 600) return;
 
   uint16_t angle = configSysteme.angleSouhaiteTotal;
@@ -509,7 +684,7 @@ void gererInitMoteurG29() {
 
   switch (etapeInitMoteur) {
     case 0: if (envoyerTrameG29_0x30(cmdRange))  etapeInitMoteur++; break;
-    case 1: if (envoyerTrameG29_0x30(cmdSpring)) etapeInitMoteur = 6; break;
+    case 1: if (envoyerTrameG29_0x30(cmdSpring)) etapeInitMoteur = ETAPES_INIT_FFB_TOTAL; break;
   }
 }
 
@@ -539,6 +714,60 @@ void envoyerLedsG29(uint8_t masque5bits) {
   }
 }
 
+void gererVibrationHaptique() {
+  if (!volant_est_pret || etapeInitMoteur < ETAPES_INIT_FFB_TOTAL) return;
+  if (etapeEnvoiLed != 0 || majRangeRequise || majRessortRequise) return;
+  if (!tuh_hid_send_ready(g29_dev_addr, g29_instance)) return;
+
+  uint8_t intensite = configSysteme.intensiteVibration;
+  if (intensite == 0 || !estArme) {
+    if (!forceEstAuNeutre) {
+      const uint8_t cmdNeutre[7] = {0x11, 0x00, 128, 0x00, 0x00, 0x00, 0x00};
+      if (envoyerTrameG29_0x30(cmdNeutre)) {
+        forceEstAuNeutre = true;
+      }
+    }
+    return;
+  }
+  forceEstAuNeutre = false;
+
+  float gainGlobal = (float)intensite / 100.0f;
+  float t = (float)millis() * 0.001f;
+  float forceCalc = 128.0f;
+
+  uint32_t now = millis();
+  uint32_t dtChoc = now - momentDernierChocRapport_ms;
+
+  // Cas A : À-coup sec au passage de rapport (durée 70 ms)
+  if (dtChoc < 70) {
+    forceCalc = 128.0f + (float)directionDernierChocRapport * 85.0f * gainGlobal;
+  }
+  // Cas B : Freinage violent (> 70%) -> vibration ABS à 45 Hz
+  else if (dernierFreinPct > 70.0f) {
+    float absAmp = (dernierFreinPct - 70.0f) * 2.5f * gainGlobal;
+    forceCalc = 128.0f + absAmp * sinf(2.0f * 3.14159265f * 45.0f * t);
+  }
+  // Cas C : Double-couche haptique (12 Hz grondement/terrain + 60 Hz roulement/vitesse)
+  else {
+    // 12 Hz : Grondement moteur au ralenti / régime + secousses terrain
+    float freq12 = 12.0f + (dernierAccelPct * 0.15f);
+    float ampMoteur12 = (14.0f + dernierAccelPct * 0.40f) * gainGlobal;
+    float ampTerrain12 = ((float)rugositeTerrainExterne * 0.45f) * gainGlobal;
+    float v12 = (ampMoteur12 + ampTerrain12) * sinf(2.0f * 3.14159265f * freq12 * t);
+
+    // 60 Hz : Grain de roulement lié à la vitesse (rapport engagé) et aux gaz
+    float ampVitesse60 = (dernierAccelPct * 0.30f) * (1.0f + (float)rapportEngage * 0.25f) * gainGlobal;
+    float ampTerrain60 = ((float)rugositeTerrainExterne * 0.20f) * gainGlobal;
+    float v60 = (ampVitesse60 + ampTerrain60) * sinf(2.0f * 3.14159265f * 60.0f * t);
+
+    forceCalc = 128.0f + v12 + v60;
+  }
+
+  uint8_t forceByte = (uint8_t)constrain((int)forceCalc, 0, 255);
+  const uint8_t cmdForce[7] = {0x11, 0x00, forceByte, 0x00, 0x00, 0x00, 0x00};
+  envoyerTrameG29_0x30(cmdForce);
+}
+
 void setup1() {
   sleep_ms(100);
   pio_usb_configuration_t pio_cfg = PIO_USB_DEFAULT_CONFIG;
@@ -554,7 +783,7 @@ void loop1() {
   if (volant_est_pret && (millis() - dernierTickG29 >= 50)) {
     dernierTickG29 = millis();
 
-    if (etapeInitMoteur < 6) {
+    if (etapeInitMoteur < ETAPES_INIT_FFB_TOTAL) {
       gererInitMoteurG29();
       return;
     }
@@ -578,7 +807,8 @@ void loop1() {
 
     uint8_t masqueCible = 0x00;
     // Si la dureté a été modifiée il y a moins de 1.5s, afficher la jauge de dureté sur les LEDs
-    if (momentDernierChangementDurete_ms > 0 && (millis() - momentDernierChangementDurete_ms < 1500)) {
+    uint32_t momentDernierChg = momentDernierChangementDurete_ms;
+    if (momentDernierChg > 0 && (millis() - momentDernierChg < 1500)) {
       uint8_t f = configSysteme.forceRessort;
       if (f >= 240)      masqueCible = 0x1F; // 5 LEDs (Rouge)
       else if (f >= 180) masqueCible = 0x0F; // 4 LEDs (Jaune haut)
@@ -596,6 +826,13 @@ void loop1() {
       }
     }
     envoyerLedsG29(masqueCible);
+  }
+
+  // Moteur de vibration haptique (Mix 12 Hz + 60 Hz cadencé à ~125 Hz, toutes les 8 ms)
+  static uint32_t dernierTickVib = 0;
+  if (volant_est_pret && etapeInitMoteur >= ETAPES_INIT_FFB_TOTAL && (millis() - dernierTickVib >= 8)) {
+    dernierTickVib = millis();
+    gererVibrationHaptique();
   }
 }
 
@@ -634,7 +871,14 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
   rapportEngage = 0;
   demandeRetourNeutre = false;
   estArme = false;
-  boutonArmDejaEnfonce = true;   // Ignorer R2 s'il est déjà enfoncé au branchement
+  forceEstAuNeutre = false;
+  rugositeTerrainExterne = 0;
+  boutonArmDejaEnfonce    = true;   // Ignorer R2 s'il est déjà enfoncé au branchement
+  palettePlusDejaEnfoncee = true;   // Exiger relâchement des palettes et molette au boot
+  paletteMoinsDejaEnfoncee= true;
+  dialPlusDejaEnfonce     = true;
+  dialMoinsDejaEnfonce    = true;
+  dialEnterDejaEnfonce    = true;
   momentConnexionUSB_ms = millis();
   dernierRapportUSB_ms  = millis();
   volant_est_pret = true;
@@ -654,6 +898,8 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
   etapeInitMoteur = 0;
   rapportEngage = 0;
   estArme = false;
+  forceEstAuNeutre = false;
+  rugositeTerrainExterne = 0;
   reinitialiserCanauxCRSF();
   majLedRequise = true;
 }
@@ -692,6 +938,10 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     uint16_t freinRaw     = 65535 - ((report[48] << 8) | report[47]);
     uint16_t embrayageRaw = 65535 - ((report[50] << 8) | report[49]);
 
+    // Pourcentages des pédales pour la synthèse haptique (0.0 à 100.0%)
+    dernierAccelPct = (accelRaw > DEADZONE_PEDALE) ? (((float)(accelRaw - DEADZONE_PEDALE) / (float)(65535 - DEADZONE_PEDALE)) * 100.0f) : 0.0f;
+    dernierFreinPct = (freinRaw > DEADZONE_PEDALE) ? (((float)(freinRaw - DEADZONE_PEDALE) / (float)(65535 - DEADZONE_PEDALE)) * 100.0f) : 0.0f;
+
     uint8_t boutonsEpaule = report[6];
     bool pPlusActuel  = (boutonsEpaule & PALETTE_PLUS_MASK);
     bool pMoinsActuel = (boutonsEpaule & PALETTE_MOINS_MASK);
@@ -719,6 +969,8 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
       if (rapportEngage < 3 && !(rapportEngage < 0 && accelRaw > DEADZONE_PEDALE)) {
         rapportEngage++;
         majLedRequise = true;
+        momentDernierChocRapport_ms = millis();
+        directionDernierChocRapport = 1; // À-coup sec vers la droite
       }
       palettePlusDejaEnfoncee = true;
     } else if (!pPlusActuel && palettePlusDejaEnfoncee) {
@@ -729,6 +981,8 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
       if (rapportEngage > -1 && !(rapportEngage <= 0 && accelRaw > DEADZONE_PEDALE)) {
         rapportEngage--;
         majLedRequise = true;
+        momentDernierChocRapport_ms = millis();
+        directionDernierChocRapport = -1; // À-coup sec vers la gauche
       }
       paletteMoinsDejaEnfoncee = true;
     } else if (!pMoinsActuel && paletteMoinsDejaEnfoncee) {
