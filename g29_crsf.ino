@@ -758,15 +758,29 @@ void gererVibrationHaptique() {
   }
 
   if (murActifDroite) {
-    // Dépassement à droite (> +120°) : contre-force répulsive vers la gauche (forceByte < 128)
-    int32_t surplus = posCentre - (deltaMax - HYSTERESIS_MUR);
-    float f = constrain(70.0f + (float)surplus * 0.35f, 65.0f, 125.0f);
-    forceButee = -f; // forceTotale = 128 - f (< 128 pousse vers la gauche)
+    // Dépassement à droite (> +120°) : contre-force répulsive vers la gauche (forceByte > 128)
+    float f = 0.0f;
+    if (posCentre >= deltaMax) {
+      // Dans le mur strict : contre-force massive immédiate (80 à 125, soit 80% à 100% de couple)
+      f = constrain(80.0f + (float)(posCentre - deltaMax) * 0.40f, 80.0f, 125.0f);
+    } else {
+      // Zone d'hystérésis (118.4° à 120°) : le moteur continue d'éjecter le volant vers le centre
+      int32_t surplus = posCentre - (deltaMax - HYSTERESIS_MUR);
+      f = constrain((float)surplus * (80.0f / (float)HYSTERESIS_MUR), 0.0f, 80.0f);
+    }
+    forceButee = f; // forceTotale = 128 + f (> 128 repousse puissamment vers la gauche !)
   } else if (murActifGauche) {
-    // Dépassement à gauche (< -120°) : contre-force répulsive vers la droite (forceByte > 128)
-    int32_t surplus = (-deltaMax + HYSTERESIS_MUR) - posCentre;
-    float f = constrain(70.0f + (float)surplus * 0.35f, 65.0f, 125.0f);
-    forceButee = f;  // forceTotale = 128 + f (> 128 pousse vers la droite)
+    // Dépassement à gauche (< -120°) : contre-force répulsive vers la droite (forceByte < 128)
+    float f = 0.0f;
+    if (posCentre <= -deltaMax) {
+      // Dans le mur strict : contre-force massive immédiate (80 à 125, soit 80% à 100% de couple)
+      f = constrain(80.0f + (float)(-deltaMax - posCentre) * 0.40f, 80.0f, 125.0f);
+    } else {
+      // Zone d'hystérésis (-120° à -118.4°) : le moteur continue d'éjecter le volant vers le centre
+      int32_t surplus = (-deltaMax + HYSTERESIS_MUR) - posCentre;
+      f = constrain((float)surplus * (80.0f / (float)HYSTERESIS_MUR), 0.0f, 80.0f);
+    }
+    forceButee = -f; // forceTotale = 128 - f (< 128 repousse puissamment vers la droite !)
   }
 
   // 1. Si on est dans le mur : le mur actif de blocage est prioritaire absolu
