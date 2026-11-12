@@ -12,7 +12,7 @@
 #define EEPROM_SIZE           32 
 
 // Sécurité : failsafe, watchdog et identification du volant
-#define TIMEOUT_FAILSAFE_MS   100   // Sans rapport USB valide depuis X ms -> canaux au neutre
+#define TIMEOUT_FAILSAFE_MS   500   // Sans rapport USB valide depuis X ms -> canaux au neutre
 #define WATCHDOG_TIMEOUT_MS   500   // Reboot matériel si le cœur 0 se fige
 #define G29_VID               0x046D
 #define G29_PID_PS4           0xC260 // G29 en mode PS4 (le mode PS3 = 0xC24F a un autre format de rapport)
@@ -23,12 +23,19 @@
 #define PALETTE_PLUS_MASK     0x02 // R1 (Palette droite : Monter un rapport)
 #define BOUTON_ARM_MASK       0x08 // R2 (Bascule Armé / Désarmé)
 
-// Masques additionnels dans report[54] (Molette et boutons + / - / Enter en mode PS4)
-#define DIAL_ENTER_MASK       0x01 // Bouton central de la molette (Sauvegarde Flash)
-#define DIAL_CCW_MASK         0x02 // Molette sens anti-horaire (Dureté -)
-#define DIAL_CW_MASK          0x04 // Molette sens horaire (Dureté +)
-#define BOUTON_MOINS_MASK     0x08 // Bouton [-] (Dureté -)
-#define BOUTON_PLUS_MASK      0x10 // Bouton [+] (Dureté +)
+// Masques additionnels dans report[54] (Molette et boutons + / - / Enter en mode PS4 PID 0xC260)
+#define DIAL_ENTER_MASK_B54   0x01 // Bouton central de la molette
+#define DIAL_CCW_MASK_B54     0x02 // Molette sens anti-horaire (Dureté -)
+#define DIAL_CW_MASK_B54      0x04 // Molette sens horaire (Dureté +)
+#define BOUTON_MOINS_MASK_B54 0x08 // Bouton [-] (Dureté -)
+#define BOUTON_PLUS_MASK_B54  0x10 // Bouton [+] (Dureté +)
+
+// Masques de secours dans report[7] (Mode PC / rapport court)
+#define BOUTON_PLUS_MASK_B7   0x04 // Bouton [+]
+#define BOUTON_MOINS_MASK_B7  0x08 // Bouton [-]
+#define DIAL_CW_MASK_B7       0x10 // Molette sens horaire
+#define DIAL_CCW_MASK_B7      0x20 // Molette sens anti-horaire
+#define DIAL_ENTER_MASK_B7    0x40 // Bouton central de la molette
 
 // Armement ELRS : AUX1 = canal 5 (réservé, ne peut pas être mappé ailleurs)
 #define CANAL_ARM             5
@@ -119,9 +126,10 @@ volatile int8_t statutEnvoiLed = 0;
 
 // Failsafe et diagnostic
 volatile bool failsafeActif = true;          // Écrit uniquement par le cœur 0
-volatile bool demandeRetourNeutre = false;   // Cœur 0 -> Cœur 1 : forcer le point mort
 volatile uint32_t compteurRapportsOK = 0;    // Écrit uniquement par le cœur 1
 volatile uint32_t compteurRapportsRejetes = 0;
+volatile uint16_t dernierRejetLen = 0;
+volatile uint8_t  dernierRejetId = 0;
 volatile bool logRejetRequis = false;
 volatile uint16_t rejet_vid = 0;
 volatile uint16_t rejet_pid = 0;
@@ -188,11 +196,10 @@ void sauvegarderConfiguration() {
   }
 
   rp2040.wdt_reset();
-  rp2040.idleOtherCore();
+  // Note : EEPROM.commit() gère déjà automatiquement idleOtherCore() / resumeOtherCore()
   memcpy(&cfgActuelle, (const void*)&configSysteme, sizeof(ConfigG29));
   EEPROM.put(0, cfgActuelle);
   EEPROM.commit();
-  rp2040.resumeOtherCore();
   Serial.println(">> Configuration sauvegardée en mémoire Flash !");
 }
 
@@ -238,7 +245,8 @@ void chargerConfiguration() {
   bool angleValide = (configSysteme.angleSouhaiteTotal >= 40) &&
                      (configSysteme.angleSouhaiteTotal <= 900);
 
-  bool vibValide = (configSysteme.intensiteVibration <= 100);
+  bool vibValide = (configSysteme.intensiteVibration >= 10) &&
+                   (configSysteme.intensiteVibration <= 100);
 
   if (configSysteme.magicNumber != MAGIC_NUMBER_CONFIG || conflitArm || !canauxValides || !canauxDistincts || !expoValide || !angleValide || !vibValide) {
     if (conflitArm) Serial.println("!! Un axe etait mappe sur le canal ARM : configuration reinitialisee !!");
@@ -540,21 +548,31 @@ void setup() {
 
 // Évalue le failsafe (cœur 0). Retourne true si les canaux doivent être forcés au neutre.
 bool evaluerFailsafe() {
-  // Lire l'horodatage AVANT millis() : si le cœur 1 le met à jour entre les deux,
-  // la soustraction reste positive (pas de faux déclenchement par débordement).
-  uint32_t dernier = dernierRapportUSB_ms;
-  uint32_t age = millis() - dernier;
-  bool stale = !volant_est_pret || (age > TIMEOUT_FAILSAFE_MS);
+  if (!volant_est_pret) {
+    if (!failsafeActif) {
+      failsafeActif = true;
+      majLedRequise = true;
+      Serial.println(F("!! [FAILSAFE] Volant G29 non detecte ou debranche !!"));
+    }
+    return true;
+  }
+
+  uint32_t age = millis() - dernierRapportUSB_ms;
+
+  // Sécurité intelligente :
+  // 1. En accélération (gaz enfoncés) : coupure d'urgence si aucun rapport depuis > 500 ms.
+  // 2. Au repos (gaz relâchés) : le G29 n'émet que sur mouvement d'axe (idle_rate = 0).
+  //    La voiture est déjà à l'arrêt complet (gaz au neutre), aucun risque de perte de contrôle.
+  bool stale = (dernierAccelPct > 0.0f) && (age > TIMEOUT_FAILSAFE_MS);
 
   if (stale && !failsafeActif) {
     failsafeActif = true;
-    demandeRetourNeutre = true;   // Au retour du signal, la voiture repart au point mort
     majLedRequise = true;
-    Serial.printf("!! [FAILSAFE] ACTIF (dernier rapport USB il y a %lu ms) !!\n", (unsigned long)age);
+    Serial.printf("!! [FAILSAFE] ACTIF (age=%lu ms, accel=%.1f%%) !!\n", (unsigned long)age, dernierAccelPct);
   } else if (!stale && failsafeActif) {
     failsafeActif = false;
     majLedRequise = true;
-    Serial.println("[FAILSAFE] Signal G29 retabli");
+    Serial.println(F("[FAILSAFE] Signal retabli"));
   }
   return stale;
 }
@@ -694,20 +712,12 @@ void loop() {
     sauvegarderConfiguration();
   }
 
-  // Sauvegarde automatique 2s après la fin du réglage à la molette.
-  // Sécurité : différée tant que le véhicule est armé pour éviter un gel Flash en conduite.
-  uint32_t momentChgt = momentDernierChangementDurete_ms;
-  if (!estArme && momentChgt > 0 && (millis() - momentChgt >= 2000)) {
-    momentDernierChangementDurete_ms = 0;
-    sauvegarderConfiguration();
-  }
-
-  // Sauvegarde immédiate lors d'un appui sur le bouton central Enter de la molette
-  // (uniquement autorisée si désarmé pour des raisons de sécurité)
+  // Sauvegarde manuelle sur appui du bouton central Enter de la molette
+  // (interdite en conduite armée pour éviter un gel Flash)
   if (demandeSauvegardeEEPROM) {
     demandeSauvegardeEEPROM = false;
     if (estArme) {
-      Serial.println("!! Sauvegarde Flash refusee pendant la conduite (desarmer d'abord) !!");
+      Serial.println(F("!! Sauvegarde Flash refusee pendant la conduite (desarmer d'abord) !!"));
     } else {
       momentDernierChangementDurete_ms = 0;
       sauvegardeDifferee = false;
@@ -723,11 +733,12 @@ void loop() {
     uint32_t compteOK = compteurRapportsOK;
     uint32_t rapportsParSec = ((compteOK - dernierCompteOK) * 1000UL) / (dt ? dt : 1);
     dernierCompteOK = compteOK;
-    Serial.printf("[ETAT] G29_Pret=%d (PID=%04X) | InitFFB=%d/%d | Durete=%d/255 | Vib=%d%% | Rugosite=%d | Plage=%d deg | Rapport=%d | Arme=%d | Statut_LED=%d | USB=%lu rap/s | Rejetes=%lu | Failsafe=%d\n", 
+    Serial.printf("[ETAT] G29_Pret=%d (PID=%04X) | InitFFB=%d/%d | Durete=%d/255 | Vib=%d%% | Rugosite=%d | Plage=%d deg | Rapport=%d | Arme=%d | Statut_LED=%d | USB=%lu rap/s | Rejetes=%lu (L=%d,ID=%02X) | Failsafe=%d\n", 
                   volant_est_pret, g29_pid, etapeInitMoteur, ETAPES_INIT_FFB_TOTAL, configSysteme.forceRessort,
                   configSysteme.intensiteVibration, rugositeTerrainExterne, configSysteme.angleSouhaiteTotal,
                   rapportEngage, estArme, statutEnvoiLed,
-                  (unsigned long)rapportsParSec, (unsigned long)compteurRapportsRejetes, failsafeActif);
+                  (unsigned long)rapportsParSec, (unsigned long)compteurRapportsRejetes,
+                  dernierRejetLen, dernierRejetId, failsafeActif);
   }
 
   // Transmission CRSF précise à 166.67 Hz (toutes les 6000 µs sans dérive ni burst)
@@ -801,7 +812,7 @@ uint8_t calculerMasqueLedG29() {
     else               masqueCible = 0x00; // 0 LED (libre)
   } else {
     switch (rapportEngage) {
-      case -1: masqueCible = ((millis() / 250) % 2 == 0) ? 0x1F : 0x00; break;
+      case -1: masqueCible = 0x1F; break; // 5 LEDs fixes en marche arriere (pas de spam USB cyclique)
       case  0: masqueCible = 0x00; break;
       case  1: masqueCible = 0x01; break;
       case  2: masqueCible = 0x03; break;
@@ -851,6 +862,9 @@ void actualiserEtatButee() {
 }
 
 float calculerForceButee(int32_t posCentre, int32_t deltaMax) {
+  // Le G29 en mode PS4 gère matériellement la butée virtuelle via cmdRange pour les plages < 900°.
+  // L'injection d'une contre-force constante logicielle entre en conflit direct avec le microcontrôleur du G29.
+  if (configSysteme.angleSouhaiteTotal < 900) return 0.0f;
   if (!murActifDroite && !murActifGauche) return 0.0f;
 
   int32_t depassement = murActifDroite ? (posCentre - deltaMax) : (-deltaMax - posCentre);
@@ -895,9 +909,39 @@ void gererVibrationHaptique() {
     return;
   }
 
-  // 2. Dans la plage normale (-120° à +120°) : vibrations haptiques si armé
+  // 2. Gestion des vibrations haptiques et retours mécaniques
   uint8_t intensite = configSysteme.intensiteVibration;
-  if (intensite == 0 || !estArme) {
+  if (intensite == 0) {
+    dernierCalculPhase_us = 0;
+    if (!forceEstAuNeutre) {
+      if (envoyerForceG29(128)) {
+        forceEstAuNeutre = true;
+      }
+    }
+    return;
+  }
+
+  float gainGlobal = (float)intensite / 100.0f;
+  uint32_t now = millis();
+  uint32_t dtChoc = now - momentDernierChocRapport_ms;
+
+  // Cas A : À-coup sec au passage de rapport (durée 70 ms)
+  // Toujours actif lors du changement vers un rapport avant, pour un ressenti mécanique direct aux palettes !
+  if (dtChoc < 70 && directionDernierChocRapport != 0) {
+    dernierCalculPhase_us = 0;
+    forceEstAuNeutre = false;
+    static uint32_t dernierMomentChocEnvoye = 0;
+    if (momentDernierChocRapport_ms != dernierMomentChocEnvoye) {
+      dernierMomentChocEnvoye = momentDernierChocRapport_ms;
+      float forceCalc = 128.0f + (float)directionDernierChocRapport * 85.0f * gainGlobal;
+      uint8_t forceByte = (uint8_t)constrain((int)forceCalc, 0, 255);
+      envoyerForceG29(forceByte);
+    }
+    return;
+  }
+
+  // Silence complet en marche arrière (-1) ou au point mort désarmé (0 && !estArme)
+  if (rapportEngage == -1 || (rapportEngage == 0 && !estArme)) {
     dernierCalculPhase_us = 0;
     if (!forceEstAuNeutre) {
       if (envoyerForceG29(128)) {
@@ -908,42 +952,34 @@ void gererVibrationHaptique() {
   }
   forceEstAuNeutre = false;
 
-  float gainGlobal = (float)intensite / 100.0f;
+  uint32_t now_us = micros();
+  float dt_s = (dernierCalculPhase_us == 0) ? 0.020f : (float)(now_us - dernierCalculPhase_us) * 1e-6f;
+  if (dt_s > 0.05f) dt_s = 0.020f;
+  dernierCalculPhase_us = now_us;
+
   float forceCalc = 128.0f;
 
-  uint32_t now = millis();
-  uint32_t dtChoc = now - momentDernierChocRapport_ms;
+  // Cas B : Freinage violent (> 70%) -> vibration ABS à 45 Hz
+  if (dernierFreinPct > 70.0f) {
+    float absAmp = (dernierFreinPct - 70.0f) * 2.5f * gainGlobal;
+    forceCalc = 128.0f + absAmp * avancerPhaseSinus(phase45, 45.0f, dt_s);
+  }
+  // Cas C : Double-couche haptique (12 Hz grondement/terrain + 60 Hz roulement/vitesse)
+  else {
+    // 12 Hz : Grondement moteur au ralenti / régime + secousses terrain
+    float freq12 = 12.0f + (dernierAccelPct * 0.15f);
+    float ampMoteur12 = (14.0f + dernierAccelPct * 0.40f) * gainGlobal;
+    float ampTerrain12 = ((float)rugositeTerrainExterne * 0.45f) * gainGlobal;
+    float v12 = (ampMoteur12 + ampTerrain12) * avancerPhaseSinus(phase12, freq12, dt_s);
 
-  // Cas A : À-coup sec au passage de rapport (durée 70 ms)
-  if (dtChoc < 70) {
-    dernierCalculPhase_us = 0;
-    forceCalc = 128.0f + (float)directionDernierChocRapport * 85.0f * gainGlobal;
-  } else {
-    uint32_t now_us = micros();
-    float dt_s = (dernierCalculPhase_us == 0) ? 0.008f : (float)(now_us - dernierCalculPhase_us) * 1e-6f;
-    if (dt_s > 0.05f) dt_s = 0.008f;
-    dernierCalculPhase_us = now_us;
+    // 60 Hz : Grain de roulement lié à la vitesse (rapport engagé) et aux gaz
+    // Baseline de 8.0f sur les rapports avant pour un retour haptique franc dès le rapport engagé
+    float baseVitesse = (rapportEngage > 0) ? 8.0f : 0.0f;
+    float ampVitesse60 = (baseVitesse + dernierAccelPct * 0.30f) * (1.0f + (float)rapportEngage * 0.25f) * gainGlobal;
+    float ampTerrain60 = ((float)rugositeTerrainExterne * 0.20f) * gainGlobal;
+    float v60 = (ampVitesse60 + ampTerrain60) * avancerPhaseSinus(phase60, 60.0f, dt_s);
 
-    // Cas B : Freinage violent (> 70%) -> vibration ABS à 45 Hz
-    if (dernierFreinPct > 70.0f) {
-      float absAmp = (dernierFreinPct - 70.0f) * 2.5f * gainGlobal;
-      forceCalc = 128.0f + absAmp * avancerPhaseSinus(phase45, 45.0f, dt_s);
-    }
-    // Cas C : Double-couche haptique (12 Hz grondement/terrain + 60 Hz roulement/vitesse)
-    else {
-      // 12 Hz : Grondement moteur au ralenti / régime + secousses terrain
-      float freq12 = 12.0f + (dernierAccelPct * 0.15f);
-      float ampMoteur12 = (14.0f + dernierAccelPct * 0.40f) * gainGlobal;
-      float ampTerrain12 = ((float)rugositeTerrainExterne * 0.45f) * gainGlobal;
-      float v12 = (ampMoteur12 + ampTerrain12) * avancerPhaseSinus(phase12, freq12, dt_s);
-
-      // 60 Hz : Grain de roulement lié à la vitesse (rapport engagé) et aux gaz
-      float ampVitesse60 = (dernierAccelPct * 0.30f) * (1.0f + (float)rapportEngage * 0.25f) * gainGlobal;
-      float ampTerrain60 = ((float)rugositeTerrainExterne * 0.20f) * gainGlobal;
-      float v60 = (ampVitesse60 + ampTerrain60) * avancerPhaseSinus(phase60, 60.0f, dt_s);
-
-      forceCalc = 128.0f + v12 + v60;
-    }
+    forceCalc = 128.0f + v12 + v60;
   }
 
   uint8_t forceByte = (uint8_t)constrain((int)forceCalc, 0, 255);
@@ -962,6 +998,11 @@ void loop1() {
   USBHost.task();
 
   if (!volant_est_pret) return;
+
+  // Watchdog USB-Host : réarmer la réception dès que l'endpoint IN est disponible
+  if (tuh_hid_receive_ready(g29_dev_addr, g29_instance)) {
+    tuh_hid_receive_report(g29_dev_addr, g29_instance);
+  }
 
   // 1. Séquence d'initialisation FFB (6s après connexion USB, espacée de 50 ms)
   static uint32_t dernierTickInit = 0;
@@ -987,29 +1028,28 @@ void loop1() {
     }
   }
 
-  // 4. Envoi immédiat des trames prioritaires dès que le pipe USB est libre (sans attendre 50 ms)
+  // 4. Envoi immédiat des trames prioritaires dès que le pipe USB est libre (sans bloquer loop1)
   if (majRangeRequise) {
     if (envoyerPlageG29(configSysteme.angleSouhaiteTotal)) {
       majRangeRequise = false;
     }
-    return;
   }
 
   if (majRessortRequise) {
     if (envoyerRessortG29(configSysteme.forceRessort)) {
       majRessortRequise = false;
     }
-    return;
   }
 
   if (etapeEnvoiLed != 0) {
-    envoyerLedsPendingG29();
-    return;
+    if (envoyerLedsPendingG29()) {
+      return; // Laisse 20 ms au G29 pour digérer la commande LED avant le prochain envoi FFB
+    }
   }
 
-  // 5. Moteur de vibration haptique & butée active (cadencé à ~125 Hz, toutes les 8 ms)
+  // 5. Moteur de vibration haptique & butée active (cadencé à 50 Hz, toutes les 20 ms)
   static uint32_t dernierTickVib = 0;
-  if ((millis() - dernierTickVib >= 8) && tuh_hid_send_ready(g29_dev_addr, g29_instance)) {
+  if ((millis() - dernierTickVib >= 20) && tuh_hid_send_ready(g29_dev_addr, g29_instance)) {
     dernierTickVib = millis();
     gererVibrationHaptique();
   }
@@ -1061,7 +1101,6 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
   g29_instance = instance;
   g29_desc_len = desc_len;
   reinitialiserEtatVolant();
-  demandeRetourNeutre = false;
   boutonArmDejaEnfonce    = true;   // Ignorer R2 s'il est déjà enfoncé au branchement
   palettePlusDejaEnfoncee = true;   // Exiger relâchement des palettes et molette au boot
   paletteMoinsDejaEnfoncee= true;
@@ -1094,29 +1133,17 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
   if (dev_addr != g29_dev_addr || instance != g29_instance) {
     return; // Ne pas réarmer la réception d'un périphérique étranger
   }
-  if (len < 55 || report[0] != G29_REPORT_ID) {
+  if (len < 51 || report[0] != G29_REPORT_ID) {
     compteurRapportsRejetes++;
+    dernierRejetLen = len;
+    dernierRejetId  = (len > 0) ? report[0] : 0;
+    if (len > 0) dernierRapportUSB_ms = millis(); // Ne pas marquer comme actif sur erreur de transfert (len == 0)
     tuh_hid_receive_report(dev_addr, instance);
     return;
   }
 
   {
     compteurRapportsOK++;
-
-    // Retour du signal après un failsafe : repartir au point mort ET désarmé
-    if (demandeRetourNeutre) {
-      demandeRetourNeutre = false;
-      if (rapportEngage != 0) {
-        rapportEngage = 0;
-        majLedRequise = true;
-      }
-      if (estArme) {
-        estArme = false;
-        logArmRequis = -1;
-        majLedRequise = true;
-      }
-      boutonArmDejaEnfonce = true;   // Exiger un relâchement de R2 avant de réarmer
-    }
 
     uint16_t volantRaw    = (report[44] << 8) | report[43];
     uint16_t accelRaw     = 65535 - ((report[46] << 8) | report[45]);
@@ -1154,10 +1181,13 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
 
     if (pPlusActuel && !palettePlusDejaEnfoncee) {
       if (rapportEngage < 3 && !(rapportEngage < 0 && accelRaw > DEADZONE_PEDALE)) {
+        int8_t ancienRapport = rapportEngage;
         rapportEngage++;
         majLedRequise = true;
-        momentDernierChocRapport_ms = millis();
-        directionDernierChocRapport = 1; // À-coup sec vers la droite
+        if (ancienRapport >= 0) {
+          momentDernierChocRapport_ms = millis();
+          directionDernierChocRapport = 1; // À-coup sec vers la droite
+        }
       }
       palettePlusDejaEnfoncee = true;
     } else if (!pPlusActuel && palettePlusDejaEnfoncee) {
@@ -1168,8 +1198,10 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
       if (rapportEngage > -1 && !(rapportEngage <= 0 && accelRaw > DEADZONE_PEDALE)) {
         rapportEngage--;
         majLedRequise = true;
-        momentDernierChocRapport_ms = millis();
-        directionDernierChocRapport = -1; // À-coup sec vers la gauche
+        if (rapportEngage >= 0) {
+          momentDernierChocRapport_ms = millis();
+          directionDernierChocRapport = -1; // À-coup sec vers la gauche
+        }
       }
       paletteMoinsDejaEnfoncee = true;
     } else if (!pMoinsActuel && paletteMoinsDejaEnfoncee) {
@@ -1177,10 +1209,16 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     }
 
     // Réglage de la dureté du volant à la volée via la molette ou boutons [+] / [-]
-    uint8_t b54 = report[54];
-    bool dialPlusActuel  = (b54 & DIAL_CW_MASK)  || (b54 & BOUTON_PLUS_MASK);
-    bool dialMoinsActuel = (b54 & DIAL_CCW_MASK) || (b54 & BOUTON_MOINS_MASK);
-    bool dialEnterActuel = (b54 & DIAL_ENTER_MASK);
+    // Sur G29 en mode PS4 (PID 0xC260), la molette et les boutons +/- sont situés dans report[54].
+    // On conserve également report[7] comme solution de secours universelle.
+    uint8_t b54 = (len > 54) ? report[54] : 0;
+    uint8_t b7  = (len > 7)  ? report[7]  : 0;
+
+    bool dialPlusActuel  = (b54 & DIAL_CW_MASK_B54)  || (b54 & BOUTON_PLUS_MASK_B54) ||
+                           (b7 & DIAL_CW_MASK_B7)    || (b7 & BOUTON_PLUS_MASK_B7);
+    bool dialMoinsActuel = (b54 & DIAL_CCW_MASK_B54) || (b54 & BOUTON_MOINS_MASK_B54) ||
+                           (b7 & DIAL_CCW_MASK_B7)   || (b7 & BOUTON_MOINS_MASK_B7);
+    bool dialEnterActuel = (b54 & DIAL_ENTER_MASK_B54) || (b7 & DIAL_ENTER_MASK_B7);
 
     if (dialPlusActuel && !dialPlusDejaEnfonce) {
       if (configSysteme.forceRessort <= 245) configSysteme.forceRessort += 10;
@@ -1204,10 +1242,18 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
       dialMoinsDejaEnfonce = false;
     }
 
-    if (dialEnterActuel && !dialEnterDejaEnfonce) {
-      demandeSauvegardeEEPROM = true;
-      dialEnterDejaEnfonce = true;
-    } else if (!dialEnterActuel && dialEnterDejaEnfonce) {
+    // Sauvegarde en Flash protégée : nécessite un appui continu de 2 secondes sur Enter
+    // véhicule à l'arrêt et désarmé, pour interdire tout gel Flash intempestif en manipulant la molette.
+    static uint32_t debutAppuiEnter_ms = 0;
+    if (dialEnterActuel) {
+      if (debutAppuiEnter_ms == 0) {
+        debutAppuiEnter_ms = millis();
+      } else if (!estArme && accelRaw <= DEADZONE_PEDALE && (millis() - debutAppuiEnter_ms >= 2000) && !dialEnterDejaEnfonce) {
+        demandeSauvegardeEEPROM = true;
+        dialEnterDejaEnfonce = true;
+      }
+    } else {
+      debutAppuiEnter_ms = 0;
       dialEnterDejaEnfonce = false;
     }
 
