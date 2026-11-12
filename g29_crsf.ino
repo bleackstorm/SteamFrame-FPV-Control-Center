@@ -23,12 +23,12 @@
 #define PALETTE_PLUS_MASK     0x02 // R1 (Palette droite : Monter un rapport)
 #define BOUTON_ARM_MASK       0x08 // R2 (Bascule Armé / Désarmé)
 
-// Masques additionnels dans report[54] (Molette et boutons + / - / Enter en mode PS4)
-#define DIAL_ENTER_MASK       0x01 // Bouton central de la molette (Sauvegarde Flash)
-#define DIAL_CCW_MASK         0x02 // Molette sens anti-horaire (Dureté -)
-#define DIAL_CW_MASK          0x04 // Molette sens horaire (Dureté +)
+// Masques additionnels dans report[7] (Molette et boutons + / - / Enter en mode PS4)
+#define BOUTON_PLUS_MASK      0x04 // Bouton [+] (Dureté +)
 #define BOUTON_MOINS_MASK     0x08 // Bouton [-] (Dureté -)
-#define BOUTON_PLUS_MASK      0x10 // Bouton [+] (Dureté +)
+#define DIAL_CW_MASK          0x10 // Molette sens horaire (Dureté +)
+#define DIAL_CCW_MASK         0x20 // Molette sens anti-horaire (Dureté -)
+#define DIAL_ENTER_MASK       0x40 // Bouton central de la molette (Sauvegarde Flash)
 
 // Armement ELRS : AUX1 = canal 5 (réservé, ne peut pas être mappé ailleurs)
 #define CANAL_ARM             5
@@ -705,20 +705,12 @@ void loop() {
     sauvegarderConfiguration();
   }
 
-  // Sauvegarde automatique 2s après la fin du réglage à la molette.
-  // Sécurité : différée tant que le véhicule est armé pour éviter un gel Flash en conduite.
-  uint32_t momentChgt = momentDernierChangementDurete_ms;
-  if (!estArme && momentChgt > 0 && (millis() - momentChgt >= 2000)) {
-    momentDernierChangementDurete_ms = 0;
-    sauvegarderConfiguration();
-  }
-
-  // Sauvegarde immédiate lors d'un appui sur le bouton central Enter de la molette
-  // (uniquement autorisée si désarmé pour des raisons de sécurité)
+  // Sauvegarde manuelle sur appui du bouton central Enter de la molette
+  // (interdite en conduite armée pour éviter un gel Flash)
   if (demandeSauvegardeEEPROM) {
     demandeSauvegardeEEPROM = false;
     if (estArme) {
-      Serial.println("!! Sauvegarde Flash refusee pendant la conduite (desarmer d'abord) !!");
+      Serial.println(F("!! Sauvegarde Flash refusee pendant la conduite (desarmer d'abord) !!"));
     } else {
       momentDernierChangementDurete_ms = 0;
       sauvegardeDifferee = false;
@@ -1003,15 +995,6 @@ void loop1() {
   // Watchdog USB-Host : réarmer la réception dès que l'endpoint IN est disponible
   if (tuh_hid_receive_ready(g29_dev_addr, g29_instance)) {
     tuh_hid_receive_report(g29_dev_addr, g29_instance);
-  } else {
-    // Récupération d'urgence uniquement si l'endpoint est complètement figé depuis plus de 2 secondes
-    static uint32_t dernierRecovery_ms = 0;
-    uint32_t ageUsb = millis() - dernierRapportUSB_ms;
-    if (ageUsb > 2000 && (millis() - dernierRecovery_ms > 2000)) {
-      dernierRecovery_ms = millis();
-      tuh_hid_receive_abort(g29_dev_addr, g29_instance);
-      tuh_hid_receive_report(g29_dev_addr, g29_instance);
-    }
   }
 
   // 1. Séquence d'initialisation FFB (6s après connexion USB, espacée de 50 ms)
@@ -1218,11 +1201,11 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
       paletteMoinsDejaEnfoncee = false;
     }
 
-    // Réglage de la dureté du volant à la volée via la molette ou boutons [+] / [-]
-    uint8_t b54 = (len >= 55) ? report[54] : 0;
-    bool dialPlusActuel  = (b54 & DIAL_CW_MASK)  || (b54 & BOUTON_PLUS_MASK);
-    bool dialMoinsActuel = (b54 & DIAL_CCW_MASK) || (b54 & BOUTON_MOINS_MASK);
-    bool dialEnterActuel = (b54 & DIAL_ENTER_MASK);
+    // Réglage de la dureté du volant à la volée via la molette ou boutons [+] / [-] (report[7])
+    uint8_t b7 = (len > 7) ? report[7] : 0;
+    bool dialPlusActuel  = (b7 & DIAL_CW_MASK)  || (b7 & BOUTON_PLUS_MASK);
+    bool dialMoinsActuel = (b7 & DIAL_CCW_MASK) || (b7 & BOUTON_MOINS_MASK);
+    bool dialEnterActuel = (b7 & DIAL_ENTER_MASK);
 
     if (dialPlusActuel && !dialPlusDejaEnfonce) {
       if (configSysteme.forceRessort <= 245) configSysteme.forceRessort += 10;
