@@ -758,13 +758,15 @@ void gererVibrationHaptique() {
   }
 
   if (murActifDroite) {
-    // Dépassement à droite : contre-force répulsive massive vers la gauche (forceByte > 128)
+    // Dépassement à droite (> +120°) : contre-force répulsive vers la gauche (forceByte < 128)
     int32_t surplus = posCentre - (deltaMax - HYSTERESIS_MUR);
-    forceButee = constrain(70.0f + (float)surplus * 0.35f, 65.0f, 125.0f);
+    float f = constrain(70.0f + (float)surplus * 0.35f, 65.0f, 125.0f);
+    forceButee = -f; // forceTotale = 128 - f (< 128 pousse vers la gauche)
   } else if (murActifGauche) {
-    // Dépassement à gauche : contre-force répulsive massive vers la droite (forceByte < 128)
+    // Dépassement à gauche (< -120°) : contre-force répulsive vers la droite (forceByte > 128)
     int32_t surplus = (-deltaMax + HYSTERESIS_MUR) - posCentre;
-    forceButee = -constrain(70.0f + (float)surplus * 0.35f, 65.0f, 125.0f);
+    float f = constrain(70.0f + (float)surplus * 0.35f, 65.0f, 125.0f);
+    forceButee = f;  // forceTotale = 128 + f (> 128 pousse vers la droite)
   }
 
   // 1. Si on est dans le mur : le mur actif de blocage est prioritaire absolu
@@ -883,6 +885,9 @@ void loop1() {
         case  2: masqueCible = 0x03; break;
         case  3: masqueCible = 0x07; break;
       }
+    }
+    if (murActifDroite || murActifGauche) {
+      masqueCible = 0x1F; // Allumer les 5 LEDs du volant dès qu'on touche la butée FFB !
     }
     envoyerLedsG29(masqueCible);
   }
