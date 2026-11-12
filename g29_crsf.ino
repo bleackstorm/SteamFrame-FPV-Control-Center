@@ -52,7 +52,8 @@ const uint16_t GAZ_AVANT_MAX_PAR_VITESSE[3] = {
 
 // Configuration par défaut du volant G29
 #define CENTRE_VOLANT_BRUT    32768
-#define ANGLE_MAX_VOLANT_G29  900.0f
+#define DELTA_MAX_VOLANT_BRUT 31600  // ~96,4% de la demi-course (début de la butée logicielle)
+#define HYSTERESIS_MUR_BRUT   450    // ~1,6° de marge pour repousser franchement sans osciller
 #define ANGLE_DEFAUT_TOTAL    240.0f // Plage totale par defaut : 240 degres (+/- 120 degres)
 #define EXPO_DEFAUT           0.25f  // 0.0f = Lineaire, 0.25f = Doux au centre (FPU RP2350)
 #define FORCE_RESSORT_DEFAUT  140    // Force du retour au centre : 0 a 255
@@ -80,16 +81,17 @@ struct ConfigG29 {
   uint16_t angleSouhaiteTotal;  // Plage totale en degrés : 40 à 900
   float    expoVolant;          // Expo volant : 0.0f à 0.8f
   uint8_t  intensiteVibration;  // Intensité globale des vibrations : 0 à 100%
-  uint8_t  magicNumber;         // Identifiant de validité en EEPROM (0x48)
+  uint8_t  magicNumber;         // Identifiant de validité en EEPROM (MAGIC_NUMBER_CONFIG)
 };
 
 volatile ConfigG29 configSysteme;
 volatile int32_t maxDeltaVolant = 0;
 
 void recalculerParametresVolant() {
-  // Le G29 en mode PS4 redistribue ses 65535 points (16-bit) sur toute la plage configurée par cmdRange (240°).
-  // La butée logicielle démarre à ~116° (sur les 120° de demi-course), soit environ 31600 points du centre.
-  maxDeltaVolant = 31600;
+  // Le G29 en mode PS4 redistribue ses 65535 points (16-bit) sur la plage configurée par cmdRange.
+  // Pour les plages réduites (< 900°), la butée logicielle démarre à ~96,4% de la demi-course (31600 points).
+  // À 900° complets, on utilise la course mécanique intégrale (32768) pour s'appuyer sur la butée physique.
+  maxDeltaVolant = (configSysteme.angleSouhaiteTotal >= 900) ? 32768 : DELTA_MAX_VOLANT_BRUT;
 }
 
 // Boîte séquentielle : -1 = R, 0 = N (Point Mort), 1 = 1ère, 2 = 2ème, 3 = 3ème
@@ -113,7 +115,7 @@ volatile bool volant_est_pret = false;
 volatile uint32_t dernierRapportUSB_ms = 0;
 volatile uint32_t momentConnexionUSB_ms = 0;
 volatile bool logMountRequis = false;
-volatile int8_t statutEnvoiLed = 0; // <-- Déclaration ajoutée ici
+volatile int8_t statutEnvoiLed = 0;
 
 // Failsafe et diagnostic
 volatile bool failsafeActif = true;          // Écrit uniquement par le cœur 0
@@ -137,6 +139,7 @@ volatile bool dialEnterDejaEnfonce = false;
 volatile uint32_t momentDernierChangementDurete_ms = 0;
 volatile bool logDureteRequis = false;
 volatile bool demandeSauvegardeEEPROM = false;
+volatile bool sauvegardeDifferee = false;
 
 // Variables pour les vibrations haptiques et la télémétrie
 volatile uint8_t  rugositeTerrainExterne = 0;      // 0 à 255 (pilotable via CRSF télémétrie / FC)
@@ -252,25 +255,55 @@ void chargerConfiguration() {
 // -------------------------------------------------------------------------
 // GESTION SÉRIE NON BLOQUANTE
 // -------------------------------------------------------------------------
+void demanderOuExecuterSauvegarde() {
+  if (estArme) {
+    sauvegardeDifferee = true;
+    Serial.println(">> Modification appliquee (sauvegarde Flash differee au desarmement).");
+  } else {
+    momentDernierChangementDurete_ms = 0;
+    sauvegardeDifferee = false;
+    sauvegarderConfiguration();
+  }
+}
+
 void traiterLigneSerie(char* commande) {
   if (commande[0] == '?') {
     afficherConfiguration();
     return;
   }
   if (commande[0] == 'B' || commande[0] == 'b') {
+    if (estArme) {
+      Serial.println("!! Redemarrage BOOTSEL refuse pendant la conduite (desarmer d'abord) !!");
+      return;
+    }
     Serial.println(">> Redemarrage en mode BOOTSEL...");
     Serial.flush();
     rp2040.rebootToBootloader();
     return;
   }
   if (commande[0] == 'S' || commande[0] == 's') {
+    if (estArme) {
+      Serial.println("!! Sauvegarde Flash refusee pendant la conduite (desarmer d'abord) !!");
+      return;
+    }
+    momentDernierChangementDurete_ms = 0;
+    sauvegardeDifferee = false;
     sauvegarderConfiguration();
     return;
   }
   if (commande[0] == 'R' || commande[0] == 'r') {
+    if (estArme) {
+      Serial.println("!! Reinitialisation refusee pendant la conduite (desarmer d'abord) !!");
+      return;
+    }
     rp2040.idleOtherCore();
     reinitialiserConfigurationDefaut();
     reinitialiserCanauxCRSF();
+    rapportEngage = 0;
+    estArme = false;
+    majLedRequise = true;
+    momentDernierChangementDurete_ms = 0;
+    sauvegardeDifferee = false;
     rp2040.resumeOtherCore();
     majRangeRequise = true;
     majRessortRequise = true;
@@ -282,6 +315,10 @@ void traiterLigneSerie(char* commande) {
     char periph = commande[0];
     if (periph == 'V' || periph == 'v' || periph == 'A' || periph == 'a' ||
         periph == 'F' || periph == 'f' || periph == 'E' || periph == 'e') {
+      if (estArme) {
+        Serial.println("!! Remappage des canaux refuse pendant la conduite (desarmer d'abord) !!");
+        return;
+      }
       int nouveauCanal = atoi(&commande[2]);
       if (nouveauCanal < 1 || nouveauCanal > 16) {
         Serial.println("!! Canal invalide : doit etre entre 1 et 16 !!");
@@ -326,12 +363,16 @@ void traiterLigneSerie(char* commande) {
         configSysteme.forceRessort = (uint8_t)val;
         rp2040.resumeOtherCore();
         majRessortRequise = true;
-        sauvegarderConfiguration();
+        demanderOuExecuterSauvegarde();
         afficherConfiguration();
       } else {
         Serial.println("!! Durete (D) doit etre entre 0 et 255 !!");
       }
     } else if (periph == 'P' || periph == 'p') {
+      if (estArme) {
+        Serial.println("!! Reglage de plage (P) refuse pendant la conduite (desarmer d'abord) !!");
+        return;
+      }
       int val = atoi(&commande[2]);
       if (val >= 40 && val <= 900) {
         rp2040.idleOtherCore();
@@ -345,6 +386,10 @@ void traiterLigneSerie(char* commande) {
         Serial.println("!! Plage d'angle (P) doit etre entre 40 et 900 degres !!");
       }
     } else if (periph == 'X' || periph == 'x') {
+      if (estArme) {
+        Serial.println("!! Reglage d'expo (X) refuse pendant la conduite (desarmer d'abord) !!");
+        return;
+      }
       float val = atof(&commande[2]);
       if (val >= 0.0f && val <= 0.8f) {
         rp2040.idleOtherCore();
@@ -361,7 +406,7 @@ void traiterLigneSerie(char* commande) {
         rp2040.idleOtherCore();
         configSysteme.intensiteVibration = (uint8_t)val;
         rp2040.resumeOtherCore();
-        sauvegarderConfiguration();
+        demanderOuExecuterSauvegarde();
         afficherConfiguration();
       } else {
         Serial.println("!! Vibrations (T) doit etre entre 0 et 100% !!");
@@ -413,6 +458,18 @@ void actualiserLED() {
 // -------------------------------------------------------------------------
 // ENVOI CRSF DEPUIS LA SRAM DU RP2350
 // -------------------------------------------------------------------------
+uint8_t __not_in_flash_func(calculerCrc8Crsf)(const uint8_t* data, size_t len) {
+  uint8_t crc = 0;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int j = 0; j < 8; j++) {
+      if (crc & 0x80) crc = (crc << 1) ^ 0xD5;
+      else crc <<= 1;
+    }
+  }
+  return crc;
+}
+
 void __not_in_flash_func(envoyer_paquet_crsf)(bool neutre) {
   uint8_t packet[26];
   uint16_t ch[16];
@@ -448,16 +505,7 @@ void __not_in_flash_func(envoyer_paquet_crsf)(bool neutre) {
   packet[22] = (uint8_t)((ch[13] >> 9)  | (ch[14] << 2));
   packet[23] = (uint8_t)((ch[14] >> 6)  | (ch[15] << 5));
   packet[24] = (uint8_t)(ch[15] >> 3);
-
-  uint8_t crc = 0;
-  for (int i = 2; i < 25; i++) {
-    crc ^= packet[i];
-    for (int j = 0; j < 8; j++) {
-      if (crc & 0x80) crc = (crc << 1) ^ 0xD5;
-      else crc <<= 1;
-    }
-  }
-  packet[25] = crc;
+  packet[25] = calculerCrc8Crsf(&packet[2], 23);
 
   Serial1.write(packet, 26);
 }
@@ -520,6 +568,7 @@ void traiterTelemetrieCRSF() {
   static uint8_t paquetLongueurAttendue = 0;
   static int16_t prevPitch = 0;
   static int16_t prevRoll  = 0;
+  static bool attitudeInitialisee = false;
   static uint32_t dernierPaquetTelemetrie_ms = 0;
 
   while (Serial1.available() > 0) {
@@ -544,24 +593,35 @@ void traiterTelemetrieCRSF() {
       crsfRxBuffer[crsfRxIdx++] = b;
       // Trame complète reçue : taille totale = 2 octets d'en-tête + longueur indiquée
       if (crsfRxIdx >= (paquetLongueurAttendue + 2)) {
-        dernierPaquetTelemetrie_ms = millis();
-        uint8_t frameType = crsfRxBuffer[2];
-        
-        // Trame d'attitude (0x1E) : Pitch (int16), Roll (int16), Yaw (int16)
-        if (frameType == 0x1E && paquetLongueurAttendue >= 8) {
-          int16_t pitch = (int16_t)((crsfRxBuffer[3] << 8) | crsfRxBuffer[4]);
-          int16_t roll  = (int16_t)((crsfRxBuffer[5] << 8) | crsfRxBuffer[6]);
-          int16_t deltaPitch = abs(pitch - prevPitch);
-          int16_t deltaRoll  = abs(roll - prevRoll);
-          prevPitch = pitch;
-          prevRoll  = roll;
-          
-          uint16_t secousses = deltaPitch + deltaRoll;
-          rugositeTerrainExterne = (uint8_t)constrain(map(secousses, 15, 250, 0, 255), 0, 255);
-        }
-        // Trame personnalisée (0x7F ou 0x2A pour accéléromètre brut / rugosité)
-        else if ((frameType == 0x7F || frameType == 0x2A) && paquetLongueurAttendue >= 3) {
-          rugositeTerrainExterne = crsfRxBuffer[3];
+        uint8_t crcAttendu = crsfRxBuffer[paquetLongueurAttendue + 1];
+        uint8_t crcCalcule = calculerCrc8Crsf(&crsfRxBuffer[2], paquetLongueurAttendue - 1);
+
+        if (crcCalcule == crcAttendu) {
+          dernierPaquetTelemetrie_ms = millis();
+          uint8_t frameType = crsfRxBuffer[2];
+
+          // Trame d'attitude (0x1E) : Pitch (int16), Roll (int16), Yaw (int16)
+          if (frameType == 0x1E && paquetLongueurAttendue >= 8) {
+            int16_t pitch = (int16_t)((crsfRxBuffer[3] << 8) | crsfRxBuffer[4]);
+            int16_t roll  = (int16_t)((crsfRxBuffer[5] << 8) | crsfRxBuffer[6]);
+            if (!attitudeInitialisee) {
+              prevPitch = pitch;
+              prevRoll  = roll;
+              attitudeInitialisee = true;
+            } else {
+              int32_t deltaPitch = abs((int32_t)pitch - (int32_t)prevPitch);
+              int32_t deltaRoll  = abs((int32_t)roll - (int32_t)prevRoll);
+              prevPitch = pitch;
+              prevRoll  = roll;
+
+              int32_t secousses = deltaPitch + deltaRoll;
+              rugositeTerrainExterne = (uint8_t)constrain(map(secousses, 15, 250, 0, 255), 0, 255);
+            }
+          }
+          // Trame personnalisée (0x7F ou 0x2A pour accéléromètre brut / rugosité)
+          else if ((frameType == 0x7F || frameType == 0x2A) && paquetLongueurAttendue >= 3) {
+            rugositeTerrainExterne = crsfRxBuffer[3];
+          }
         }
 
         crsfRxIdx = 0;
@@ -570,6 +630,10 @@ void traiterTelemetrieCRSF() {
         crsfRxIdx = 0;
       }
     }
+  }
+
+  if (dernierPaquetTelemetrie_ms > 0 && (millis() - dernierPaquetTelemetrie_ms > 500)) {
+    attitudeInitialisee = false;
   }
 
   // Décroissance douce de la rugosité si la télémétrie ne transmet plus depuis > 200 ms
@@ -614,6 +678,7 @@ void loop() {
     logArmRequis = 0;
     if (evtArm == 1)       Serial.println(">> [ARM] ARME (R2)");
     else if (evtArm == -1) Serial.println(">> [ARM] DESARME");
+    else if (evtArm == 3)  Serial.println("!! [ARM] Refuse : initialisation FFB du G29 en cours (patienter) !!");
     else                   Serial.println("!! [ARM] Refuse : passer au point mort (N) et relacher l'accelerateur !!");
   }
 
@@ -621,6 +686,12 @@ void loop() {
     logDureteRequis = false;
     Serial.printf(">> [DURETE G29] Force ressort : %d / 255 (%d%%)\n", 
                   configSysteme.forceRessort, (configSysteme.forceRessort * 100) / 255);
+  }
+
+  // Sauvegarde différée suite à une commande série (D= / T=) passée pendant la conduite
+  if (!estArme && sauvegardeDifferee) {
+    sauvegardeDifferee = false;
+    sauvegarderConfiguration();
   }
 
   // Sauvegarde automatique 2s après la fin du réglage à la molette.
@@ -639,6 +710,7 @@ void loop() {
       Serial.println("!! Sauvegarde Flash refusee pendant la conduite (desarmer d'abord) !!");
     } else {
       momentDernierChangementDurete_ms = 0;
+      sauvegardeDifferee = false;
       sauvegarderConfiguration();
     }
   }
@@ -677,6 +749,10 @@ void loop() {
 // =========================================================================
 // CŒUR 1 : PILE PIO-USB, AUTO-CENTER ET LEDS G29
 // =========================================================================
+int32_t obtenirDeltaMaxVolant() {
+  return (maxDeltaVolant > 0) ? maxDeltaVolant : DELTA_MAX_VOLANT_BRUT;
+}
+
 bool envoyerTrameG29_0x30(const uint8_t cmd7[7]) {
   if (!tuh_hid_send_ready(g29_dev_addr, g29_instance)) return false;
   static uint8_t payload63[63];
@@ -685,45 +761,118 @@ bool envoyerTrameG29_0x30(const uint8_t cmd7[7]) {
   return tuh_hid_send_report(g29_dev_addr, g29_instance, 0x30, payload63, sizeof(payload63));
 }
 
+bool envoyerPlageG29(uint16_t angle) {
+  const uint8_t cmdRange[7] = {0xF8, 0x81, (uint8_t)(angle & 0xFF), (uint8_t)(angle >> 8), 0x00, 0x00, 0x00};
+  return envoyerTrameG29_0x30(cmdRange);
+}
+
+bool envoyerRessortG29(uint8_t force) {
+  const uint8_t cmdSpring[7] = {0xFE, 0x0D, (uint8_t)(PENTE_RESSORT_G29 & 0x07), (uint8_t)(PENTE_RESSORT_G29 & 0x07), force, 0x00, 0x00};
+  return envoyerTrameG29_0x30(cmdSpring);
+}
+
+bool envoyerForceG29(uint8_t forceByte) {
+  const uint8_t cmdForce[7] = {0x11, 0x00, forceByte, 0x00, 0x00, 0x00, 0x00};
+  return envoyerTrameG29_0x30(cmdForce);
+}
+
 void gererInitMoteurG29() {
   if (!volant_est_pret || etapeInitMoteur >= ETAPES_INIT_FFB_TOTAL) return;
   // Attendre 6s après la connexion USB pour que le G29 ait terminé son calibrage matériel
   if (millis() - momentConnexionUSB_ms < 6000) return;
 
-  uint16_t angle = configSysteme.angleSouhaiteTotal;
-  const uint8_t cmdRange[7]  = {0xF8, 0x81, (uint8_t)(angle & 0xFF), (uint8_t)(angle >> 8), 0x00, 0x00, 0x00};
-  const uint8_t cmdSpring[7] = {0xFE, 0x0D, (uint8_t)(PENTE_RESSORT_G29 & 0x07), (uint8_t)(PENTE_RESSORT_G29 & 0x07), configSysteme.forceRessort, 0x00, 0x00};
-
   switch (etapeInitMoteur) {
-    case 0: if (envoyerTrameG29_0x30(cmdRange))  etapeInitMoteur++; break;
-    case 1: if (envoyerTrameG29_0x30(cmdSpring)) etapeInitMoteur = ETAPES_INIT_FFB_TOTAL; break;
+    case 0: if (envoyerPlageG29(configSysteme.angleSouhaiteTotal)) etapeInitMoteur++; break;
+    case 1: if (envoyerRessortG29(configSysteme.forceRessort))     etapeInitMoteur = ETAPES_INIT_FFB_TOTAL; break;
   }
 }
 
-void envoyerLedsG29(uint8_t masque5bits) {
-  if (!volant_est_pret) return;
-  if (millis() - momentConnexionUSB_ms < 500) return;
-
-  if (masque5bits != dernierMasqueLedG29) {
-    dernierMasqueLedG29 = masque5bits;
-    etapeEnvoiLed = 1;
+uint8_t calculerMasqueLedG29() {
+  uint8_t masqueCible = 0x00;
+  // Si la dureté a été modifiée il y a moins de 1.5s, afficher la jauge de dureté sur les LEDs
+  uint32_t momentDernierChg = momentDernierChangementDurete_ms;
+  if (momentDernierChg > 0 && (millis() - momentDernierChg < 1500)) {
+    uint8_t f = configSysteme.forceRessort;
+    if (f >= 240)      masqueCible = 0x1F; // 5 LEDs (Rouge)
+    else if (f >= 180) masqueCible = 0x0F; // 4 LEDs (Jaune haut)
+    else if (f >= 120) masqueCible = 0x07; // 3 LEDs (Jaune bas)
+    else if (f >= 60)  masqueCible = 0x03; // 2 LEDs (Vert haut)
+    else if (f > 0)    masqueCible = 0x01; // 1 LED (Vert bas)
+    else               masqueCible = 0x00; // 0 LED (libre)
+  } else {
+    switch (rapportEngage) {
+      case -1: masqueCible = ((millis() / 250) % 2 == 0) ? 0x1F : 0x00; break;
+      case  0: masqueCible = 0x00; break;
+      case  1: masqueCible = 0x01; break;
+      case  2: masqueCible = 0x03; break;
+      case  3: masqueCible = 0x07; break;
+    }
   }
-  if (etapeEnvoiLed == 0 || !tuh_hid_send_ready(g29_dev_addr, g29_instance)) return;
+  if (murActifDroite || murActifGauche) {
+    masqueCible = 0x1F; // Allumer les 5 LEDs du volant dès qu'on touche la butée FFB !
+  }
+  return masqueCible;
+}
 
-  uint8_t m = dernierMasqueLedG29 & 0x1F;
+bool envoyerLedsPendingG29() {
+  if (!volant_est_pret || etapeEnvoiLed == 0) return false;
+  if (millis() - momentConnexionUSB_ms < 500) return false;
 
   // Format validé sur G29 PS4 physique :
   // Report ID = 0x30, payload 63 octets débutant par F8 12 <masque> suivi de zéros
-  static uint8_t payload63[63];
-  memset(payload63, 0, sizeof(payload63));
-  payload63[0] = 0xF8;
-  payload63[1] = 0x12;
-  payload63[2] = m;
-
-  if (tuh_hid_send_report(g29_dev_addr, g29_instance, 0x30, payload63, sizeof(payload63))) {
+  const uint8_t cmdLed[7] = {0xF8, 0x12, (uint8_t)(dernierMasqueLedG29 & 0x1F), 0x00, 0x00, 0x00, 0x00};
+  if (envoyerTrameG29_0x30(cmdLed)) {
     statutEnvoiLed = 1;
     etapeEnvoiLed = 0;
+    return true;
   }
+  return false;
+}
+
+void actualiserEtatButee() {
+  int32_t posCentre = dernierVolantCentre;
+  int32_t deltaMax  = obtenirDeltaMaxVolant();
+
+  if (!murActifDroite) {
+    if (posCentre > deltaMax) {
+      murActifDroite = true;
+    }
+  } else if (posCentre <= deltaMax - HYSTERESIS_MUR_BRUT) {
+    murActifDroite = false;
+  }
+
+  if (!murActifGauche) {
+    if (posCentre < -deltaMax) {
+      murActifGauche = true;
+    }
+  } else if (posCentre >= -deltaMax + HYSTERESIS_MUR_BRUT) {
+    murActifGauche = false;
+  }
+}
+
+float calculerForceButee(int32_t posCentre, int32_t deltaMax) {
+  if (!murActifDroite && !murActifGauche) return 0.0f;
+
+  int32_t depassement = murActifDroite ? (posCentre - deltaMax) : (-deltaMax - posCentre);
+  float f = 0.0f;
+  if (depassement >= 0) {
+    // Dans le mur strict : contre-force ultra-ferme immédiate (115 à 127, soit 90% à 100% du couple max)
+    f = constrain(115.0f + (float)depassement * 0.60f, 115.0f, 127.0f);
+  } else {
+    // Zone d'hystérésis : éjection ferme continue puis décroissance vers 0
+    int32_t surplus = HYSTERESIS_MUR_BRUT + depassement;
+    f = constrain((float)surplus * (115.0f / (float)HYSTERESIS_MUR_BRUT), 0.0f, 115.0f);
+  }
+  return murActifDroite ? f : -f;
+}
+
+float avancerPhaseSinus(float& phase, float freqHz, float dt_s) {
+  constexpr float DEUX_PI = 6.28318530718f;
+  phase += DEUX_PI * freqHz * dt_s;
+  if (phase >= DEUX_PI) {
+    phase = fmodf(phase, DEUX_PI);
+  }
+  return sinf(phase);
 }
 
 void gererVibrationHaptique() {
@@ -731,76 +880,27 @@ void gererVibrationHaptique() {
   if (etapeEnvoiLed != 0 || majRangeRequise || majRessortRequise) return;
   if (!tuh_hid_send_ready(g29_dev_addr, g29_instance)) return;
 
-  // Calcul du mur de butée active (Active Soft Stop FFB à +/- 120° avec hystérésis)
-  int32_t posCentre = dernierVolantCentre;
-  int32_t deltaMax  = (maxDeltaVolant > 0) ? maxDeltaVolant : 31600;
-  const int32_t HYSTERESIS_MUR = 450; // ~1.6° de marge pour repousser franchement sans osciller
-  float forceButee  = 0.0f;
-
-  // Machine à états pour la butée droite (> +120°)
-  if (!murActifDroite) {
-    if (posCentre > deltaMax) {
-      murActifDroite = true;
-    }
-  } else {
-    if (posCentre <= deltaMax - HYSTERESIS_MUR) {
-      murActifDroite = false;
-    }
-  }
-
-  // Machine à états pour la butée gauche (< -120°)
-  if (!murActifGauche) {
-    if (posCentre < -deltaMax) {
-      murActifGauche = true;
-    }
-  } else {
-    if (posCentre >= -deltaMax + HYSTERESIS_MUR) {
-      murActifGauche = false;
-    }
-  }
-
-  if (murActifDroite) {
-    // Dépassement à droite (> +120°) : contre-force répulsive très ferme vers la gauche (forceByte > 128)
-    float f = 0.0f;
-    if (posCentre >= deltaMax) {
-      // Dans le mur strict : contre-force ultra-ferme immédiate (115 à 127, soit 90% à 100% du couple max)
-      f = constrain(115.0f + (float)(posCentre - deltaMax) * 0.60f, 115.0f, 127.0f);
-    } else {
-      // Zone d'hystérésis (118.4° à 120°) : éjection ferme continue puis décroissance vers 0
-      int32_t surplus = posCentre - (deltaMax - HYSTERESIS_MUR);
-      f = constrain((float)surplus * (115.0f / (float)HYSTERESIS_MUR), 0.0f, 115.0f);
-    }
-    forceButee = f; // forceTotale = 128 + f (> 128 repousse très puissamment vers la gauche !)
-  } else if (murActifGauche) {
-    // Dépassement à gauche (< -120°) : contre-force répulsive très ferme vers la droite (forceByte < 128)
-    float f = 0.0f;
-    if (posCentre <= -deltaMax) {
-      // Dans le mur strict : contre-force ultra-ferme immédiate (115 à 127, soit 90% à 100% du couple max)
-      f = constrain(115.0f + (float)(-deltaMax - posCentre) * 0.60f, 115.0f, 127.0f);
-    } else {
-      // Zone d'hystérésis (-120° à -118.4°) : éjection ferme continue puis décroissance vers 0
-      int32_t surplus = (-deltaMax + HYSTERESIS_MUR) - posCentre;
-      f = constrain((float)surplus * (115.0f / (float)HYSTERESIS_MUR), 0.0f, 115.0f);
-    }
-    forceButee = -f; // forceTotale = 128 - f (< 128 repousse très puissamment vers la droite !)
-  }
+  static uint32_t dernierCalculPhase_us = 0;
+  static float phase12 = 0.0f;
+  static float phase60 = 0.0f;
+  static float phase45 = 0.0f;
 
   // 1. Si on est dans le mur : le mur actif de blocage est prioritaire absolu
+  float forceButee = calculerForceButee(dernierVolantCentre, obtenirDeltaMaxVolant());
   if (forceButee != 0.0f) {
+    dernierCalculPhase_us = 0;
     forceEstAuNeutre = false;
-    float forceTotale = 128.0f + forceButee;
-    uint8_t forceByte = (uint8_t)constrain((int)forceTotale, 0, 255);
-    const uint8_t cmdForce[7] = {0x11, 0x00, forceByte, 0x00, 0x00, 0x00, 0x00};
-    envoyerTrameG29_0x30(cmdForce);
+    uint8_t forceByte = (uint8_t)constrain((int)(128.0f + forceButee), 0, 255);
+    envoyerForceG29(forceByte);
     return;
   }
 
   // 2. Dans la plage normale (-120° à +120°) : vibrations haptiques si armé
   uint8_t intensite = configSysteme.intensiteVibration;
   if (intensite == 0 || !estArme) {
+    dernierCalculPhase_us = 0;
     if (!forceEstAuNeutre) {
-      const uint8_t cmdNeutre[7] = {0x11, 0x00, 128, 0x00, 0x00, 0x00, 0x00};
-      if (envoyerTrameG29_0x30(cmdNeutre)) {
+      if (envoyerForceG29(128)) {
         forceEstAuNeutre = true;
       }
     }
@@ -809,7 +909,6 @@ void gererVibrationHaptique() {
   forceEstAuNeutre = false;
 
   float gainGlobal = (float)intensite / 100.0f;
-  float t = (float)millis() * 0.001f;
   float forceCalc = 128.0f;
 
   uint32_t now = millis();
@@ -817,32 +916,38 @@ void gererVibrationHaptique() {
 
   // Cas A : À-coup sec au passage de rapport (durée 70 ms)
   if (dtChoc < 70) {
+    dernierCalculPhase_us = 0;
     forceCalc = 128.0f + (float)directionDernierChocRapport * 85.0f * gainGlobal;
-  }
-  // Cas B : Freinage violent (> 70%) -> vibration ABS à 45 Hz
-  else if (dernierFreinPct > 70.0f) {
-    float absAmp = (dernierFreinPct - 70.0f) * 2.5f * gainGlobal;
-    forceCalc = 128.0f + absAmp * sinf(2.0f * 3.14159265f * 45.0f * t);
-  }
-  // Cas C : Double-couche haptique (12 Hz grondement/terrain + 60 Hz roulement/vitesse)
-  else {
-    // 12 Hz : Grondement moteur au ralenti / régime + secousses terrain
-    float freq12 = 12.0f + (dernierAccelPct * 0.15f);
-    float ampMoteur12 = (14.0f + dernierAccelPct * 0.40f) * gainGlobal;
-    float ampTerrain12 = ((float)rugositeTerrainExterne * 0.45f) * gainGlobal;
-    float v12 = (ampMoteur12 + ampTerrain12) * sinf(2.0f * 3.14159265f * freq12 * t);
+  } else {
+    uint32_t now_us = micros();
+    float dt_s = (dernierCalculPhase_us == 0) ? 0.008f : (float)(now_us - dernierCalculPhase_us) * 1e-6f;
+    if (dt_s > 0.05f) dt_s = 0.008f;
+    dernierCalculPhase_us = now_us;
 
-    // 60 Hz : Grain de roulement lié à la vitesse (rapport engagé) et aux gaz
-    float ampVitesse60 = (dernierAccelPct * 0.30f) * (1.0f + (float)rapportEngage * 0.25f) * gainGlobal;
-    float ampTerrain60 = ((float)rugositeTerrainExterne * 0.20f) * gainGlobal;
-    float v60 = (ampVitesse60 + ampTerrain60) * sinf(2.0f * 3.14159265f * 60.0f * t);
+    // Cas B : Freinage violent (> 70%) -> vibration ABS à 45 Hz
+    if (dernierFreinPct > 70.0f) {
+      float absAmp = (dernierFreinPct - 70.0f) * 2.5f * gainGlobal;
+      forceCalc = 128.0f + absAmp * avancerPhaseSinus(phase45, 45.0f, dt_s);
+    }
+    // Cas C : Double-couche haptique (12 Hz grondement/terrain + 60 Hz roulement/vitesse)
+    else {
+      // 12 Hz : Grondement moteur au ralenti / régime + secousses terrain
+      float freq12 = 12.0f + (dernierAccelPct * 0.15f);
+      float ampMoteur12 = (14.0f + dernierAccelPct * 0.40f) * gainGlobal;
+      float ampTerrain12 = ((float)rugositeTerrainExterne * 0.45f) * gainGlobal;
+      float v12 = (ampMoteur12 + ampTerrain12) * avancerPhaseSinus(phase12, freq12, dt_s);
 
-    forceCalc = 128.0f + v12 + v60;
+      // 60 Hz : Grain de roulement lié à la vitesse (rapport engagé) et aux gaz
+      float ampVitesse60 = (dernierAccelPct * 0.30f) * (1.0f + (float)rapportEngage * 0.25f) * gainGlobal;
+      float ampTerrain60 = ((float)rugositeTerrainExterne * 0.20f) * gainGlobal;
+      float v60 = (ampVitesse60 + ampTerrain60) * avancerPhaseSinus(phase60, 60.0f, dt_s);
+
+      forceCalc = 128.0f + v12 + v60;
+    }
   }
 
   uint8_t forceByte = (uint8_t)constrain((int)forceCalc, 0, 255);
-  const uint8_t cmdForce[7] = {0x11, 0x00, forceByte, 0x00, 0x00, 0x00, 0x00};
-  envoyerTrameG29_0x30(cmdForce);
+  envoyerForceG29(forceByte);
 }
 
 void setup1() {
@@ -856,64 +961,74 @@ void setup1() {
 void loop1() {
   USBHost.task();
 
-  static uint32_t dernierTickG29 = 0;
-  if (volant_est_pret && (millis() - dernierTickG29 >= 50)) {
-    dernierTickG29 = millis();
+  if (!volant_est_pret) return;
 
-    if (etapeInitMoteur < ETAPES_INIT_FFB_TOTAL) {
+  // 1. Séquence d'initialisation FFB (6s après connexion USB, espacée de 50 ms)
+  static uint32_t dernierTickInit = 0;
+  if (etapeInitMoteur < ETAPES_INIT_FFB_TOTAL) {
+    if (millis() - dernierTickInit >= 50) {
+      dernierTickInit = millis();
       gererInitMoteurG29();
-      return;
     }
-
-    if (majRangeRequise) {
-      uint16_t angle = configSysteme.angleSouhaiteTotal;
-      const uint8_t cmdRange[7] = {0xF8, 0x81, (uint8_t)(angle & 0xFF), (uint8_t)(angle >> 8), 0x00, 0x00, 0x00};
-      if (envoyerTrameG29_0x30(cmdRange)) {
-        majRangeRequise = false;
-      }
-      return;
-    }
-
-    if (majRessortRequise) {
-      const uint8_t cmdSpring[7] = {0xFE, 0x0D, (uint8_t)(PENTE_RESSORT_G29 & 0x07), (uint8_t)(PENTE_RESSORT_G29 & 0x07), configSysteme.forceRessort, 0x00, 0x00};
-      if (envoyerTrameG29_0x30(cmdSpring)) {
-        majRessortRequise = false;
-      }
-      return;
-    }
-
-    uint8_t masqueCible = 0x00;
-    // Si la dureté a été modifiée il y a moins de 1.5s, afficher la jauge de dureté sur les LEDs
-    uint32_t momentDernierChg = momentDernierChangementDurete_ms;
-    if (momentDernierChg > 0 && (millis() - momentDernierChg < 1500)) {
-      uint8_t f = configSysteme.forceRessort;
-      if (f >= 240)      masqueCible = 0x1F; // 5 LEDs (Rouge)
-      else if (f >= 180) masqueCible = 0x0F; // 4 LEDs (Jaune haut)
-      else if (f >= 120) masqueCible = 0x07; // 3 LEDs (Jaune bas)
-      else if (f >= 60)  masqueCible = 0x03; // 2 LEDs (Vert haut)
-      else if (f > 0)    masqueCible = 0x01; // 1 LED (Vert bas)
-      else               masqueCible = 0x00; // 0 LED (libre)
-    } else {
-      switch (rapportEngage) {
-        case -1: masqueCible = ((millis() / 250) % 2 == 0) ? 0x1F : 0x00; break;
-        case  0: masqueCible = 0x00; break;
-        case  1: masqueCible = 0x01; break;
-        case  2: masqueCible = 0x03; break;
-        case  3: masqueCible = 0x07; break;
-      }
-    }
-    if (murActifDroite || murActifGauche) {
-      masqueCible = 0x1F; // Allumer les 5 LEDs du volant dès qu'on touche la butée FFB !
-    }
-    envoyerLedsG29(masqueCible);
+    return;
   }
 
-  // Moteur de vibration haptique (Mix 12 Hz + 60 Hz cadencé à ~125 Hz, toutes les 8 ms)
+  // 2. Mise à jour continue de l'état de la butée active (avant LEDs et FFB)
+  actualiserEtatButee();
+
+  // 3. Rafraîchissement périodique de la cible LED (50 ms)
+  static uint32_t dernierTickLed = 0;
+  if (millis() - dernierTickLed >= 50) {
+    dernierTickLed = millis();
+    uint8_t masqueCible = calculerMasqueLedG29();
+    if (masqueCible != dernierMasqueLedG29) {
+      dernierMasqueLedG29 = masqueCible;
+      etapeEnvoiLed = 1;
+    }
+  }
+
+  // 4. Envoi immédiat des trames prioritaires dès que le pipe USB est libre (sans attendre 50 ms)
+  if (majRangeRequise) {
+    if (envoyerPlageG29(configSysteme.angleSouhaiteTotal)) {
+      majRangeRequise = false;
+    }
+    return;
+  }
+
+  if (majRessortRequise) {
+    if (envoyerRessortG29(configSysteme.forceRessort)) {
+      majRessortRequise = false;
+    }
+    return;
+  }
+
+  if (etapeEnvoiLed != 0) {
+    envoyerLedsPendingG29();
+    return;
+  }
+
+  // 5. Moteur de vibration haptique & butée active (cadencé à ~125 Hz, toutes les 8 ms)
   static uint32_t dernierTickVib = 0;
-  if (volant_est_pret && etapeInitMoteur >= ETAPES_INIT_FFB_TOTAL && (millis() - dernierTickVib >= 8)) {
+  if ((millis() - dernierTickVib >= 8) && tuh_hid_send_ready(g29_dev_addr, g29_instance)) {
     dernierTickVib = millis();
     gererVibrationHaptique();
   }
+}
+
+void reinitialiserEtatVolant() {
+  dernierMasqueLedG29 = 0xFF;
+  etapeEnvoiLed = 0;
+  etapeInitMoteur = 0;
+  statutEnvoiLed = 0;
+  rapportEngage = 0;
+  estArme = false;
+  forceEstAuNeutre = false;
+  murActifDroite = false;
+  murActifGauche = false;
+  dernierVolantCentre = 0;
+  dernierAccelPct = 0.0f;
+  dernierFreinPct = 0.0f;
+  rugositeTerrainExterne = 0;
 }
 
 // =========================================================================
@@ -945,16 +1060,8 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
   g29_dev_addr = dev_addr;
   g29_instance = instance;
   g29_desc_len = desc_len;
-  dernierMasqueLedG29 = 0xFF;
-  etapeEnvoiLed = 0;
-  etapeInitMoteur = 0;
-  rapportEngage = 0;
+  reinitialiserEtatVolant();
   demandeRetourNeutre = false;
-  estArme = false;
-  forceEstAuNeutre = false;
-  murActifDroite = false;
-  murActifGauche = false;
-  rugositeTerrainExterne = 0;
   boutonArmDejaEnfonce    = true;   // Ignorer R2 s'il est déjà enfoncé au branchement
   palettePlusDejaEnfoncee = true;   // Exiger relâchement des palettes et molette au boot
   paletteMoinsDejaEnfoncee= true;
@@ -977,13 +1084,7 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
   volant_est_pret = false;
   g29_vid = 0;
   g29_pid = 0;
-  etapeInitMoteur = 0;
-  rapportEngage = 0;
-  estArme = false;
-  forceEstAuNeutre = false;
-  murActifDroite = false;
-  murActifGauche = false;
-  rugositeTerrainExterne = 0;
+  reinitialiserEtatVolant();
   reinitialiserCanauxCRSF();
   majLedRequise = true;
 }
@@ -1032,11 +1133,13 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     bool armActuel    = (boutonsEpaule & BOUTON_ARM_MASK);
 
     // Bascule ARM / DÉSARMÉ sur front montant de R2.
-    // Armement autorisé uniquement au point mort et accélérateur relâché.
+    // Armement autorisé uniquement après l'init FFB, au point mort et accélérateur relâché.
     if (armActuel && !boutonArmDejaEnfonce) {
       if (estArme) {
         estArme = false;
         logArmRequis = -1;
+      } else if (etapeInitMoteur < ETAPES_INIT_FFB_TOTAL) {
+        logArmRequis = 3;
       } else if (rapportEngage == 0 && accelRaw <= DEADZONE_PEDALE) {
         estArme = true;
         logArmRequis = 1;
@@ -1074,7 +1177,7 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     }
 
     // Réglage de la dureté du volant à la volée via la molette ou boutons [+] / [-]
-    uint8_t b54 = (len > 54) ? report[54] : 0;
+    uint8_t b54 = report[54];
     bool dialPlusActuel  = (b54 & DIAL_CW_MASK)  || (b54 & BOUTON_PLUS_MASK);
     bool dialMoinsActuel = (b54 & DIAL_CCW_MASK) || (b54 & BOUTON_MOINS_MASK);
     bool dialEnterActuel = (b54 & DIAL_ENTER_MASK);
@@ -1110,7 +1213,7 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
 
     int32_t volantCentre = (int32_t)volantRaw - CENTRE_VOLANT_BRUT;
     dernierVolantCentre  = volantCentre;
-    int32_t deltaMax     = (maxDeltaVolant > 0) ? maxDeltaVolant : 31600;
+    int32_t deltaMax     = obtenirDeltaMaxVolant();
     int32_t volantBorne  = constrain(volantCentre, -deltaMax, deltaMax);
     
     float x = (float)volantBorne / (float)deltaMax;
