@@ -760,29 +760,29 @@ void gererVibrationHaptique() {
   }
 
   if (murActifDroite) {
-    // Dépassement à droite (> +120°) : contre-force répulsive vers la gauche (forceByte > 128)
+    // Dépassement à droite (> +120°) : contre-force répulsive très ferme vers la gauche (forceByte > 128)
     float f = 0.0f;
     if (posCentre >= deltaMax) {
-      // Dans le mur strict : contre-force massive immédiate (80 à 125, soit 80% à 100% de couple)
-      f = constrain(80.0f + (float)(posCentre - deltaMax) * 0.40f, 80.0f, 125.0f);
+      // Dans le mur strict : contre-force ultra-ferme immédiate (115 à 127, soit 90% à 100% du couple max)
+      f = constrain(115.0f + (float)(posCentre - deltaMax) * 0.60f, 115.0f, 127.0f);
     } else {
-      // Zone d'hystérésis (118.4° à 120°) : le moteur continue d'éjecter le volant vers le centre
+      // Zone d'hystérésis (118.4° à 120°) : éjection ferme continue puis décroissance vers 0
       int32_t surplus = posCentre - (deltaMax - HYSTERESIS_MUR);
-      f = constrain((float)surplus * (80.0f / (float)HYSTERESIS_MUR), 0.0f, 80.0f);
+      f = constrain((float)surplus * (115.0f / (float)HYSTERESIS_MUR), 0.0f, 115.0f);
     }
-    forceButee = f; // forceTotale = 128 + f (> 128 repousse puissamment vers la gauche !)
+    forceButee = f; // forceTotale = 128 + f (> 128 repousse très puissamment vers la gauche !)
   } else if (murActifGauche) {
-    // Dépassement à gauche (< -120°) : contre-force répulsive vers la droite (forceByte < 128)
+    // Dépassement à gauche (< -120°) : contre-force répulsive très ferme vers la droite (forceByte < 128)
     float f = 0.0f;
     if (posCentre <= -deltaMax) {
-      // Dans le mur strict : contre-force massive immédiate (80 à 125, soit 80% à 100% de couple)
-      f = constrain(80.0f + (float)(-deltaMax - posCentre) * 0.40f, 80.0f, 125.0f);
+      // Dans le mur strict : contre-force ultra-ferme immédiate (115 à 127, soit 90% à 100% du couple max)
+      f = constrain(115.0f + (float)(-deltaMax - posCentre) * 0.60f, 115.0f, 127.0f);
     } else {
-      // Zone d'hystérésis (-120° à -118.4°) : le moteur continue d'éjecter le volant vers le centre
+      // Zone d'hystérésis (-120° à -118.4°) : éjection ferme continue puis décroissance vers 0
       int32_t surplus = (-deltaMax + HYSTERESIS_MUR) - posCentre;
-      f = constrain((float)surplus * (80.0f / (float)HYSTERESIS_MUR), 0.0f, 80.0f);
+      f = constrain((float)surplus * (115.0f / (float)HYSTERESIS_MUR), 0.0f, 115.0f);
     }
-    forceButee = -f; // forceTotale = 128 - f (< 128 repousse puissamment vers la droite !)
+    forceButee = -f; // forceTotale = 128 - f (< 128 repousse très puissamment vers la droite !)
   }
 
   // 1. Si on est dans le mur : le mur actif de blocage est prioritaire absolu
