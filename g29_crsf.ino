@@ -188,11 +188,10 @@ void sauvegarderConfiguration() {
   }
 
   rp2040.wdt_reset();
-  rp2040.idleOtherCore();
+  // Note : EEPROM.commit() gère déjà automatiquement idleOtherCore() / resumeOtherCore()
   memcpy(&cfgActuelle, (const void*)&configSysteme, sizeof(ConfigG29));
   EEPROM.put(0, cfgActuelle);
   EEPROM.commit();
-  rp2040.resumeOtherCore();
   Serial.println(">> Configuration sauvegardée en mémoire Flash !");
 }
 
