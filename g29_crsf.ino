@@ -119,7 +119,6 @@ volatile int8_t statutEnvoiLed = 0;
 
 // Failsafe et diagnostic
 volatile bool failsafeActif = true;          // Écrit uniquement par le cœur 0
-volatile bool demandeRetourNeutre = false;   // Cœur 0 -> Cœur 1 : forcer le point mort
 volatile uint32_t compteurRapportsOK = 0;    // Écrit uniquement par le cœur 1
 volatile uint32_t compteurRapportsRejetes = 0;
 volatile uint16_t dernierRejetLen = 0;
@@ -542,21 +541,31 @@ void setup() {
 
 // Évalue le failsafe (cœur 0). Retourne true si les canaux doivent être forcés au neutre.
 bool evaluerFailsafe() {
-  // Lire l'horodatage AVANT millis() : si le cœur 1 le met à jour entre les deux,
-  // la soustraction reste positive (pas de faux déclenchement par débordement).
-  uint32_t dernier = dernierRapportUSB_ms;
-  uint32_t age = millis() - dernier;
-  bool stale = !volant_est_pret || (age > TIMEOUT_FAILSAFE_MS);
+  if (!volant_est_pret) {
+    if (!failsafeActif) {
+      failsafeActif = true;
+      majLedRequise = true;
+      Serial.println(F("!! [FAILSAFE] Volant G29 non detecte ou debranche !!"));
+    }
+    return true;
+  }
+
+  uint32_t age = millis() - dernierRapportUSB_ms;
+
+  // Sécurité intelligente :
+  // 1. En accélération (gaz enfoncés) : coupure d'urgence si aucun rapport depuis > 500 ms.
+  // 2. Au repos (gaz relâchés) : le G29 n'émet que sur mouvement d'axe (idle_rate = 0).
+  //    La voiture est déjà à l'arrêt complet (gaz au neutre), aucun risque de perte de contrôle.
+  bool stale = (dernierAccelPct > 0.0f) && (age > TIMEOUT_FAILSAFE_MS);
 
   if (stale && !failsafeActif) {
     failsafeActif = true;
-    demandeRetourNeutre = true;   // Au retour du signal, la voiture repart au point mort
     majLedRequise = true;
-    Serial.printf("!! [FAILSAFE] ACTIF (dernier rapport USB il y a %lu ms) !!\n", (unsigned long)age);
+    Serial.printf("!! [FAILSAFE] ACTIF (age=%lu ms, accel=%.1f%%) !!\n", (unsigned long)age, dernierAccelPct);
   } else if (!stale && failsafeActif) {
     failsafeActif = false;
     majLedRequise = true;
-    Serial.println("[FAILSAFE] Signal G29 retabli");
+    Serial.println(F("[FAILSAFE] Signal retabli"));
   }
   return stale;
 }
@@ -854,6 +863,9 @@ void actualiserEtatButee() {
 }
 
 float calculerForceButee(int32_t posCentre, int32_t deltaMax) {
+  // Le G29 en mode PS4 gère matériellement la butée virtuelle via cmdRange pour les plages < 900°.
+  // L'injection d'une contre-force constante logicielle entre en conflit direct avec le microcontrôleur du G29.
+  if (configSysteme.angleSouhaiteTotal < 900) return 0.0f;
   if (!murActifDroite && !murActifGauche) return 0.0f;
 
   int32_t depassement = murActifDroite ? (posCentre - deltaMax) : (-deltaMax - posCentre);
@@ -988,11 +1000,15 @@ void loop1() {
 
   if (!volant_est_pret) return;
 
-  // Watchdog USB-Host : si aucun rapport reçu depuis > 25 ms, réarmer (ou avorter si bloqué > 50 ms)
-  if (millis() - dernierRapportUSB_ms > 25) {
-    if (tuh_hid_receive_ready(g29_dev_addr, g29_instance)) {
-      tuh_hid_receive_report(g29_dev_addr, g29_instance);
-    } else if (millis() - dernierRapportUSB_ms > 50) {
+  // Watchdog USB-Host : réarmer la réception dès que l'endpoint IN est disponible
+  if (tuh_hid_receive_ready(g29_dev_addr, g29_instance)) {
+    tuh_hid_receive_report(g29_dev_addr, g29_instance);
+  } else {
+    // Récupération d'urgence uniquement si l'endpoint est complètement figé depuis plus de 2 secondes
+    static uint32_t dernierRecovery_ms = 0;
+    uint32_t ageUsb = millis() - dernierRapportUSB_ms;
+    if (ageUsb > 2000 && (millis() - dernierRecovery_ms > 2000)) {
+      dernierRecovery_ms = millis();
       tuh_hid_receive_abort(g29_dev_addr, g29_instance);
       tuh_hid_receive_report(g29_dev_addr, g29_instance);
     }
@@ -1095,7 +1111,6 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
   g29_instance = instance;
   g29_desc_len = desc_len;
   reinitialiserEtatVolant();
-  demandeRetourNeutre = false;
   boutonArmDejaEnfonce    = true;   // Ignorer R2 s'il est déjà enfoncé au branchement
   palettePlusDejaEnfoncee = true;   // Exiger relâchement des palettes et molette au boot
   paletteMoinsDejaEnfoncee= true;
@@ -1132,28 +1147,13 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     compteurRapportsRejetes++;
     dernierRejetLen = len;
     dernierRejetId  = (len > 0) ? report[0] : 0;
-    dernierRapportUSB_ms = millis(); // Le périphérique répond, ce n'est pas une perte de liaison !
+    if (len > 0) dernierRapportUSB_ms = millis(); // Ne pas marquer comme actif sur erreur de transfert (len == 0)
     tuh_hid_receive_report(dev_addr, instance);
     return;
   }
 
   {
     compteurRapportsOK++;
-
-    // Retour du signal après un failsafe : repartir au point mort ET désarmé
-    if (demandeRetourNeutre) {
-      demandeRetourNeutre = false;
-      if (rapportEngage != 0) {
-        rapportEngage = 0;
-        majLedRequise = true;
-      }
-      if (estArme) {
-        estArme = false;
-        logArmRequis = -1;
-        majLedRequise = true;
-      }
-      boutonArmDejaEnfonce = true;   // Exiger un relâchement de R2 avant de réarmer
-    }
 
     uint16_t volantRaw    = (report[44] << 8) | report[43];
     uint16_t accelRaw     = 65535 - ((report[46] << 8) | report[45]);
