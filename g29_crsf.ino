@@ -144,6 +144,8 @@ volatile uint32_t momentDernierChocRapport_ms = 0; // Horodatage du passage de v
 volatile int8_t   directionDernierChocRapport = 0; // -1 gauche, +1 droite
 volatile bool     forceEstAuNeutre = false;
 volatile int32_t  dernierVolantCentre = 0; // Position mesurée du volant par rapport au centre
+volatile bool     murActifDroite = false;
+volatile bool     murActifGauche = false;
 
 char serialBuffer[32];
 uint8_t serialBufferIdx = 0;
@@ -727,22 +729,45 @@ void gererVibrationHaptique() {
   if (etapeEnvoiLed != 0 || majRangeRequise || majRessortRequise) return;
   if (!tuh_hid_send_ready(g29_dev_addr, g29_instance)) return;
 
-  // Calcul du mur de butée active (Active Soft Stop FFB à +/- 120°)
+  // Calcul du mur de butée active (Active Soft Stop FFB à +/- 120° avec hystérésis)
   int32_t posCentre = dernierVolantCentre;
   int32_t deltaMax  = (maxDeltaVolant > 0) ? maxDeltaVolant : 8738;
+  const int32_t HYSTERESIS_MUR = 120; // ~1.6° de marge pour repousser franchement sans osciller
   float forceButee  = 0.0f;
 
-  if (posCentre > deltaMax) {
-    // Dépassement à droite (> +120°) : force de rappel répulsive vers la gauche
-    int32_t surplus = posCentre - deltaMax;
-    forceButee = constrain(40.0f + (float)surplus * 0.35f, 40.0f, 125.0f);
-  } else if (posCentre < -deltaMax) {
-    // Dépassement à gauche (< -120°) : force de rappel répulsive vers la droite
-    int32_t surplus = -deltaMax - posCentre;
-    forceButee = -constrain(40.0f + (float)surplus * 0.35f, 40.0f, 125.0f);
+  // Machine à états pour la butée droite (> +120°)
+  if (!murActifDroite) {
+    if (posCentre > deltaMax) {
+      murActifDroite = true;
+    }
+  } else {
+    if (posCentre <= deltaMax - HYSTERESIS_MUR) {
+      murActifDroite = false;
+    }
   }
 
-  // 1. Si on dépasse la butée : le mur actif de blocage est prioritaire absolu
+  // Machine à états pour la butée gauche (< -120°)
+  if (!murActifGauche) {
+    if (posCentre < -deltaMax) {
+      murActifGauche = true;
+    }
+  } else {
+    if (posCentre >= -deltaMax + HYSTERESIS_MUR) {
+      murActifGauche = false;
+    }
+  }
+
+  if (murActifDroite) {
+    // Dépassement à droite : contre-force répulsive massive vers la gauche (forceByte > 128)
+    int32_t surplus = posCentre - (deltaMax - HYSTERESIS_MUR);
+    forceButee = constrain(70.0f + (float)surplus * 0.35f, 65.0f, 125.0f);
+  } else if (murActifGauche) {
+    // Dépassement à gauche : contre-force répulsive massive vers la droite (forceByte < 128)
+    int32_t surplus = (-deltaMax + HYSTERESIS_MUR) - posCentre;
+    forceButee = -constrain(70.0f + (float)surplus * 0.35f, 65.0f, 125.0f);
+  }
+
+  // 1. Si on est dans le mur : le mur actif de blocage est prioritaire absolu
   if (forceButee != 0.0f) {
     forceEstAuNeutre = false;
     float forceTotale = 128.0f + forceButee;
@@ -906,6 +931,8 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
   demandeRetourNeutre = false;
   estArme = false;
   forceEstAuNeutre = false;
+  murActifDroite = false;
+  murActifGauche = false;
   rugositeTerrainExterne = 0;
   boutonArmDejaEnfonce    = true;   // Ignorer R2 s'il est déjà enfoncé au branchement
   palettePlusDejaEnfoncee = true;   // Exiger relâchement des palettes et molette au boot
@@ -933,6 +960,8 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
   rapportEngage = 0;
   estArme = false;
   forceEstAuNeutre = false;
+  murActifDroite = false;
+  murActifGauche = false;
   rugositeTerrainExterne = 0;
   reinitialiserCanauxCRSF();
   majLedRequise = true;
