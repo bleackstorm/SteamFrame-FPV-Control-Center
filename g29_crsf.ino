@@ -733,13 +733,13 @@ void gererVibrationHaptique() {
   float forceButee  = 0.0f;
 
   if (posCentre > deltaMax) {
-    // Dépassement à droite (> +120°) : contre-force puissante vers la gauche
+    // Dépassement à droite (> +120°) : force de rappel répulsive vers la gauche
     int32_t surplus = posCentre - deltaMax;
-    forceButee = -constrain(50.0f + (float)surplus * 0.40f, 50.0f, 125.0f);
+    forceButee = constrain(40.0f + (float)surplus * 0.35f, 40.0f, 125.0f);
   } else if (posCentre < -deltaMax) {
-    // Dépassement à gauche (< -120°) : contre-force puissante vers la droite
+    // Dépassement à gauche (< -120°) : force de rappel répulsive vers la droite
     int32_t surplus = -deltaMax - posCentre;
-    forceButee = constrain(50.0f + (float)surplus * 0.40f, 50.0f, 125.0f);
+    forceButee = -constrain(40.0f + (float)surplus * 0.35f, 40.0f, 125.0f);
   }
 
   // 1. Si on dépasse la butée : le mur actif de blocage est prioritaire absolu
