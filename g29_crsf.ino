@@ -12,7 +12,7 @@
 #define EEPROM_SIZE           32 
 
 // Sécurité : failsafe, watchdog et identification du volant
-#define TIMEOUT_FAILSAFE_MS   100   // Sans rapport USB valide depuis X ms -> canaux au neutre
+#define TIMEOUT_FAILSAFE_MS   500   // Sans rapport USB valide depuis X ms -> canaux au neutre
 #define WATCHDOG_TIMEOUT_MS   500   // Reboot matériel si le cœur 0 se fige
 #define G29_VID               0x046D
 #define G29_PID_PS4           0xC260 // G29 en mode PS4 (le mode PS3 = 0xC24F a un autre format de rapport)
@@ -801,7 +801,7 @@ uint8_t calculerMasqueLedG29() {
     else               masqueCible = 0x00; // 0 LED (libre)
   } else {
     switch (rapportEngage) {
-      case -1: masqueCible = ((millis() / 250) % 2 == 0) ? 0x1F : 0x00; break;
+      case -1: masqueCible = 0x1F; break; // 5 LEDs fixes en marche arriere (pas de spam USB cyclique)
       case  0: masqueCible = 0x00; break;
       case  1: masqueCible = 0x01; break;
       case  2: masqueCible = 0x03; break;
