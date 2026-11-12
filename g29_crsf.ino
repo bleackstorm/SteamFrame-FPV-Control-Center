@@ -238,7 +238,8 @@ void chargerConfiguration() {
   bool angleValide = (configSysteme.angleSouhaiteTotal >= 40) &&
                      (configSysteme.angleSouhaiteTotal <= 900);
 
-  bool vibValide = (configSysteme.intensiteVibration <= 100);
+  bool vibValide = (configSysteme.intensiteVibration >= 10) &&
+                   (configSysteme.intensiteVibration <= 100);
 
   if (configSysteme.magicNumber != MAGIC_NUMBER_CONFIG || conflitArm || !canauxValides || !canauxDistincts || !expoValide || !angleValide || !vibValide) {
     if (conflitArm) Serial.println("!! Un axe etait mappe sur le canal ARM : configuration reinitialisee !!");
@@ -895,9 +896,35 @@ void gererVibrationHaptique() {
     return;
   }
 
-  // 2. Dans la plage normale (-120° à +120°) : vibrations haptiques si armé
+  // 2. Gestion des vibrations haptiques et retours mécaniques
   uint8_t intensite = configSysteme.intensiteVibration;
-  if (intensite == 0 || !estArme) {
+  if (intensite == 0) {
+    dernierCalculPhase_us = 0;
+    if (!forceEstAuNeutre) {
+      if (envoyerForceG29(128)) {
+        forceEstAuNeutre = true;
+      }
+    }
+    return;
+  }
+
+  float gainGlobal = (float)intensite / 100.0f;
+  uint32_t now = millis();
+  uint32_t dtChoc = now - momentDernierChocRapport_ms;
+
+  // Cas A : À-coup sec au passage de rapport (durée 70 ms)
+  // Toujours actif lors du changement vers un rapport avant, pour un ressenti mécanique direct aux palettes !
+  if (dtChoc < 70 && directionDernierChocRapport != 0) {
+    dernierCalculPhase_us = 0;
+    forceEstAuNeutre = false;
+    float forceCalc = 128.0f + (float)directionDernierChocRapport * 85.0f * gainGlobal;
+    uint8_t forceByte = (uint8_t)constrain((int)forceCalc, 0, 255);
+    envoyerForceG29(forceByte);
+    return;
+  }
+
+  // Silence complet en marche arrière (-1) ou au point mort désarmé (0 && !estArme)
+  if (rapportEngage == -1 || (rapportEngage == 0 && !estArme)) {
     dernierCalculPhase_us = 0;
     if (!forceEstAuNeutre) {
       if (envoyerForceG29(128)) {
@@ -908,42 +935,34 @@ void gererVibrationHaptique() {
   }
   forceEstAuNeutre = false;
 
-  float gainGlobal = (float)intensite / 100.0f;
+  uint32_t now_us = micros();
+  float dt_s = (dernierCalculPhase_us == 0) ? 0.008f : (float)(now_us - dernierCalculPhase_us) * 1e-6f;
+  if (dt_s > 0.05f) dt_s = 0.008f;
+  dernierCalculPhase_us = now_us;
+
   float forceCalc = 128.0f;
 
-  uint32_t now = millis();
-  uint32_t dtChoc = now - momentDernierChocRapport_ms;
+  // Cas B : Freinage violent (> 70%) -> vibration ABS à 45 Hz
+  if (dernierFreinPct > 70.0f) {
+    float absAmp = (dernierFreinPct - 70.0f) * 2.5f * gainGlobal;
+    forceCalc = 128.0f + absAmp * avancerPhaseSinus(phase45, 45.0f, dt_s);
+  }
+  // Cas C : Double-couche haptique (12 Hz grondement/terrain + 60 Hz roulement/vitesse)
+  else {
+    // 12 Hz : Grondement moteur au ralenti / régime + secousses terrain
+    float freq12 = 12.0f + (dernierAccelPct * 0.15f);
+    float ampMoteur12 = (14.0f + dernierAccelPct * 0.40f) * gainGlobal;
+    float ampTerrain12 = ((float)rugositeTerrainExterne * 0.45f) * gainGlobal;
+    float v12 = (ampMoteur12 + ampTerrain12) * avancerPhaseSinus(phase12, freq12, dt_s);
 
-  // Cas A : À-coup sec au passage de rapport (durée 70 ms)
-  if (dtChoc < 70) {
-    dernierCalculPhase_us = 0;
-    forceCalc = 128.0f + (float)directionDernierChocRapport * 85.0f * gainGlobal;
-  } else {
-    uint32_t now_us = micros();
-    float dt_s = (dernierCalculPhase_us == 0) ? 0.008f : (float)(now_us - dernierCalculPhase_us) * 1e-6f;
-    if (dt_s > 0.05f) dt_s = 0.008f;
-    dernierCalculPhase_us = now_us;
+    // 60 Hz : Grain de roulement lié à la vitesse (rapport engagé) et aux gaz
+    // Baseline de 8.0f sur les rapports avant pour un retour haptique franc dès le rapport engagé
+    float baseVitesse = (rapportEngage > 0) ? 8.0f : 0.0f;
+    float ampVitesse60 = (baseVitesse + dernierAccelPct * 0.30f) * (1.0f + (float)rapportEngage * 0.25f) * gainGlobal;
+    float ampTerrain60 = ((float)rugositeTerrainExterne * 0.20f) * gainGlobal;
+    float v60 = (ampVitesse60 + ampTerrain60) * avancerPhaseSinus(phase60, 60.0f, dt_s);
 
-    // Cas B : Freinage violent (> 70%) -> vibration ABS à 45 Hz
-    if (dernierFreinPct > 70.0f) {
-      float absAmp = (dernierFreinPct - 70.0f) * 2.5f * gainGlobal;
-      forceCalc = 128.0f + absAmp * avancerPhaseSinus(phase45, 45.0f, dt_s);
-    }
-    // Cas C : Double-couche haptique (12 Hz grondement/terrain + 60 Hz roulement/vitesse)
-    else {
-      // 12 Hz : Grondement moteur au ralenti / régime + secousses terrain
-      float freq12 = 12.0f + (dernierAccelPct * 0.15f);
-      float ampMoteur12 = (14.0f + dernierAccelPct * 0.40f) * gainGlobal;
-      float ampTerrain12 = ((float)rugositeTerrainExterne * 0.45f) * gainGlobal;
-      float v12 = (ampMoteur12 + ampTerrain12) * avancerPhaseSinus(phase12, freq12, dt_s);
-
-      // 60 Hz : Grain de roulement lié à la vitesse (rapport engagé) et aux gaz
-      float ampVitesse60 = (dernierAccelPct * 0.30f) * (1.0f + (float)rapportEngage * 0.25f) * gainGlobal;
-      float ampTerrain60 = ((float)rugositeTerrainExterne * 0.20f) * gainGlobal;
-      float v60 = (ampVitesse60 + ampTerrain60) * avancerPhaseSinus(phase60, 60.0f, dt_s);
-
-      forceCalc = 128.0f + v12 + v60;
-    }
+    forceCalc = 128.0f + v12 + v60;
   }
 
   uint8_t forceByte = (uint8_t)constrain((int)forceCalc, 0, 255);
@@ -1154,10 +1173,13 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
 
     if (pPlusActuel && !palettePlusDejaEnfoncee) {
       if (rapportEngage < 3 && !(rapportEngage < 0 && accelRaw > DEADZONE_PEDALE)) {
+        int8_t ancienRapport = rapportEngage;
         rapportEngage++;
         majLedRequise = true;
-        momentDernierChocRapport_ms = millis();
-        directionDernierChocRapport = 1; // À-coup sec vers la droite
+        if (ancienRapport >= 0) {
+          momentDernierChocRapport_ms = millis();
+          directionDernierChocRapport = 1; // À-coup sec vers la droite
+        }
       }
       palettePlusDejaEnfoncee = true;
     } else if (!pPlusActuel && palettePlusDejaEnfoncee) {
@@ -1168,8 +1190,10 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
       if (rapportEngage > -1 && !(rapportEngage <= 0 && accelRaw > DEADZONE_PEDALE)) {
         rapportEngage--;
         majLedRequise = true;
-        momentDernierChocRapport_ms = millis();
-        directionDernierChocRapport = -1; // À-coup sec vers la gauche
+        if (rapportEngage >= 0) {
+          momentDernierChocRapport_ms = millis();
+          directionDernierChocRapport = -1; // À-coup sec vers la gauche
+        }
       }
       paletteMoinsDejaEnfoncee = true;
     } else if (!pMoinsActuel && paletteMoinsDejaEnfoncee) {
