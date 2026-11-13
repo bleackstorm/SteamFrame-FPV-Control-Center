@@ -153,6 +153,8 @@ volatile bool logDureteRequis = false;
 volatile bool logVibrationRequis = false;
 volatile bool demandeSauvegardeEEPROM = false;
 volatile bool sauvegardeDifferee = false;
+volatile uint32_t momentArmement_ms = 0;
+volatile uint32_t momentDesarmement_ms = 0;
 
 // Variables pour les vibrations haptiques et la télémétrie
 volatile uint8_t  rugositeTerrainExterne = 0;      // 0 à 255 (pilotable via CRSF télémétrie / FC)
@@ -442,7 +444,21 @@ void verifierCommandesSerie() {
 // -------------------------------------------------------------------------
 void actualiserLED() {
   uint8_t r = 0, g = 0, b = 0;
-  if (!volant_est_pret) {
+  uint32_t now = millis();
+  uint32_t dtArm = now - momentArmement_ms;
+  uint32_t dtDesarm = now - momentDesarmement_ms;
+
+  if (momentArmement_ms > 0 && dtArm < 850) {
+    // Animation NeoPixel a l'armement : alternance vert lumineux et flash blanc
+    if ((dtArm / 90) % 2 == 0) {
+      r = 0; g = 255; b = 120; // Vert emeraude
+    } else {
+      r = 255; g = 255; b = 255; // Eclat blanc
+    }
+  } else if (momentDesarmement_ms > 0 && dtDesarm < 250) {
+    // Animation NeoPixel au desarmement : flash rouge d'arret
+    r = 255; g = 20; b = 0;
+  } else if (!volant_est_pret) {
     b = 255;                                   // Bleu : Attente G29
   } else if (failsafeActif) {
     r = 255; g = 255; b = 255;                 // Blanc : Failsafe (G29 muet)
@@ -691,8 +707,13 @@ void loop() {
   traiterTelemetrieCRSF();
 
   static int8_t dernierRapportLog = 0xFF;
-  if (majLedRequise) {
+  static uint32_t dernierTickAnimNeo_ms = 0;
+  bool enAnimationArm = (momentArmement_ms > 0 && (millis() - momentArmement_ms < 850)) ||
+                        (momentDesarmement_ms > 0 && (millis() - momentDesarmement_ms < 250));
+
+  if (majLedRequise || (enAnimationArm && (millis() - dernierTickAnimNeo_ms >= 50))) {
     majLedRequise = false;
+    dernierTickAnimNeo_ms = millis();
     actualiserLED();
     if (rapportEngage != dernierRapportLog) {
       dernierRapportLog = rapportEngage;
@@ -832,7 +853,33 @@ uint8_t calculerMasqueLedG29() {
   uint8_t masqueCible = 0x00;
   uint32_t now = millis();
 
-  // 1. Priorité aux jauges de réglage temporaires (1.5s)
+  // 1. Animation dynamique lors de l'Armement du véhicule (~850 ms)
+  // Montée progressive des 5 LEDs (rev-up) puis double flash de confirmation
+  uint32_t dtArm = now - momentArmement_ms;
+  if (momentArmement_ms > 0 && dtArm < 850) {
+    if (dtArm < 80)        masqueCible = 0x01; // 1 LED  (Vert 1)
+    else if (dtArm < 160)  masqueCible = 0x03; // 2 LEDs (Vert 1+2)
+    else if (dtArm < 240)  masqueCible = 0x07; // 3 LEDs (Jaune 1)
+    else if (dtArm < 320)  masqueCible = 0x0F; // 4 LEDs (Jaune 2)
+    else if (dtArm < 420)  masqueCible = 0x1F; // 5 LEDs (Rouge max)
+    else if (dtArm < 520)  masqueCible = 0x00; // Flash Off
+    else if (dtArm < 620)  masqueCible = 0x1F; // Flash On (1)
+    else if (dtArm < 720)  masqueCible = 0x00; // Flash Off
+    else                   masqueCible = 0x1F; // Flash On (2)
+    return masqueCible;
+  }
+
+  // 2. Animation rapide lors du Désarmement du véhicule (~250 ms)
+  uint32_t dtDesarm = now - momentDesarmement_ms;
+  if (momentDesarmement_ms > 0 && dtDesarm < 250) {
+    if (dtDesarm < 70)       masqueCible = 0x1F; // 5 LEDs
+    else if (dtDesarm < 140) masqueCible = 0x07; // 3 LEDs
+    else if (dtDesarm < 200) masqueCible = 0x01; // 1 LED
+    else                     masqueCible = 0x00; // Éteint
+    return masqueCible;
+  }
+
+  // 3. Priorité aux jauges de réglage temporaires (1.5s)
   uint32_t momentVib = momentDernierChangementVib_ms;
   if (momentVib > 0 && (now - momentVib < 1500)) {
     uint8_t v = configSysteme.intensiteVibration;
@@ -1061,9 +1108,9 @@ void loop1() {
   // 2. Mise à jour continue de l'état de la butée active (avant LEDs et FFB)
   actualiserEtatButee();
 
-  // 3. Rafraîchissement périodique de la cible LED (50 ms)
+  // 3. Rafraîchissement périodique de la cible LED (40 ms pour fluidité des animations)
   static uint32_t dernierTickLed = 0;
-  if (millis() - dernierTickLed >= 50) {
+  if (millis() - dernierTickLed >= 40) {
     dernierTickLed = millis();
     uint8_t masqueCible = calculerMasqueLedG29();
     if (masqueCible != dernierMasqueLedG29) {
@@ -1208,11 +1255,15 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
       if (estArme) {
         estArme = false;
         logArmRequis = -1;
+        momentDesarmement_ms = millis();
+        momentArmement_ms = 0;
       } else if (etapeInitMoteur < ETAPES_INIT_FFB_TOTAL) {
         logArmRequis = 3;
       } else if (rapportEngage == 0 && accelRaw <= DEADZONE_PEDALE) {
         estArme = true;
         logArmRequis = 1;
+        momentArmement_ms = millis();
+        momentDesarmement_ms = 0;
       } else {
         logArmRequis = 2;
       }
