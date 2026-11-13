@@ -955,8 +955,8 @@ void gererVibrationHaptique() {
     directionDernierChocRapport = 0;
   }
 
-  // Silence complet en marche arrière (-1) ou au point mort désarmé (0 && !estArme)
-  if (rapportEngage == -1 || (rapportEngage == 0 && !estArme)) {
+  // Silence complet si désarmé (!estArme), au point mort (0) ou en marche arrière (-1)
+  if (!estArme || rapportEngage <= 0) {
     dernierCalculPhase_us = 0;
     if (!forceEstAuNeutre) {
       if (envoyerForceG29(128)) {
