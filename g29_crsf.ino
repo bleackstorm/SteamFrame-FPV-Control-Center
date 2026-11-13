@@ -12,8 +12,8 @@
 #define EEPROM_SIZE           32 
 
 // Sécurité : failsafe, watchdog et identification du volant
-#define TIMEOUT_FAILSAFE_MS   500   // Sans rapport USB valide depuis X ms -> canaux au neutre
-#define WATCHDOG_TIMEOUT_MS   500   // Reboot matériel si le cœur 0 se fige
+#define TIMEOUT_FAILSAFE_MS   1000  // Watchdog inter-coeur : alerte si le coeur 1 ne repond plus depuis X ms
+#define WATCHDOG_TIMEOUT_MS   1000  // Reboot materiel si le coeur 0 se fige
 #define G29_VID               0x046D
 #define G29_PID_PS4           0xC260 // G29 en mode PS4 (le mode PS3 = 0xC24F a un autre format de rapport)
 #define G29_REPORT_ID         0x01
@@ -556,6 +556,7 @@ bool evaluerFailsafe() {
     return true;
   }
 
+  // 2. Déconnexion matérielle du volant G29 (câble USB arraché ou hors tension)
   if (!volant_est_pret) {
     if (!failsafeActif) {
       failsafeActif = true;
@@ -565,24 +566,13 @@ bool evaluerFailsafe() {
     return true;
   }
 
-  uint32_t age = now - dernierRapportUSB_ms;
-
-  // Sécurité intelligente :
-  // - En conduite armée (estArme == true) : tout silence USB > 500 ms est une anomalie critique (décélération en virage, déconnexion du volant).
-  // - Au repos désarmé (!estArme) : tolérance au silence du G29 si accélérateur et frein sont relâchés (idle_rate = 0 au repos).
-  bool stale = estArme ? (age > TIMEOUT_FAILSAFE_MS)
-                       : ((dernierAccelPct > 0.0f || dernierFreinPct > 0.0f) && (age > TIMEOUT_FAILSAFE_MS));
-
-  if (stale && !failsafeActif) {
-    failsafeActif = true;
-    majLedRequise = true;
-    Serial.printf("!! [FAILSAFE] ACTIF (age=%lu ms, arme=%d) !!\n", (unsigned long)age, estArme ? 1 : 0);
-  } else if (!stale && failsafeActif) {
+  // Volant branché et Cœur 1 fonctionnel : liaison valide (pas de faux failsafe quand le volant est immobile)
+  if (failsafeActif) {
     failsafeActif = false;
     majLedRequise = true;
     Serial.println(F("[FAILSAFE] Signal retabli"));
   }
-  return stale;
+  return false;
 }
 
 // -------------------------------------------------------------------------
@@ -978,8 +968,8 @@ void gererVibrationHaptique() {
   forceEstAuNeutre = false;
 
   uint32_t now_us = micros();
-  float dt_s = (dernierCalculPhase_us == 0) ? 0.020f : (float)(now_us - dernierCalculPhase_us) * 1e-6f;
-  if (dt_s > 0.05f) dt_s = 0.020f;
+  float dt_s = (dernierCalculPhase_us == 0) ? 0.040f : (float)(now_us - dernierCalculPhase_us) * 1e-6f;
+  if (dt_s > 0.08f) dt_s = 0.040f;
   dernierCalculPhase_us = now_us;
 
   float forceCalc = 128.0f;
@@ -1073,9 +1063,9 @@ void loop1() {
     }
   }
 
-  // 5. Moteur de vibration haptique & butée active (cadencé à 50 Hz, toutes les 20 ms)
+  // 5. Moteur de vibration haptique & butée active (cadencé à 25 Hz / 40 ms pour préserver la bande passante PIO-USB)
   static uint32_t dernierTickVib = 0;
-  if ((millis() - dernierTickVib >= 20) && tuh_hid_send_ready(g29_dev_addr, g29_instance)) {
+  if ((millis() - dernierTickVib >= 40) && tuh_hid_send_ready(g29_dev_addr, g29_instance)) {
     dernierTickVib = millis();
     gererVibrationHaptique();
   }
