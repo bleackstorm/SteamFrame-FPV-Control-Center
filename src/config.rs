@@ -96,7 +96,7 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 14550)]
     pub nomad_port: u16,
 
-    /// Protocole Head-Tracking vers le Nomad : "msp" (MSP_ELRS_BACKPACK_SET_PTR 0x0383) ou "crsf"
+    /// Protocole Head-Tracking / Données vers le Nomad : "msp" (MSP_ELRS_BACKPACK_SET_PTR 0x0383), "crsf" ou "mavlink"
     #[arg(long, default_value = "msp")]
     pub ht_protocol: String,
 

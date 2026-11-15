@@ -1,6 +1,6 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use glam::{EulerRot, Quat};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Opcode MSPv2 officiel ExpressLRS Backpack pour le Head Tracking (Pan, Tilt, Roll)
@@ -10,6 +10,36 @@ pub const MSP_ELRS_BACKPACK_SET_PTR: u16 = 0x0383;
 pub const CRSF_CHANNEL_MIN: u16 = 172;
 pub const CRSF_CHANNEL_MID: u16 = 992;
 pub const CRSF_CHANNEL_MAX: u16 = 1811;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NomadProtocol {
+    /// MSPv2 ELRS_BACKPACK_SET_PTR (0x0383) — mode AP Head-Tracking classique
+    Msp,
+    /// CRSF RC_CHANNELS_PACKED (0x16)
+    Crsf,
+    /// MAVLink v1 RC_CHANNELS_OVERRIDE (msgid 70) — compatible UDP Backpack /mavlink (port 14555)
+    Mavlink,
+}
+
+impl NomadProtocol {
+    pub fn from_str(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("crsf") {
+            Self::Crsf
+        } else if s.eq_ignore_ascii_case("mavlink") || s.eq_ignore_ascii_case("mav") {
+            Self::Mavlink
+        } else {
+            Self::Msp
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Msp => "MSPv2 0x0383",
+            Self::Crsf => "CRSF 0x16",
+            Self::Mavlink => "MAVLink v1 (RC Override)",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct HeadPoseSample {
@@ -47,7 +77,8 @@ pub struct NomadHeadTracker {
     max_pan_deg: f32,
     max_tilt_deg: f32,
     max_roll_deg: f32,
-    use_crsf: bool,
+    protocol: NomadProtocol,
+    mav_seq: u8,
     packets_sent: u64,
     send_errors: u64,
     last_error_log: Option<Instant>,
@@ -60,7 +91,7 @@ impl NomadHeadTracker {
         max_pan_deg: f32,
         max_tilt_deg: f32,
         max_roll_deg: f32,
-        use_crsf: bool,
+        protocol: NomadProtocol,
     ) -> Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| {
             log::error!(
@@ -71,24 +102,30 @@ impl NomadHeadTracker {
         })?;
         socket.set_nonblocking(true)?;
 
-        let target: SocketAddr = format!("{}:{}", nomad_ip, nomad_port).parse().map_err(|e| {
-            log::error!(
-                "[Wi-Fi Nomad] Adresse IP ou port invalide ({}:{}) : {}",
-                nomad_ip,
-                nomad_port,
+        let host_port = format!("{}:{}", nomad_ip.trim(), nomad_port);
+        let addrs: Vec<SocketAddr> = host_port
+            .to_socket_addrs()
+            .map_err(|e| {
+                log::error!(
+                    "[Wi-Fi Nomad] Impossible de résoudre la cible ({}) : {}",
+                    host_port,
+                    e
+                );
                 e
-            );
-            e
-        })?;
+            })?
+            .collect();
+        let target = addrs
+            .iter()
+            .copied()
+            .find(|a| a.is_ipv4())
+            .or_else(|| addrs.into_iter().next())
+            .ok_or_else(|| anyhow!("Aucune adresse IP résolue pour {}", host_port))?;
 
         log::info!(
-            "[Wi-Fi Nomad] Émetteur Head-Tracking prêt vers {} (Protocole: {})",
+            "[Wi-Fi Nomad] Émetteur prêt vers {} ({}) (Protocole: {})",
+            host_port,
             target,
-            if use_crsf {
-                "CRSF RC_CHANNELS_PACKED (0x16)"
-            } else {
-                "MSPv2 ELRS_BACKPACK_SET_PTR (0x0383)"
-            }
+            protocol.label()
         );
 
         Ok(Self {
@@ -98,7 +135,8 @@ impl NomadHeadTracker {
             max_pan_deg,
             max_tilt_deg,
             max_roll_deg,
-            use_crsf,
+            protocol,
+            mav_seq: 0,
             packets_sent: 0,
             send_errors: 0,
             last_error_log: None,
@@ -121,16 +159,44 @@ impl NomadHeadTracker {
         let tilt_deg = pitch_rad.to_degrees();
         let roll_deg = -roll_rad.to_degrees();
 
+        self.send_manual_angles(pan_deg, tilt_deg, roll_deg)
+    }
+
+    /// Encode et envoie directement des angles Pan/Tilt/Roll (en degrés) vers la cible UDP
+    pub fn send_manual_angles(
+        &mut self,
+        pan_deg: f32,
+        tilt_deg: f32,
+        roll_deg: f32,
+    ) -> Result<HeadPoseSample> {
         let pan_crsf = Self::deg_to_crsf(pan_deg, self.max_pan_deg);
         let tilt_crsf = Self::deg_to_crsf(tilt_deg, self.max_tilt_deg);
         let roll_crsf = Self::deg_to_crsf(roll_deg, self.max_roll_deg);
 
-        let send_res = if self.use_crsf {
-            let packet = Self::encode_crsf_rc_channels(pan_crsf, tilt_crsf, roll_crsf);
-            self.socket.send_to(&packet, self.target)
-        } else {
-            let packet = Self::encode_mspv2_ptr(pan_crsf, tilt_crsf, roll_crsf);
-            self.socket.send_to(&packet, self.target)
+        let send_res = match self.protocol {
+            NomadProtocol::Crsf => {
+                let packet = Self::encode_crsf_rc_channels(pan_crsf, tilt_crsf, roll_crsf);
+                self.socket.send_to(&packet, self.target)
+            }
+            NomadProtocol::Msp => {
+                let packet = Self::encode_mspv2_ptr(pan_crsf, tilt_crsf, roll_crsf);
+                self.socket.send_to(&packet, self.target)
+            }
+            NomadProtocol::Mavlink => {
+                if self.packets_sent == 0 {
+                    let hb = Self::encode_mavlink_heartbeat(self.mav_seq);
+                    self.mav_seq = self.mav_seq.wrapping_add(1);
+                    let _ = self.socket.send_to(&hb, self.target);
+                }
+                let packet = Self::encode_mavlink_rc_override(
+                    pan_crsf,
+                    tilt_crsf,
+                    roll_crsf,
+                    self.mav_seq,
+                );
+                self.mav_seq = self.mav_seq.wrapping_add(1);
+                self.socket.send_to(&packet, self.target)
+            }
         };
 
         let last_send_ok = match send_res {
@@ -228,6 +294,82 @@ impl NomadHeadTracker {
         frame
     }
 
+    /// Convertit une valeur CRSF (172..1811, neutre 992) en microsecondes PWM (988..2012, neutre 1500)
+    #[inline]
+    pub fn crsf_to_pwm_us(crsf: u16) -> u16 {
+        let clamped = crsf.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX) as f32;
+        if clamped >= CRSF_CHANNEL_MID as f32 {
+            let norm = (clamped - CRSF_CHANNEL_MID as f32) / (CRSF_CHANNEL_MAX - CRSF_CHANNEL_MID) as f32;
+            (1500.0 + norm * 512.0).round() as u16
+        } else {
+            let norm = (clamped - CRSF_CHANNEL_MID as f32) / (CRSF_CHANNEL_MID - CRSF_CHANNEL_MIN) as f32;
+            (1500.0 + norm * 512.0).round() as u16
+        }
+    }
+
+    /// Encode une trame MAVLink v1 HEARTBEAT (msgid=0, crc_extra=50) pour s'identifier auprès du Backpack
+    pub fn encode_mavlink_heartbeat(seq: u8) -> [u8; 17] {
+        let mut payload = [0u8; 9];
+        payload[4] = 6; // MAV_TYPE_GCS
+        payload[5] = 8; // MAV_AUTOPILOT_INVALID
+        payload[8] = 3; // mavlink_version
+        Self::encode_mavlink_v1_frame::<9, 17>(0, seq, 50, &payload)
+    }
+
+    /// Encode une trame MAVLink v1 RC_CHANNELS_OVERRIDE (msgid=70, crc_extra=124) sur les canaux 1..3
+    pub fn encode_mavlink_rc_override(pan: u16, tilt: u16, roll: u16, seq: u8) -> [u8; 26] {
+        let mut payload = [0u8; 18];
+        let ch1 = Self::crsf_to_pwm_us(pan);
+        let ch2 = Self::crsf_to_pwm_us(tilt);
+        let ch3 = Self::crsf_to_pwm_us(roll);
+        let ignore = u16::MAX;
+        payload[0..2].copy_from_slice(&ch1.to_le_bytes());
+        payload[2..4].copy_from_slice(&ch2.to_le_bytes());
+        payload[4..6].copy_from_slice(&ch3.to_le_bytes());
+        payload[6..8].copy_from_slice(&ignore.to_le_bytes());
+        payload[8..10].copy_from_slice(&ignore.to_le_bytes());
+        payload[10..12].copy_from_slice(&ignore.to_le_bytes());
+        payload[12..14].copy_from_slice(&ignore.to_le_bytes());
+        payload[14..16].copy_from_slice(&ignore.to_le_bytes());
+        payload[16] = 1; // target_system
+        payload[17] = 1; // target_component
+        Self::encode_mavlink_v1_frame::<18, 26>(70, seq, 124, &payload)
+    }
+
+    fn encode_mavlink_v1_frame<const P: usize, const T: usize>(
+        msgid: u8,
+        seq: u8,
+        crc_extra: u8,
+        payload: &[u8; P],
+    ) -> [u8; T] {
+        debug_assert_eq!(T, P + 8);
+        let mut buf = [0u8; T];
+        buf[0] = 0xFE;
+        buf[1] = P as u8;
+        buf[2] = seq;
+        buf[3] = 255; // GCS system_id
+        buf[4] = 190; // MAV_COMP_ID_MISSIONPLANNER / GCS
+        buf[5] = msgid;
+        buf[6..6 + P].copy_from_slice(payload);
+        let crc = Self::mavlink_crc16(&buf[1..6 + P], crc_extra);
+        buf[6 + P..8 + P].copy_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    #[inline]
+    pub fn mavlink_crc16(data: &[u8], crc_extra: u8) -> u16 {
+        let mut crc: u16 = 0xFFFF;
+        for &b in data.iter().chain(std::iter::once(&crc_extra)) {
+            let mut tmp = b ^ (crc & 0xFF) as u8;
+            tmp ^= tmp << 4;
+            crc = (crc >> 8)
+                ^ ((tmp as u16) << 8)
+                ^ ((tmp as u16) << 3)
+                ^ ((tmp as u16) >> 4);
+        }
+        crc
+    }
+
     #[inline]
     pub fn crc8_dvb_s2(data: &[u8]) -> u8 {
         const TABLE: [u8; 256] = {
@@ -289,5 +431,36 @@ mod tests {
         assert_eq!(pkt[1], 24);   // Payload len
         assert_eq!(pkt[2], 0x16); // Type RC_CHANNELS_PACKED
         assert_eq!(pkt[25], NomadHeadTracker::crc8_dvb_s2(&pkt[2..25]));
+    }
+
+    #[test]
+    fn test_mavlink_rc_override_packet() {
+        assert_eq!(NomadHeadTracker::crsf_to_pwm_us(992), 1500);
+        let pkt = NomadHeadTracker::encode_mavlink_rc_override(992, 992, 992, 7);
+        assert_eq!(pkt[0], 0xFE);
+        assert_eq!(pkt[1], 18);
+        assert_eq!(pkt[2], 7);
+        assert_eq!(pkt[5], 70);
+        assert_eq!(u16::from_le_bytes([pkt[6], pkt[7]]), 1500);
+        assert_eq!(u16::from_le_bytes([pkt[8], pkt[9]]), 1500);
+        assert_eq!(u16::from_le_bytes([pkt[10], pkt[11]]), 1500);
+        let expected_crc = NomadHeadTracker::mavlink_crc16(&pkt[1..24], 124);
+        assert_eq!(u16::from_le_bytes([pkt[24], pkt[25]]), expected_crc);
+    }
+
+    #[test]
+    fn test_mavlink_heartbeat_packet() {
+        let pkt = NomadHeadTracker::encode_mavlink_heartbeat(1);
+        assert_eq!(pkt[0], 0xFE);
+        assert_eq!(pkt[1], 9);
+        assert_eq!(pkt[5], 0);
+        let expected_crc = NomadHeadTracker::mavlink_crc16(&pkt[1..15], 50);
+        assert_eq!(u16::from_le_bytes([pkt[15], pkt[16]]), expected_crc);
+    }
+
+    #[test]
+    fn test_hostname_resolution_default_ip() {
+        let ht = NomadHeadTracker::new("10.0.0.1", 14550, 90.0, 60.0, 45.0, NomadProtocol::Msp);
+        assert!(ht.is_ok());
     }
 }
