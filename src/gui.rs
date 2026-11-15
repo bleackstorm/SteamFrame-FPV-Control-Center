@@ -336,7 +336,10 @@ impl eframe::App for SteamFrameGuiApp {
         egui::TopBottomPanel::top("top_status_bar")
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.heading(RichText::new("🥽 SteamFrame FPV Control Center").strong());
+                    ui.heading(
+                        RichText::new(concat!("🥽 SteamFrame FPV v", env!("CARGO_PKG_VERSION")))
+                            .strong(),
+                    );
                     ui.separator();
 
                     let is_running = self
