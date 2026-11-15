@@ -264,13 +264,11 @@ impl VulkanXrContext {
         swapchain.wait_image(xr::Duration::INFINITE)?;
 
         let copy_len = rgba_bytes.len().min(self.staging_size);
-        unsafe {
-            std::ptr::copy_nonoverlapping(rgba_bytes.as_ptr(), self.staging_mapped_ptr, copy_len);
-        }
-
         let target_image = self.swapchain_images[img_idx as usize];
 
-        unsafe {
+        let vk_res: Result<()> = (|| unsafe {
+            std::ptr::copy_nonoverlapping(rgba_bytes.as_ptr(), self.staging_mapped_ptr, copy_len);
+
             self.vk_device
                 .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())?;
 
@@ -359,9 +357,13 @@ impl VulkanXrContext {
                 .queue_submit(self.queue, &submit_info, self.upload_fence)?;
             self.vk_device
                 .wait_for_fences(&[self.upload_fence], true, u64::MAX)?;
-        }
 
-        swapchain.release_image()?;
+            Ok(())
+        })();
+
+        let release_res = swapchain.release_image();
+        vk_res?;
+        release_res?;
         Ok(())
     }
 }
