@@ -1,65 +1,118 @@
-# SteamFrame FPV (`steamframe-fpv`)
+# SteamFrame FPV (`steamframe-fpv` v0.2.0)
 
-Application graphique et VR native **SteamOS (Linux ARM64)** pour le casque **Steam Frame**, conçue spécifiquement pour :
-- **Récepteur Eachine Sphere Link VRX** : Carte **Radxa Zero 3W** (1 Go RAM + 32 Go MicroSD, image `runcam_wifilink_sdcard.img` / `OpenIPC sbc-groundstations` ou `RubyFPV`) avec adaptateur **RTL8812EU** (`5.8 GHz`, canal par défaut **`161`**, modes **`1080P@60FPS`**, **`1080P@90FPS`** et **`720P@120FPS`**).
-- **Module RadioMaster Nomad** : Envoi du suivi de tête (**Head-Tracking Pan / Tilt / Roll**) à 120 Hz par **Wi-Fi UDP** au **Backpack ExpressLRS** du Nomad.
+Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rust**, conçue pour le casque **Steam Frame** avec :
 
----
-
-## Deux modes de branchement USB au choix (sélectionnables dans l'interface)
-
-Comme le récepteur Eachine Sphere Link (Radxa Zero 3W) dispose d'une sortie **Mini-HDMI** et d'un port **USB-C OTG (5V)**, l'application supporte nativement les **deux méthodes** dans le panneau **`🔌 1. VRX Sphere Link (Radxa Zero 3W + 8812EU)`** :
-
-### Option A : Via le port USB-C OTG de la Radxa Zero 3W (`Mode USB-C OTG RNDIS`)
-- **Câblage** : Un simple câble USB-C entre le port **USB OTG** du VRX Sphere Link et le **Steam Frame** (alimente aussi la Radxa en 5V / 3.5W, ou utilisez une batterie 3S sur la prise DC 5.5x2.1mm).
-- **Configuration en 2 clics dans l'interface** :
-  1. Cliquez sur **`⚡ 1. Configurer l'interface usb0 (RNDIS)`** (attribue `192.168.1.10/24` au Steam Frame).
-  2. Choisissez votre **Canal 5.8 GHz** (par défaut **`Canal 161`**) et votre profil (**`1080P@60`**, **`1080P@90`** ou **`720P@120`**) puis cliquez sur **`🔧 2. Appliquer Canal 161 sur la Radxa Zero 3W (SSH)`**.
-
-### Option B : Via la sortie Mini-HDMI du VRX (`Mode Mini-HDMI -> Carte Capture USB-C UVC`)
-- **Câblage** : Branchez le câble **Mini-HDMI** fourni avec le VRX sur une petite clé d'acquisition **HDMI vers USB-C UVC** (ex: MS2130 USB 3.0 1080p60 / 720p120) connectée au Steam Frame, et alimentez le VRX en 3S (prise DC 5.5x2.1mm).
-- **Avantage** : **100 % Plug-and-Play** avec la carte MicroSD 32 Go préinstallée (`runcam_wifilink_sdcard.img` ou `RubyFPV`) sans aucune configuration réseau ! Sélectionnez simplement **`Mini-HDMI -> Carte Capture USB-C UVC (/dev/video0)`** dans le menu déroulant **`Mode Entrée USB`**.
+- **Récepteur Eachine Sphere Link VRX** : Carte **Radxa Zero 3W** (`OpenIPC` / `RubyFPV` avec adaptateur **RTL8812EU** 5.8 GHz, canal par défaut `161`, profils `720p60`, `1080p60`, `1080p90`, `720p120`), via **USB-C OTG RNDIS** (UDP `raw` NAL ou `rtp`, `H.264` / `H.265`) ou **Mini-HDMI + carte capture USB-C UVC**.
+- **Module RadioMaster Nomad (ExpressLRS Backpack)** : Envoi temps réel du suivi de tête (**Head-Tracking Pan / Tilt / Roll**) en **Wi-Fi UDP** (`MSPv2 0x0383`, `CRSF 0x16` ou `MAVLink v1 RC Override`).
 
 ---
 
-## Compilation et Lancement (PC Ubuntu/Debian ou SteamOS)
+## Architecture & Fonctionnalités (v0.2)
 
-### 1A. Installer les paquets requis sur votre PC actuel (Ubuntu / Debian)
+- **Acquisition Vidéo Résiliente (`src/video_usb.rs`)** : Superviseur GStreamer dédié avec reconnexion automatique (backoff exponentiel), gestion de perte de signal et mire de veille animée si le VRX est hors ligne.
+- **Rendu OpenXR + Vulkan (`src/vulkan_xr.rs`, `src/dome_projection.rs`)** :
+  - Support natif `XR_KHR_vulkan_enable2` avec 3 modes de projection VR : **Dôme 140°** (`Equirect2`), **Cylindre 140°** (`Cylinder`) et **Écran Plat** (`Quad`).
+  - Correction radiale en barillet temps réel (`k1`, `k2`, FOV) par table LUT 32-bit précalculée (`DomeWarpLut`).
+  - Bascule à chaud **Mode VR ON / OFF** et repli automatique en **Mode Bureau / Simulation** si aucun runtime OpenXR (Monado / SteamVR) n'est actif.
+- **Suivi de Tête RadioMaster Nomad (`src/nomad_elrs.rs`)** :
+  - **`msp`** (défaut) : `MSPv2 SET_PTR (0x0383)` avec CRC8 DVB-S2 sur `10.0.0.1:14550` (voir [docs/nomad_backpack_flash.md](docs/nomad_backpack_flash.md) pour le patch UDP Backpack).
+  - **`crsf`** : Trames `RC_CHANNELS_PACKED (0x16)` (11 bits `172..1811`).
+  - **`mavlink`** : `MAVLink v1 RC_CHANNELS_OVERRIDE` + `HEARTBEAT` (ex. `elrs_txbp.local:14555`).
+  - Fonction **Tare (Recentrer la tête)** à chaud depuis l'IHM.
+- **Télémétrie & OSD Vectoriel (`src/telemetry_osd.rs`)** :
+  - Récepteur UDP (`14551` par défaut) décodant **MAVLink v1/v2** et **CRSF** avec validation **CRC-16 / CRC-8 DVB-S2**.
+  - Incrustation OSD zéro-allocation (`StackStr`) : horizon artificiel, ruban de cap, radar gimbal Pan/Tilt, tension/courant batterie, LQ/RSSI, vitesse, altitude/VSI, mode de projection et indicateur `REC`.
+- **Enregistreur DVR Intégré (`src/dvr.rs`)** :
+  - Conteneurs **`mkv`** (Matroska résistant aux coupures) ou **`mp4`** fragmenté, sans écrasement de fichier existant.
+  - Mode **`copy`** (flux natif H.264/H.265 direct 0 % CPU en RNDIS) ou **`composited`** / **`osd`** (ré-encodage x264 avec OSD et correction optique incrustés).
+
+---
+
+## Interfaces Graphiques & Mode CLI
+
+1. **GPUI (`--gui-engine gpui`, par défaut)** (`src/gui_gpui.rs`) : Interface GPU-accélérée organisée en 4 onglets :
+   - **`📹 Cockpit`** : Retour vidéo plein écran + bandeau HUD flottant activable/désactivable.
+   - **`⚙️ Réglages`** : Configuration VRX/UVC, presets réseau Nomad, édition IP/Port, **Mock Manuel Pan/Tilt/Roll** (envoi unitaire ou continu 50 Hz), projection VR et DVR.
+   - **`📊 Télémétrie`** : Jauges CRSF Pan/Tilt/Roll et métriques de vol/lien radio.
+   - **`📜 Logs`** : Console filtrable (`Tous`, `Warn / Erreurs`, `Erreurs seules`) synchronisée sans verrou avec `steamframe_fpv.log`.
+2. **egui (`--gui-engine egui`)** (`src/gui.rs`) : Interface de contrôle classique complète (sliders optiques temps réel, simulation manuelle, sélecteurs UVC/RNDIS, journal diagnostic).
+3. **Mode Ligne de Commande (`--no-gui`)** : Exécution sans fenêtre graphique pour bancs de test ou usage embarqué.
+
+---
+
+## Deux modes de branchement USB (VRX Sphere Link)
+
+### Option A : Port USB-C OTG (`--usb-video-mode rndis`, défaut)
+- **Câblage** : Câble USB-C direct entre le port **USB OTG** de la Radxa Zero 3W et le Steam Frame.
+- **Configuration** :
+  1. Cliquez sur **`⚡ Lancer setup_usb_rndis.sh`** (ou `scripts/setup_usb_rndis.sh`) pour configurer `usb0` (`192.168.1.10/24`).
+  2. Choisissez votre **Canal 5.8 GHz** (`161` par défaut) et cliquez sur **`🔧 Config Canal par SSH`** pour configurer la Radxa (`192.168.1.1`).
+
+### Option B : Sortie Mini-HDMI (`--usb-video-mode uvc`)
+- **Câblage** : Mini-HDMI du VRX vers une clé d'acquisition **HDMI vers USB-C UVC** (`/dev/video0`), avec alimentation 3S du VRX.
+- **Avantage** : Plug-and-play sans configuration réseau.
+
+---
+
+## Installation, Compilation et Lancement
+
+### 1A. Dépendances sur Ubuntu / Debian
 ```bash
 sudo apt update && sudo apt install -y \
   build-essential pkg-config \
   libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-libav \
-  libxkbcommon-dev libwayland-dev libgl1-mesa-dev v4l-utils
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev v4l-utils
 ```
 
-### 1B. Installer les paquets requis sur le Steam Frame (SteamOS / Arch Linux)
+### 1B. Dépendances sur Steam Frame (SteamOS / Arch Linux)
 ```bash
 sudo steamos-readonly disable
 sudo pacman -Sy --needed base-devel pkgconf rust cargo \
   gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav v4l-utils \
-  openxr vulkan-icd-loader libxkbcommon wayland
+  openxr vulkan-icd-loader libxkbcommon libxkbcommon-x11 wayland
 ```
 
-### 2. Compiler le projet
+### 2. Compilation et Lancement
 ```bash
-cd /home/bleack/projects/steamframe_fpv
 cargo build --release
+./launch.sh
 ```
-
-### 3. Lancer le Centre de Contrôle Graphique
-```bash
-./target/release/steamframe-fpv
-```
+Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, compile en `--release` si le binaire est absent et transmet tous les arguments CLI à `./target/release/steamframe-fpv`.
 
 ---
 
-## Contrôles disponibles dans l'interface graphique
+## Options CLI principales (`./target/release/steamframe-fpv --help`)
 
-- **`📶 Télémétrie & OSD : OFF / ON`** : Active ou coupe à chaud la télémétrie UDP (`14551`) et l'incrustation OSD (désactivée par défaut).
-- **`Canal 5.8GHz (8812EU)`** : Préconfiguré sur le **Canal 161** (5805 MHz, défaut usine du Sphere Link), avec sélection rapide des canaux `149`, `153`, `157`, `165`, `36`, `40`, `44`, `48`.
-- **`Profil Résolution VRX`** : Bascule rapide entre `1080P @ 60 FPS` (défaut usine), `1080P @ 90 FPS` et `720P @ 120 FPS` (latence 40–50 ms).
-- **`🎯 Recentrer la tête (Tare)`** : Réinitialise le centre des servos Pan/Tilt/Roll envoyés en Wi-Fi au **RadioMaster Nomad**.
-- **`📋 Journal de Diagnostic & Erreurs`** : Affiche et enregistre dans `steamframe_fpv.log` toutes les actions et erreurs éventuelles (GStreamer, USB, Wi-Fi Nomad, OpenXR).
-- **`❌ Quitter l'application`** : Arrête proprement tous les threads et ferme l'application.
+| Option | Défaut | Description |
+| --- | --- | --- |
+| `--gui-engine` | `gpui` | Moteur IHM : `gpui` ou `egui` |
+| `--no-gui` | `false` | Lance uniquement le moteur sans IHM |
+| `--headless` | `false` | Désactive OpenXR (mode Bureau / test) |
+| `--usb-video-mode` | `rndis` | Acquisition vidéo : `rndis` ou `uvc` |
+| `--uvc-device` | `/dev/video0` | Périphérique V4L2 en mode `uvc` |
+| `--usb-bind-ip` / `--video-udp-port` | `0.0.0.0` / `5600` | IP et port UDP d'écoute vidéo |
+| `--codec` / `--stream-transport` | `h264` / `raw` | Codec (`h264`, `h265`) et transport (`raw`, `rtp`) |
+| `--video-width` / `--video-height` | `1280` / `720` | Résolution cible de la swapchain / aperçu |
+| `--projection-mode` | `dome` | Projection VR : `dome`, `cylinder`, `flat` |
+| `--camera-fov-deg` / `--lens-k1` / `--lens-k2` | `140.0` / `-0.14` / `0.03` | Paramètres optiques de dé-distorsion |
+| `--head-tracking-enabled` | `false` | Active l'envoi UDP vers le Nomad au démarrage |
+| `--ht-protocol` | `msp` | Protocole Head-Tracking : `msp`, `crsf`, `mavlink` |
+| `--nomad-ip` / `--nomad-port` | `10.0.0.1` / `14550` | Cible UDP du Backpack ExpressLRS |
+| `--telemetry-enabled` / `--telemetry-udp-port` | `false` / `14551` | Active l'OSD et écoute MAVLink / CRSF |
+| `--dvr-dir` / `--dvr-format` / `--dvr-mode` | `recordings` / `mkv` / `copy` | Dossier, conteneur (`mkv`, `mp4`) et mode (`copy`, `composited`) |
+| `--log-file` | `steamframe_fpv.log` | Fichier de journalisation persistant |
+
+---
+
+## Tests & Validation
+
+```bash
+# Tests unitaires (projection optique, protocoles Nomad, CRC télémétrie, pipeline GStreamer, DVR)
+cargo test
+
+# Banc de validation complet OpenXR + Vulkan + Head-Tracking (avec Monado simulé)
+./scripts/test_openxr_pipeline.sh
+./scripts/autonomous_openxr_test.sh
+```
