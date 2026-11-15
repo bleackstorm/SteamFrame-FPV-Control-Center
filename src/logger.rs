@@ -116,7 +116,9 @@ impl Log for GuiLogger {
                     "[{}] [{:<5}] ({}) {}",
                     entry.timestamp, entry.level, entry.target, entry.message
                 );
-                let _ = writer.flush();
+                if record.level() <= Level::Warn {
+                    let _ = writer.flush();
+                }
             }
         }
 
