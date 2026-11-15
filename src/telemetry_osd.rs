@@ -28,10 +28,12 @@ impl<const N: usize> StackStr<N> {
 impl<const N: usize> std::fmt::Write for StackStr<N> {
     #[inline]
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let bytes = s.as_bytes();
         let avail = N.saturating_sub(self.len);
-        let to_copy = bytes.len().min(avail);
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&bytes[..to_copy]);
+        let mut to_copy = s.len().min(avail);
+        while to_copy > 0 && !s.is_char_boundary(to_copy) {
+            to_copy -= 1;
+        }
+        self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
         self.len += to_copy;
         Ok(())
     }
@@ -81,6 +83,7 @@ impl Default for TelemetryState {
 pub struct TelemetryReceiver {
     state: Arc<Mutex<TelemetryState>>,
     stop_flag: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl TelemetryReceiver {
@@ -105,11 +108,11 @@ impl TelemetryReceiver {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
 
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("telemetry-udp-rx".into())
             .spawn(move || {
                 let mut buf = [0u8; 1024];
-                while !stop_clone.load(Ordering::Relaxed) {
+                while !stop_clone.load(Ordering::Acquire) {
                     if let Ok((len, _src)) = socket.recv_from(&mut buf) {
                         Self::parse_datagram(&buf[..len], &state_clone);
                     }
@@ -117,11 +120,26 @@ impl TelemetryReceiver {
                 log::info!("[Télémétrie OSD] Thread d'écoute UDP arrêté.");
             })?;
 
-        Ok(Self { state, stop_flag })
+        Ok(Self {
+            state,
+            stop_flag,
+            worker: Some(worker),
+        })
     }
 
     pub fn state(&self) -> Arc<Mutex<TelemetryState>> {
         Arc::clone(&self.state)
+    }
+
+    fn mavlink_crc_extra(msg_id: u32) -> Option<u8> {
+        match msg_id {
+            0 => Some(50),
+            1 => Some(124),
+            30 => Some(39),
+            74 => Some(20),
+            109 => Some(185),
+            _ => None,
+        }
     }
 
     pub fn parse_datagram(data: &[u8], state: &Arc<Mutex<TelemetryState>>) {
@@ -133,10 +151,22 @@ impl TelemetryReceiver {
                     let total_len = 6 + payload_len + 2;
                     if i + total_len <= data.len() {
                         let msg_id = data[i + 5] as u32;
-                        let payload = &data[i + 6..i + 6 + payload_len];
-                        Self::handle_mavlink_payload(msg_id, payload, state);
-                        i += total_len;
-                        continue;
+                        if let Some(extra) = Self::mavlink_crc_extra(msg_id) {
+                            let crc_calc = crate::nomad_elrs::NomadHeadTracker::mavlink_crc16(
+                                &data[i + 1..i + 6 + payload_len],
+                                extra,
+                            );
+                            let crc_pkt = u16::from_le_bytes([
+                                data[i + 6 + payload_len],
+                                data[i + 7 + payload_len],
+                            ]);
+                            if crc_calc == crc_pkt {
+                                let payload = &data[i + 6..i + 6 + payload_len];
+                                Self::handle_mavlink_payload(msg_id, payload, state);
+                                i += total_len;
+                                continue;
+                            }
+                        }
                     }
                 }
                 0xFD if i + 12 <= data.len() => {
@@ -148,20 +178,38 @@ impl TelemetryReceiver {
                         let msg_id = (data[i + 7] as u32)
                             | ((data[i + 8] as u32) << 8)
                             | ((data[i + 9] as u32) << 16);
-                        let payload = &data[i + 10..i + 10 + payload_len];
-                        Self::handle_mavlink_payload(msg_id, payload, state);
-                        i += total_len;
-                        continue;
+                        if let Some(extra) = Self::mavlink_crc_extra(msg_id) {
+                            let crc_calc = crate::nomad_elrs::NomadHeadTracker::mavlink_crc16(
+                                &data[i + 1..i + 10 + payload_len],
+                                extra,
+                            );
+                            let crc_pkt = u16::from_le_bytes([
+                                data[i + 10 + payload_len],
+                                data[i + 11 + payload_len],
+                            ]);
+                            if crc_calc == crc_pkt {
+                                let payload = &data[i + 10..i + 10 + payload_len];
+                                Self::handle_mavlink_payload(msg_id, payload, state);
+                                i += total_len;
+                                continue;
+                            }
+                        }
                     }
                 }
                 0xC8 | 0xEA | 0xEE if i + 4 <= data.len() => {
                     let frame_len = data[i + 1] as usize;
                     if frame_len >= 2 && frame_len <= 62 && i + 2 + frame_len <= data.len() {
-                        let frame_type = data[i + 2];
-                        let payload = &data[i + 3..i + 2 + frame_len - 1];
-                        Self::handle_crsf_payload(frame_type, payload, state);
-                        i += 2 + frame_len;
-                        continue;
+                        let crc_idx = i + 2 + frame_len - 1;
+                        let expected_crc = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(
+                            &data[i + 2..crc_idx],
+                        );
+                        if data[crc_idx] == expected_crc {
+                            let frame_type = data[i + 2];
+                            let payload = &data[i + 3..crc_idx];
+                            Self::handle_crsf_payload(frame_type, payload, state);
+                            i += 2 + frame_len;
+                            continue;
+                        }
                     }
                 }
                 _ => {}
@@ -247,7 +295,10 @@ impl TelemetryReceiver {
 
 impl Drop for TelemetryReceiver {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -665,5 +716,50 @@ impl OsdOverlay {
 
             _ => [0b00000; 7],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stack_str_utf8_boundary_truncation() {
+        let mut s = StackStr::<3>::new();
+        let _ = write!(s, "12°");
+        assert_eq!(s.as_str(), "12");
+
+        let mut s4 = StackStr::<4>::new();
+        let _ = write!(s4, "12°");
+        assert_eq!(s4.as_str(), "12°");
+    }
+
+    #[test]
+    fn test_parse_datagram_crsf_crc_validation() {
+        let state = Arc::new(Mutex::new(TelemetryState::default()));
+
+        // Trame CRSF Battery Sensor (0x08) : 16.8V (168 = 0x00A8), 12.5A (125 = 0x007D), remaining = 75%
+        let mut frame = [0u8; 12];
+        frame[0] = 0xC8;
+        frame[1] = 10; // type(1) + payload(8) + crc(1)
+        frame[2] = 0x08;
+        frame[3..5].copy_from_slice(&168u16.to_be_bytes());
+        frame[5..7].copy_from_slice(&125u16.to_be_bytes());
+        frame[10] = 75;
+        frame[11] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&frame[2..11]);
+
+        // Trame au CRC corrompu : doit être ignorée
+        let mut bad_frame = frame;
+        bad_frame[11] ^= 0xFF;
+        TelemetryReceiver::parse_datagram(&bad_frame, &state);
+        assert_eq!(state.lock().packets_received, 0);
+
+        // Trame valide : doit être acceptée et décodée
+        TelemetryReceiver::parse_datagram(&frame, &state);
+        let st = state.lock();
+        assert_eq!(st.packets_received, 1);
+        assert!((st.battery_voltage_v - 16.8).abs() < 0.01);
+        assert!((st.battery_current_a - 12.5).abs() < 0.01);
+        assert_eq!(st.battery_remaining_pct, 75);
     }
 }

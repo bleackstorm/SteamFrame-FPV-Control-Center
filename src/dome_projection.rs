@@ -30,13 +30,13 @@ impl ProjectionMode {
 /// Table de correspondance (LUT) précalculée pour corriger la distorsion en barillet
 /// de la lentille M12 140° de l'Eachine Sphere Link et la projeter sur le dôme VR.
 pub struct DomeWarpLut {
-    pub width: u32,
-    pub height: u32,
-    pub fov_deg: f32,
-    pub k1: f32,
-    pub k2: f32,
-    pub src_pixel_offsets: Vec<u32>,
-    pub enabled: bool,
+    width: u32,
+    height: u32,
+    fov_deg: f32,
+    k1: f32,
+    k2: f32,
+    src_pixel_offsets: Vec<u32>,
+    enabled: bool,
 }
 
 impl DomeWarpLut {
