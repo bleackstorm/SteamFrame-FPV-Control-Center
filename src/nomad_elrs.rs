@@ -79,6 +79,7 @@ pub struct NomadHeadTracker {
     max_roll_deg: f32,
     protocol: NomadProtocol,
     mav_seq: u8,
+    last_mav_heartbeat: Option<Instant>,
     packets_sent: u64,
     send_errors: u64,
     last_error_log: Option<Instant>,
@@ -102,24 +103,29 @@ impl NomadHeadTracker {
         })?;
         socket.set_nonblocking(true)?;
 
-        let host_port = format!("{}:{}", nomad_ip.trim(), nomad_port);
-        let addrs: Vec<SocketAddr> = host_port
-            .to_socket_addrs()
-            .map_err(|e| {
-                log::error!(
-                    "[Wi-Fi Nomad] Impossible de résoudre la cible ({}) : {}",
-                    host_port,
+        let trimmed_ip = nomad_ip.trim();
+        let host_port = format!("{}:{}", trimmed_ip, nomad_port);
+        let target = if let Ok(ip) = trimmed_ip.parse::<std::net::IpAddr>() {
+            SocketAddr::new(ip, nomad_port)
+        } else {
+            let addrs: Vec<SocketAddr> = host_port
+                .to_socket_addrs()
+                .map_err(|e| {
+                    log::error!(
+                        "[Wi-Fi Nomad] Impossible de résoudre la cible ({}) : {}",
+                        host_port,
+                        e
+                    );
                     e
-                );
-                e
-            })?
-            .collect();
-        let target = addrs
-            .iter()
-            .copied()
-            .find(|a| a.is_ipv4())
-            .or_else(|| addrs.into_iter().next())
-            .ok_or_else(|| anyhow!("Aucune adresse IP résolue pour {}", host_port))?;
+                })?
+                .collect();
+            addrs
+                .iter()
+                .copied()
+                .find(|a| a.is_ipv4())
+                .or_else(|| addrs.into_iter().next())
+                .ok_or_else(|| anyhow!("Aucune adresse IP résolue pour {}", host_port))?
+        };
 
         log::info!(
             "[Wi-Fi Nomad] Émetteur prêt vers {} ({}) (Protocole: {})",
@@ -137,6 +143,7 @@ impl NomadHeadTracker {
             max_roll_deg,
             protocol,
             mav_seq: 0,
+            last_mav_heartbeat: None,
             packets_sent: 0,
             send_errors: 0,
             last_error_log: None,
@@ -183,10 +190,14 @@ impl NomadHeadTracker {
                 self.socket.send_to(&packet, self.target)
             }
             NomadProtocol::Mavlink => {
-                if self.packets_sent == 0 {
+                if self
+                    .last_mav_heartbeat
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(1))
+                {
                     let hb = Self::encode_mavlink_heartbeat(self.mav_seq);
                     self.mav_seq = self.mav_seq.wrapping_add(1);
                     let _ = self.socket.send_to(&hb, self.target);
+                    self.last_mav_heartbeat = Some(Instant::now());
                 }
                 let packet = Self::encode_mavlink_rc_override(
                     pan_crsf,
