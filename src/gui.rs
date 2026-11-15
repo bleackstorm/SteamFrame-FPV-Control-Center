@@ -1,19 +1,24 @@
 use crate::config::AppConfig;
 use crate::dome_projection::ProjectionMode;
 use crate::dvr::{DvrContainer, DvrMode};
-use crate::engine::{FpvEngineController, LiveOpticalParams, SubsystemStatus};
+use crate::engine::{EngineControlHandle, FpvEngineController, LiveOpticalParams, RuntimeMonitor, SubsystemStatus};
 use crate::logger::{LogBuffer, LogFilter};
 use crate::nomad_elrs::{NomadHeadTracker, NomadProtocol};
 use eframe::egui::{self, Color32, RichText, TextureHandle, TextureOptions};
 use log::Level;
 use parking_lot::Mutex;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub struct SteamFrameGuiApp {
     cfg: AppConfig,
-    engine: FpvEngineController,
+    engine: Arc<Mutex<FpvEngineController>>,
+    controls: EngineControlHandle,
+    engine_monitor: Arc<Mutex<RuntimeMonitor>>,
+    is_restarting: Arc<AtomicBool>,
+    is_closing: Arc<AtomicBool>,
     log_buffer: Arc<Mutex<LogBuffer>>,
     log_filter: LogFilter,
     auto_scroll_logs: bool,
@@ -31,10 +36,16 @@ impl SteamFrameGuiApp {
 
         let mut engine = FpvEngineController::new(cfg.telemetry_enabled, cfg.head_tracking_enabled);
         engine.start(cfg.clone());
+        let controls = engine.control_handle();
+        let engine_monitor = Arc::clone(&engine.monitor);
 
         Self {
             cfg,
-            engine,
+            engine: Arc::new(Mutex::new(engine)),
+            controls,
+            engine_monitor,
+            is_restarting: Arc::new(AtomicBool::new(false)),
+            is_closing: Arc::new(AtomicBool::new(false)),
             log_buffer,
             log_filter: LogFilter::All,
             auto_scroll_logs: true,
@@ -43,8 +54,53 @@ impl SteamFrameGuiApp {
         }
     }
 
+    fn restart_engine_async(&self, reason: &'static str) {
+        if self.is_closing.load(Ordering::Acquire) {
+            return;
+        }
+        if self
+            .is_restarting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            log::warn!("[Moteur FPV] Redémarrage déjà en cours, requête ignorée.");
+            return;
+        }
+        let engine_clone = Arc::clone(&self.engine);
+        let cfg_clone = self.cfg.clone();
+        let is_restarting = Arc::clone(&self.is_restarting);
+        let is_closing = Arc::clone(&self.is_closing);
+        std::thread::spawn(move || {
+            {
+                let mut eng = engine_clone.lock();
+                if !is_closing.load(Ordering::Acquire) {
+                    log::info!("{}", reason);
+                    eng.start(cfg_clone);
+                }
+            }
+            is_restarting.store(false, Ordering::Release);
+        });
+    }
+
+    fn set_vr_enabled(&mut self, enabled: bool) {
+        let target_headless = !enabled;
+        if self.cfg.headless == target_headless {
+            return;
+        }
+        if self.is_restarting.load(Ordering::Acquire) {
+            log::warn!("[Moteur FPV] Bascule VR ignorée pendant un redémarrage en cours.");
+            return;
+        }
+        self.cfg.headless = target_headless;
+        if enabled {
+            self.restart_engine_async("[Action Utilisateur] Mode VR (OpenXR) réactivé, redémarrage du moteur FPV...");
+        } else {
+            self.restart_engine_async("[Action Utilisateur] Mode VR désactivé (Mode Bureau léger), redémarrage du moteur FPV...");
+        }
+    }
+
     pub fn sync_optical_params(&self) {
-        self.engine.update_optical_params(LiveOpticalParams {
+        self.controls.update_optical_params(LiveOpticalParams {
             projection_mode: ProjectionMode::from_str(&self.cfg.projection_mode),
             camera_fov_deg: self.cfg.camera_fov_deg,
             lens_k1: self.cfg.lens_k1,
@@ -55,7 +111,7 @@ impl SteamFrameGuiApp {
     }
 
     pub fn sync_dvr_config(&self) {
-        self.engine.update_dvr_config(
+        self.controls.update_dvr_config(
             self.cfg.dvr_dir.clone(),
             DvrContainer::from_str(&self.cfg.dvr_format),
             DvrMode::from_str(&self.cfg.dvr_mode),
@@ -210,7 +266,8 @@ impl SteamFrameGuiApp {
 impl eframe::App for SteamFrameGuiApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         log::info!("[eframe] Fermeture de la fenêtre principale, arrêt propre du moteur FPV...");
-        self.engine.stop();
+        self.is_closing.store(true, Ordering::Release);
+        self.engine.lock().stop();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -231,7 +288,7 @@ impl eframe::App for SteamFrameGuiApp {
             pose,
             telem,
         ) = {
-            let mon = self.engine.monitor.lock();
+            let mon = self.engine_monitor.lock();
             if mon.preview_frame_seq != self.last_displayed_frame_seq
                 && !mon.preview_rgba.is_empty()
                 && mon.preview_width > 0
@@ -277,7 +334,11 @@ impl eframe::App for SteamFrameGuiApp {
                     ui.heading(RichText::new("🥽 SteamFrame FPV Control Center").strong());
                     ui.separator();
 
-                    let is_running = self.engine.is_running();
+                    let is_running = self
+                        .engine
+                        .try_lock()
+                        .map(|e| e.is_running())
+                        .unwrap_or(true);
                     if is_running {
                         if ui
                             .button(
@@ -286,8 +347,7 @@ impl eframe::App for SteamFrameGuiApp {
                             )
                             .clicked()
                         {
-                            log::info!("[Action Utilisateur] Redémarrage des services avec la nouvelle configuration...");
-                            self.engine.start(self.cfg.clone());
+                            self.restart_engine_async("[Action Utilisateur] Redémarrage des services avec la nouvelle configuration...");
                         }
                         if ui
                             .button(
@@ -296,7 +356,10 @@ impl eframe::App for SteamFrameGuiApp {
                             )
                             .clicked()
                         {
-                            self.engine.stop();
+                            let engine_clone = Arc::clone(&self.engine);
+                            std::thread::spawn(move || {
+                                engine_clone.lock().stop();
+                            });
                         }
                     } else if ui
                         .button(
@@ -306,15 +369,31 @@ impl eframe::App for SteamFrameGuiApp {
                         )
                         .clicked()
                     {
-                        log::info!("[Action Utilisateur] Démarrage manuel des services...");
-                        self.engine.start(self.cfg.clone());
+                        self.restart_engine_async("[Action Utilisateur] Démarrage manuel des services...");
                     }
 
                     if ui.button("🎯 Recentrer la tête (Tare)").clicked() {
-                        self.engine.request_recenter();
+                        self.controls.request_recenter();
                     }
 
                     ui.separator();
+
+                    let vr_btn_label = if !self.cfg.headless {
+                        RichText::new("🥽 Mode VR : ON")
+                            .color(Color32::from_rgb(70, 245, 130))
+                            .strong()
+                    } else {
+                        RichText::new("🖥️ Mode VR : OFF")
+                            .color(Color32::from_rgb(180, 180, 190))
+                    };
+
+                    if ui
+                        .button(vr_btn_label)
+                        .on_hover_text("Activer ou désactiver le mode VR (OpenXR) pour alléger les tests en local")
+                        .clicked()
+                    {
+                        self.set_vr_enabled(self.cfg.headless);
+                    }
 
                     let ht_btn_label = if self.cfg.head_tracking_enabled {
                         RichText::new("🎯 Suivi Tête : ON")
@@ -331,7 +410,7 @@ impl eframe::App for SteamFrameGuiApp {
                         .clicked()
                     {
                         self.cfg.head_tracking_enabled = !self.cfg.head_tracking_enabled;
-                        self.engine.set_head_tracking_enabled(self.cfg.head_tracking_enabled);
+                        self.controls.set_head_tracking_enabled(self.cfg.head_tracking_enabled);
                     }
 
                     let telem_btn_label = if self.cfg.telemetry_enabled {
@@ -349,7 +428,7 @@ impl eframe::App for SteamFrameGuiApp {
                         .clicked()
                     {
                         self.cfg.telemetry_enabled = !self.cfg.telemetry_enabled;
-                        self.engine.set_telemetry_enabled(self.cfg.telemetry_enabled);
+                        self.controls.set_telemetry_enabled(self.cfg.telemetry_enabled);
                     }
 
                     ui.separator();
@@ -373,9 +452,9 @@ impl eframe::App for SteamFrameGuiApp {
                         .clicked()
                     {
                         if dvr_recording {
-                            self.engine.stop_dvr();
+                            self.controls.stop_dvr();
                         } else {
-                            self.engine.start_dvr();
+                            self.controls.start_dvr();
                         }
                     }
 
@@ -389,7 +468,8 @@ impl eframe::App for SteamFrameGuiApp {
                             .clicked()
                         {
                             log::info!("[Action Utilisateur] Fermeture de l'application demandée.");
-                            self.engine.stop();
+                            self.is_closing.store(true, Ordering::Release);
+                            self.engine.lock().stop();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     });
@@ -731,7 +811,7 @@ impl eframe::App for SteamFrameGuiApp {
                             };
                             if ui.button(btn_text).clicked() {
                                 self.cfg.head_tracking_enabled = !self.cfg.head_tracking_enabled;
-                                self.engine.set_head_tracking_enabled(self.cfg.head_tracking_enabled);
+                                self.controls.set_head_tracking_enabled(self.cfg.head_tracking_enabled);
                             }
                         });
                         ui.add_space(4.0);
@@ -811,6 +891,21 @@ impl eframe::App for SteamFrameGuiApp {
                     .default_open(true)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.label(RichText::new("Affichage VR (OpenXR) :").strong());
+                            let vr_text = if !self.cfg.headless {
+                                RichText::new("🥽 Activé (Casque VR)")
+                                    .color(Color32::from_rgb(80, 240, 120))
+                                    .strong()
+                            } else {
+                                RichText::new("🖥️ Désactivé (Mode Bureau léger)")
+                                    .color(Color32::from_rgb(170, 170, 180))
+                            };
+                            if ui.button(vr_text).clicked() {
+                                self.set_vr_enabled(self.cfg.headless);
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
                             ui.label(RichText::new("Télémétrie & OSD :").strong());
                             let btn_text = if self.cfg.telemetry_enabled {
                                 RichText::new("🟢 ON (Activée)")
@@ -822,7 +917,7 @@ impl eframe::App for SteamFrameGuiApp {
                             };
                             if ui.button(btn_text).clicked() {
                                 self.cfg.telemetry_enabled = !self.cfg.telemetry_enabled;
-                                self.engine.set_telemetry_enabled(self.cfg.telemetry_enabled);
+                                self.controls.set_telemetry_enabled(self.cfg.telemetry_enabled);
                             }
                         });
 
@@ -912,7 +1007,7 @@ impl eframe::App for SteamFrameGuiApp {
                             .button(RichText::new("✔ Appliquer les changements").strong())
                             .clicked()
                         {
-                            self.engine.start(self.cfg.clone());
+                            self.restart_engine_async("[Réglages] Application et redémarrage asynchrone du moteur FPV...");
                         }
                     });
 
@@ -1012,7 +1107,7 @@ impl eframe::App for SteamFrameGuiApp {
                                 )
                                 .clicked()
                             {
-                                self.engine.stop_dvr();
+                                self.controls.stop_dvr();
                             }
                         } else {
                             if ui
@@ -1023,7 +1118,7 @@ impl eframe::App for SteamFrameGuiApp {
                                 )
                                 .clicked()
                             {
-                                self.engine.start_dvr();
+                                self.controls.start_dvr();
                             }
                         }
                     });
@@ -1093,7 +1188,7 @@ impl eframe::App for SteamFrameGuiApp {
                         }
 
                         ui.collapsing("🕹 Simuler les mouvements de tête (Test Bureau)", |ui| {
-                            let mut mon = self.engine.monitor.lock();
+                            let mut mon = self.engine_monitor.lock();
                             ui.add(
                                 egui::Slider::new(
                                     &mut mon.manual_pan_deg,

@@ -294,6 +294,9 @@ impl FpvEngineController {
             SubsystemStatus::Disabled
         };
         mon.video_fps = 0.0;
+        mon.dvr_recording = false;
+        mon.dvr_elapsed_secs = 0;
+        mon.dvr_status = SubsystemStatus::Stopped;
     }
 
     pub fn start(&mut self, cfg: AppConfig) {
@@ -322,7 +325,11 @@ impl FpvEngineController {
         {
             let mut mon = self.monitor.lock();
             mon.usb_video_status = SubsystemStatus::Starting;
-            mon.openxr_status = SubsystemStatus::Starting;
+            mon.openxr_status = if cfg.headless {
+                SubsystemStatus::Disabled
+            } else {
+                SubsystemStatus::Starting
+            };
             mon.nomad_wifi_status = if cfg.head_tracking_enabled {
                 SubsystemStatus::Starting
             } else {
@@ -371,22 +378,53 @@ impl Drop for FpvEngineController {
     }
 }
 
+struct RetrySlot<T> {
+    inner: Option<T>,
+    last_fail: Option<Instant>,
+}
+
+impl<T> RetrySlot<T> {
+    const RETRY_COOLDOWN: Duration = Duration::from_secs(3);
+
+    fn new() -> Self {
+        Self {
+            inner: None,
+            last_fail: None,
+        }
+    }
+
+    fn should_retry(&self) -> bool {
+        self.last_fail
+            .map_or(true, |t| t.elapsed() >= Self::RETRY_COOLDOWN)
+    }
+
+    fn clear(&mut self) {
+        self.inner = None;
+        self.last_fail = None;
+    }
+}
+
 fn sync_telemetry_receiver(
     cfg: &AppConfig,
     telem_enabled: bool,
-    telem_rx_opt: &mut Option<TelemetryReceiver>,
+    telem_slot: &mut RetrySlot<TelemetryReceiver>,
     monitor: &Arc<Mutex<RuntimeMonitor>>,
 ) {
-    if telem_enabled && telem_rx_opt.is_none() {
+    if telem_enabled && telem_slot.inner.is_none() {
+        if !telem_slot.should_retry() {
+            return;
+        }
         match TelemetryReceiver::start(&cfg.usb_bind_ip, cfg.telemetry_udp_port) {
             Ok(rx) => {
                 monitor.lock().telemetry_status = SubsystemStatus::Running(format!(
                     "ON - UDP {}:{}",
                     cfg.usb_bind_ip, cfg.telemetry_udp_port
                 ));
-                *telem_rx_opt = Some(rx);
+                telem_slot.inner = Some(rx);
+                telem_slot.last_fail = None;
             }
             Err(e) => {
+                telem_slot.last_fail = Some(Instant::now());
                 log::error!(
                     "[Télémétrie OSD] Échec d'activation sur le port {} : {}",
                     cfg.telemetry_udp_port,
@@ -395,8 +433,8 @@ fn sync_telemetry_receiver(
                 monitor.lock().telemetry_status = SubsystemStatus::Error(format!("{}", e));
             }
         }
-    } else if !telem_enabled && telem_rx_opt.is_some() {
-        *telem_rx_opt = None;
+    } else if !telem_enabled && (telem_slot.inner.is_some() || telem_slot.last_fail.is_some()) {
+        telem_slot.clear();
         monitor.lock().telemetry_status = SubsystemStatus::Disabled;
     }
 }
@@ -404,10 +442,13 @@ fn sync_telemetry_receiver(
 fn sync_head_tracker(
     cfg: &AppConfig,
     ht_enabled: bool,
-    head_tracker_opt: &mut Option<NomadHeadTracker>,
+    ht_slot: &mut RetrySlot<NomadHeadTracker>,
     monitor: &Arc<Mutex<RuntimeMonitor>>,
 ) {
-    if ht_enabled && head_tracker_opt.is_none() {
+    if ht_enabled && ht_slot.inner.is_none() {
+        if !ht_slot.should_retry() {
+            return;
+        }
         let protocol = NomadProtocol::from_str(&cfg.ht_protocol);
         match NomadHeadTracker::new(
             &cfg.nomad_ip,
@@ -424,15 +465,17 @@ fn sync_head_tracker(
                     cfg.nomad_port,
                     protocol.label()
                 ));
-                *head_tracker_opt = Some(ht);
+                ht_slot.inner = Some(ht);
+                ht_slot.last_fail = None;
             }
             Err(e) => {
+                ht_slot.last_fail = Some(Instant::now());
                 log::error!("[Wi-Fi Nomad] Erreur initialisation RadioMaster Nomad : {}", e);
                 monitor.lock().nomad_wifi_status = SubsystemStatus::Error(format!("{}", e));
             }
         }
-    } else if !ht_enabled && head_tracker_opt.is_some() {
-        *head_tracker_opt = None;
+    } else if !ht_enabled && (ht_slot.inner.is_some() || ht_slot.last_fail.is_some()) {
+        ht_slot.clear();
         monitor.lock().nomad_wifi_status = SubsystemStatus::Disabled;
     }
 }
@@ -593,7 +636,7 @@ fn run_engine_worker(
     };
 
     // 2. Démarrage optionnel Télémétrie OSD
-    let mut telem_rx_opt: Option<TelemetryReceiver> = None;
+    let mut telem_rx_opt = RetrySlot::new();
     sync_telemetry_receiver(
         &cfg,
         telem_enabled_flag.load(Ordering::Relaxed),
@@ -602,7 +645,7 @@ fn run_engine_worker(
     );
 
     // 3. Démarrage optionnel Émetteur Wi-Fi RadioMaster Nomad (Head-Tracking)
-    let mut head_tracker_opt: Option<NomadHeadTracker> = None;
+    let mut head_tracker_opt = RetrySlot::new();
     sync_head_tracker(
         &cfg,
         ht_enabled_flag.load(Ordering::Relaxed),
@@ -610,42 +653,53 @@ fn run_engine_worker(
         &monitor,
     );
 
-    // 4. Tentative d'initialisation OpenXR sur le Steam Frame
-    let xr_res = try_run_openxr_session(
-        &cfg,
-        &monitor,
-        &optical_params,
-        &dvr_cmd,
-        &dvr_cfg,
-        &mut active_dvr,
-        &stop_flag,
-        &recenter_flag,
-        &telem_enabled_flag,
-        &ht_enabled_flag,
-        video_rx_opt.as_ref(),
-        &mut telem_rx_opt,
-        &mut head_tracker_opt,
-    );
+    // 4. Tentative d'initialisation OpenXR sur le Steam Frame (sauf si mode VR désactivé / headless)
+    let fallback_needed = if cfg.headless {
+        log::info!("[OpenXR] Mode VR désactivé (Mode Bureau léger actif).");
+        monitor.lock().openxr_status = SubsystemStatus::Disabled;
+        true
+    } else {
+        let xr_res = try_run_openxr_session(
+            &cfg,
+            &monitor,
+            &optical_params,
+            &dvr_cmd,
+            &dvr_cfg,
+            &mut active_dvr,
+            &stop_flag,
+            &recenter_flag,
+            &telem_enabled_flag,
+            &ht_enabled_flag,
+            video_rx_opt.as_ref(),
+            &mut telem_rx_opt,
+            &mut head_tracker_opt,
+        );
 
-    if !stop_flag.load(Ordering::Acquire) {
-        match xr_res {
-            Err(xr_err) => {
-                log::warn!(
-                    "[OpenXR] Session VR indisponible ({}). Bascule automatique en mode Monitoring Bureau / Simulation.",
-                    xr_err
-                );
-                monitor.lock().openxr_status =
-                    SubsystemStatus::Warning(format!("Mode Bureau (OpenXR inactif : {})", xr_err));
+        if !stop_flag.load(Ordering::Acquire) {
+            match xr_res {
+                Err(xr_err) => {
+                    log::warn!(
+                        "[OpenXR] Session VR indisponible ({}). Bascule automatique en mode Monitoring Bureau / Simulation.",
+                        xr_err
+                    );
+                    monitor.lock().openxr_status =
+                        SubsystemStatus::Warning(format!("Mode Bureau (OpenXR inactif : {})", xr_err));
+                }
+                Ok(()) => {
+                    log::warn!(
+                        "[OpenXR] Session VR terminée par le runtime. Bascule automatique en mode Monitoring Bureau / Simulation."
+                    );
+                    monitor.lock().openxr_status =
+                        SubsystemStatus::Warning("Mode Bureau (Session OpenXR terminée)".to_string());
+                }
             }
-            Ok(()) => {
-                log::warn!(
-                    "[OpenXR] Session VR terminée par le runtime. Bascule automatique en mode Monitoring Bureau / Simulation."
-                );
-                monitor.lock().openxr_status =
-                    SubsystemStatus::Warning("Mode Bureau (Session OpenXR terminée)".to_string());
-            }
+            true
+        } else {
+            false
         }
+    };
 
+    if fallback_needed && !stop_flag.load(Ordering::Acquire) {
         run_desktop_fallback_loop(
             &cfg,
             &monitor,
@@ -686,8 +740,8 @@ fn try_run_openxr_session(
     telem_enabled_flag: &Arc<AtomicBool>,
     ht_enabled_flag: &Arc<AtomicBool>,
     video_rx_opt: Option<&UsbVideoReceiver>,
-    telem_rx_opt: &mut Option<TelemetryReceiver>,
-    head_tracker_opt: &mut Option<NomadHeadTracker>,
+    telem_rx_opt: &mut RetrySlot<TelemetryReceiver>,
+    head_tracker_opt: &mut RetrySlot<NomadHeadTracker>,
 ) -> Result<()> {
     let entry = unsafe {
         xr::Entry::load().context("libopenxr_loader.so introuvable sur ce système (normal sur PC sans SteamVR)")?
@@ -946,7 +1000,7 @@ fn try_run_openxr_session(
             let q = location.pose.orientation;
             let quat = Quat::from_xyzw(q.x, q.y, q.z, q.w);
 
-            if let Some(ref mut ht) = head_tracker_opt {
+            if let Some(ref mut ht) = head_tracker_opt.inner {
                 if first_pose || recenter_flag.swap(false, Ordering::Relaxed) {
                     ht.recenter(quat);
                     first_pose = false;
@@ -1011,6 +1065,7 @@ fn try_run_openxr_session(
         }
 
         let telem_snapshot = telem_rx_opt
+            .inner
             .as_ref()
             .map(|t| t.state().lock().clone())
             .unwrap_or_default();
@@ -1180,8 +1235,8 @@ fn run_desktop_fallback_loop(
     telem_enabled_flag: &Arc<AtomicBool>,
     ht_enabled_flag: &Arc<AtomicBool>,
     video_rx_opt: Option<&UsbVideoReceiver>,
-    telem_rx_opt: &mut Option<TelemetryReceiver>,
-    head_tracker_opt: &mut Option<NomadHeadTracker>,
+    telem_rx_opt: &mut RetrySlot<TelemetryReceiver>,
+    head_tracker_opt: &mut RetrySlot<NomadHeadTracker>,
 ) {
     let mut dome_lut = DomeWarpLut::new(
         cfg.video_width,
@@ -1238,7 +1293,7 @@ fn run_desktop_fallback_loop(
                 mon.manual_pan_deg = 0.0;
                 mon.manual_tilt_deg = 0.0;
                 mon.manual_roll_deg = 0.0;
-                if let Some(ref mut ht) = head_tracker_opt {
+                if let Some(ref mut ht) = head_tracker_opt.inner {
                     ht.recenter(Quat::IDENTITY);
                 }
             }
@@ -1246,7 +1301,7 @@ fn run_desktop_fallback_loop(
         };
 
         let mut current_pose = HeadPoseSample::default();
-        if let Some(ref mut ht) = head_tracker_opt {
+        if let Some(ref mut ht) = head_tracker_opt.inner {
             let sim_quat = Quat::from_euler(
                 EulerRot::YXZ,
                 (-manual_pan).to_radians(),
@@ -1299,6 +1354,7 @@ fn run_desktop_fallback_loop(
         }
 
         let telem_snapshot = telem_rx_opt
+            .inner
             .as_ref()
             .map(|t| t.state().lock().clone())
             .unwrap_or_default();
