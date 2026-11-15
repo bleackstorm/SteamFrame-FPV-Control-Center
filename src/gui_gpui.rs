@@ -616,7 +616,7 @@ impl SteamFrameGpuiApp {
                             .text_base()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(COLOR_CYAN))
-                            .child("🥽 SteamFrame FPV"),
+                            .child(concat!("🥽 SteamFrame FPV v", env!("CARGO_PKG_VERSION"))),
                     )
                     .child(self.render_status_badge("VRX", &self.usb_status))
                     .child(self.render_status_badge("VR", &self.xr_status))
