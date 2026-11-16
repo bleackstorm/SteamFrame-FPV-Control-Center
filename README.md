@@ -52,7 +52,7 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
   4. **RP2350 (`g29_crsf`)** reliée à la Radxa par UART (`GP4/GP5` à `460 800 bauds`) ou USB.
 - **Configuration** :
   1. Cliquez sur **`⚡ Lancer setup_usb_rndis.sh`** (ou `scripts/setup_usb_rndis.sh`) pour configurer `usb0` (`192.168.1.10/24`).
-  2. Déployez le relais Tout-en-un sur la Radxa (`./scripts/setup_radxa_g29_bridge.sh`) pour relayer `g29_crsf` et la télémétrie sur `192.168.1.1:14552`.
+  2. Déployez le relais Tout-en-un sur la Radxa (`./scripts/setup_radxa_g29_bridge.sh`) pour relayer `g29_crsf` et la télémétrie sur `192.168.1.1:14552` *(voir le [guide complet de câblage et de test sur PC](docs/unified_wired_setup_and_test.md))*.
   3. Choisissez votre **Canal 5.8 GHz** (`161` par défaut) et cliquez sur **`🔧 Config Canal par SSH`** pour configurer la Radxa (`192.168.1.1`).
 
 ### Option B : Sortie Mini-HDMI (`--usb-video-mode uvc`)
