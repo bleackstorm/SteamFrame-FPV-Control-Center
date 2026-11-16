@@ -44,6 +44,34 @@ Firmware dual-core pour **Waveshare RP2350-USB-A** transformant un volant **Logi
 
 ---
 
+## Mapping Complet des Touches du Logitech G29
+
+### 1. Conduite, Radio CRSF & Retour de Force (RP2350)
+| Touche / Axe G29 | Action | Canal / Effet |
+| :--- | :--- | :--- |
+| **Volant** | Direction | `CH1` (plage `40..900°`, expo configurable) |
+| **Pédale Accélérateur** | Gaz progressifs selon rapport (`R`, `1`, `2`, `3`) | `CH2` |
+| **Pédale Frein** | Frein | `CH3` |
+| **Pédale Embrayage** | Embrayage | `CH4` |
+| **`R2`** | Bascule **Armé / Désarmé** *(au point mort `N`, gaz relâchés)* | `CH5` (`AUX1`) |
+| **Palette droite (`R1`) / gauche (`L1`)** | Monter / rétrograder un rapport (`R ⇄ N ⇄ 1 ⇄ 2 ⇄ 3`) | Boîte séquentielle + LEDs |
+| **Molette rouge (`CW` / `CCW`)** | Dureté du ressort de centrage FFB (`0..255`) | Retour de force |
+| **Boutons `+` / `-`** | Intensité des vibrations haptiques (`0..100 %`, `0` = coupé) | Haptique volant |
+| **Bouton central `Enter`** *(appui 2 s désarmé)* | Sauvegarde des réglages en mémoire Flash (EEPROM) | Persistance |
+
+### 2. Commandes Cockpit SteamFrame FPV (`$G29_EVT` via Radxa / USB)
+| Touche G29 | Action dans `steamframe-fpv` | Toast OSD |
+| :--- | :--- | :--- |
+| **`Croix (✕)`**, **`PS`** ou **`R3`** | **Tare Head-Tracking** (recentre la vue et la nacelle) | `TARE HT OK` |
+| **`Rond (○)`** ou **`Share`** | **Enregistrement DVR** (Démarrer / Arrêter) | `DVR REC` / `DVR STOP` |
+| **`Triangle (△)`** | **Incrustation OSD** (Afficher / Masquer) | `OSD ON` / `OSD OFF` |
+| **`Carré (□)`** | **Mode de projection VR** (`Dome140` ➔ `Cylinder140` ➔ `FlatQuad`) | `PROJ: ...` |
+| **`D-Pad` Haut / Bas** | **Trim Tilt** caméra (`+1°` / `-1°`) | `TILT +1` / `TILT -1` |
+| **`D-Pad` Gauche / Droite** | **Trim Pan** caméra (`-1°` / `+1°`) | `PAN -1` / `PAN +1` |
+| **`Options`**, **`L3`** | Réservés (libres pour extensions futures) | — |
+
+---
+
 ## Commandes Série (`Serial` & `Serial2`)
 
 | Commande | Description |
