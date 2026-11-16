@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::dome_projection::{DomeWarpLut, ProjectionMode};
 use crate::dvr::{DvrContainer, DvrMode, DvrRecorder};
+use crate::g29_bridge::{G29BridgeReceiver, G29State};
 use crate::nomad_elrs::{HeadPoseSample, NomadHeadTracker, NomadProtocol};
 use crate::telemetry_osd::{OsdOverlay, TelemetryReceiver, TelemetryState};
 use crate::video_usb::{UsbVideoReceiver, VideoLinkState};
@@ -46,6 +47,7 @@ pub struct RuntimeMonitor {
     pub openxr_status: SubsystemStatus,
     pub nomad_wifi_status: SubsystemStatus,
     pub telemetry_status: SubsystemStatus,
+    pub g29_status: SubsystemStatus,
     pub dvr_status: SubsystemStatus,
     pub dvr_recording: bool,
     pub dvr_elapsed_secs: u64,
@@ -57,6 +59,7 @@ pub struct RuntimeMonitor {
     pub video_frames_total: u64,
     pub latest_head_pose: HeadPoseSample,
     pub latest_telemetry: TelemetryState,
+    pub latest_g29: G29State,
     pub preview_rgba: Vec<u8>,
     pub preview_width: u32,
     pub preview_height: u32,
@@ -73,6 +76,7 @@ impl Default for RuntimeMonitor {
             openxr_status: SubsystemStatus::Stopped,
             nomad_wifi_status: SubsystemStatus::Stopped,
             telemetry_status: SubsystemStatus::Disabled,
+            g29_status: SubsystemStatus::Disabled,
             dvr_status: SubsystemStatus::Stopped,
             dvr_recording: false,
             dvr_elapsed_secs: 0,
@@ -84,6 +88,7 @@ impl Default for RuntimeMonitor {
             video_frames_total: 0,
             latest_head_pose: HeadPoseSample::default(),
             latest_telemetry: TelemetryState::default(),
+            latest_g29: G29State::default(),
             preview_rgba: Vec::new(),
             preview_width: 0,
             preview_height: 0,
@@ -106,10 +111,13 @@ pub struct EngineControlHandle {
     optical_params: Arc<Mutex<LiveOpticalParams>>,
     dvr_toggle_cmd: Arc<Mutex<Option<bool>>>,
     dvr_config: Arc<Mutex<DvrConfig>>,
+    dvr_recording_flag: Arc<AtomicBool>,
+    head_trim_deg: Arc<Mutex<(f32, f32)>>,
 }
 
 impl EngineControlHandle {
     pub fn request_recenter(&self) {
+        *self.head_trim_deg.lock() = (0.0, 0.0);
         self.recenter_flag.store(true, Ordering::Release);
     }
 
@@ -121,6 +129,16 @@ impl EngineControlHandle {
                 if enabled { "ON (Activé)" } else { "OFF (Désactivé)" }
             );
         }
+    }
+
+    pub fn toggle_telemetry(&self) -> bool {
+        let prev = self.telemetry_enabled_flag.fetch_xor(true, Ordering::AcqRel);
+        let now_on = !prev;
+        log::info!(
+            "[Action Volant] Télémétrie & OSD basculés sur : {}",
+            if now_on { "ON" } else { "OFF" }
+        );
+        now_on
     }
 
     pub fn set_head_tracking_enabled(&self, enabled: bool) {
@@ -137,6 +155,24 @@ impl EngineControlHandle {
         *self.optical_params.lock() = opt;
     }
 
+    pub fn cycle_projection_mode(&self) -> &'static str {
+        let mut opt = self.optical_params.lock();
+        opt.projection_mode = match opt.projection_mode {
+            ProjectionMode::Dome140 => ProjectionMode::Cylinder140,
+            ProjectionMode::Cylinder140 => ProjectionMode::FlatQuad,
+            ProjectionMode::FlatQuad => ProjectionMode::Dome140,
+        };
+        let lbl = opt.projection_mode.label();
+        log::info!("[Action Volant] Mode de projection VR : {}", lbl);
+        lbl
+    }
+
+    pub fn adjust_head_trim(&self, delta_pan_deg: f32, delta_tilt_deg: f32) {
+        let mut trim = self.head_trim_deg.lock();
+        trim.0 = (trim.0 + delta_pan_deg).clamp(-30.0, 30.0);
+        trim.1 = (trim.1 + delta_tilt_deg).clamp(-30.0, 30.0);
+    }
+
     pub fn update_dvr_config(&self, dir: String, container: DvrContainer, mode: DvrMode) {
         *self.dvr_config.lock() = DvrConfig { dir, container, mode };
     }
@@ -148,6 +184,13 @@ impl EngineControlHandle {
     pub fn stop_dvr(&self) {
         *self.dvr_toggle_cmd.lock() = Some(false);
     }
+
+    pub fn toggle_dvr(&self) -> bool {
+        let is_rec = self.dvr_recording_flag.load(Ordering::Acquire);
+        let next = !is_rec;
+        *self.dvr_toggle_cmd.lock() = Some(next);
+        next
+    }
 }
 
 pub struct FpvEngineController {
@@ -155,6 +198,8 @@ pub struct FpvEngineController {
     optical_params: Arc<Mutex<LiveOpticalParams>>,
     dvr_toggle_cmd: Arc<Mutex<Option<bool>>>,
     dvr_config: Arc<Mutex<DvrConfig>>,
+    dvr_recording_flag: Arc<AtomicBool>,
+    head_trim_deg: Arc<Mutex<(f32, f32)>>,
     stop_flag: Arc<AtomicBool>,
     recenter_flag: Arc<AtomicBool>,
     telemetry_enabled_flag: Arc<AtomicBool>,
@@ -183,6 +228,8 @@ impl FpvEngineController {
             optical_params: Arc::new(Mutex::new(opt)),
             dvr_toggle_cmd: Arc::new(Mutex::new(None)),
             dvr_config: Arc::new(Mutex::new(dvr_cfg)),
+            dvr_recording_flag: Arc::new(AtomicBool::new(false)),
+            head_trim_deg: Arc::new(Mutex::new((0.0, 0.0))),
             stop_flag: Arc::new(AtomicBool::new(false)),
             recenter_flag: Arc::new(AtomicBool::new(false)),
             telemetry_enabled_flag: Arc::new(AtomicBool::new(initial_telemetry_enabled)),
@@ -199,6 +246,8 @@ impl FpvEngineController {
             optical_params: Arc::clone(&self.optical_params),
             dvr_toggle_cmd: Arc::clone(&self.dvr_toggle_cmd),
             dvr_config: Arc::clone(&self.dvr_config),
+            dvr_recording_flag: Arc::clone(&self.dvr_recording_flag),
+            head_trim_deg: Arc::clone(&self.head_trim_deg),
         }
     }
 
@@ -284,12 +333,20 @@ impl FpvEngineController {
             } else {
                 SubsystemStatus::Disabled
             };
+            mon.g29_status = if cfg.g29_enabled {
+                SubsystemStatus::Starting
+            } else {
+                SubsystemStatus::Disabled
+            };
         }
 
+        let control_for_g29 = self.control_handle();
         let monitor_clone = Arc::clone(&self.monitor);
         let optical_clone = Arc::clone(&self.optical_params);
         let dvr_cmd_clone = Arc::clone(&self.dvr_toggle_cmd);
         let dvr_cfg_clone = Arc::clone(&self.dvr_config);
+        let dvr_rec_flag_clone = Arc::clone(&self.dvr_recording_flag);
+        let head_trim_clone = Arc::clone(&self.head_trim_deg);
         let stop_clone = Arc::clone(&self.stop_flag);
         let recenter_clone = Arc::clone(&self.recenter_flag);
         let telem_flag_clone = Arc::clone(&self.telemetry_enabled_flag);
@@ -304,6 +361,9 @@ impl FpvEngineController {
                     optical_clone,
                     dvr_cmd_clone,
                     dvr_cfg_clone,
+                    dvr_rec_flag_clone,
+                    head_trim_clone,
+                    control_for_g29,
                     stop_clone,
                     recenter_clone,
                     telem_flag_clone,
@@ -538,12 +598,46 @@ fn handle_dvr_lifecycle(
     }
 }
 
+fn sync_g29_status(
+    cfg: &AppConfig,
+    g29_rx_opt: Option<&G29BridgeReceiver>,
+    monitor: &Arc<Mutex<RuntimeMonitor>>,
+) -> G29State {
+    if !cfg.g29_enabled {
+        return G29State::default();
+    }
+    let Some(rx) = g29_rx_opt else {
+        return G29State::default();
+    };
+    let st = rx.state().lock().clone();
+    let status = if st.is_live() {
+        SubsystemStatus::Running(format!(
+            "Hub :{} ({}, {})",
+            cfg.g29_udp_port,
+            st.gear_label(),
+            if st.armed { "ARMED" } else { "SAFE" }
+        ))
+    } else if st.packets_received > 0 {
+        SubsystemStatus::Warning(format!("Signal G29 perdu (UDP :{})", cfg.g29_udp_port))
+    } else {
+        SubsystemStatus::Warning(format!("En attente G29 (UDP :{})", cfg.g29_udp_port))
+    };
+    let mut mon = monitor.lock();
+    mon.g29_status = status;
+    mon.latest_g29 = st.clone();
+    st
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_engine_worker(
     cfg: AppConfig,
     monitor: Arc<Mutex<RuntimeMonitor>>,
     optical_params: Arc<Mutex<LiveOpticalParams>>,
     dvr_cmd: Arc<Mutex<Option<bool>>>,
     dvr_cfg: Arc<Mutex<DvrConfig>>,
+    dvr_rec_flag: Arc<AtomicBool>,
+    head_trim_deg: Arc<Mutex<(f32, f32)>>,
+    control_for_g29: EngineControlHandle,
     stop_flag: Arc<AtomicBool>,
     recenter_flag: Arc<AtomicBool>,
     telem_enabled_flag: Arc<AtomicBool>,
@@ -579,7 +673,8 @@ fn run_engine_worker(
         }
     };
 
-    // 2. Démarrage optionnel Télémétrie OSD
+    // 2. Démarrage optionnel Télémétrie OSD (partagée avec le pont unifié G29/CRSF)
+    let shared_telem_state = Arc::new(Mutex::new(TelemetryState::default()));
     let mut telem_rx_opt = RetrySlot::new();
     sync_telemetry_receiver(
         &cfg,
@@ -588,7 +683,7 @@ fn run_engine_worker(
         &monitor,
     );
 
-    // 3. Démarrage optionnel Émetteur Wi-Fi RadioMaster Nomad (Head-Tracking)
+    // 3. Démarrage optionnel Émetteur Head-Tracking (G29 Hub / RadioMaster Nomad)
     let mut head_tracker_opt = RetrySlot::new();
     sync_head_tracker(
         &cfg,
@@ -596,6 +691,29 @@ fn run_engine_worker(
         &mut head_tracker_opt,
         &monitor,
     );
+
+    // 3b. Démarrage optionnel Passerelle Unifiée UDP G29 + Télémétrie CRSF
+    let g29_rx_opt = if cfg.g29_enabled {
+        match G29BridgeReceiver::start(
+            &cfg.usb_bind_ip,
+            cfg.g29_udp_port,
+            control_for_g29,
+            Some(Arc::clone(&shared_telem_state)),
+        ) {
+            Ok(rx) => {
+                sync_g29_status(&cfg, Some(&rx), &monitor);
+                Some(rx)
+            }
+            Err(e) => {
+                log::error!("[G29 Bridge] Erreur écoute UDP : {}", e);
+                monitor.lock().g29_status = SubsystemStatus::Error(format!("{}", e));
+                None
+            }
+        }
+    } else {
+        monitor.lock().g29_status = SubsystemStatus::Disabled;
+        None
+    };
 
     // 4. Tentative d'initialisation OpenXR sur le Steam Frame (sauf si mode VR désactivé / headless)
     let fallback_needed = if cfg.headless {
@@ -609,6 +727,8 @@ fn run_engine_worker(
             &optical_params,
             &dvr_cmd,
             &dvr_cfg,
+            &dvr_rec_flag,
+            &head_trim_deg,
             &mut active_dvr,
             &stop_flag,
             &recenter_flag,
@@ -616,7 +736,9 @@ fn run_engine_worker(
             &ht_enabled_flag,
             video_rx_opt.as_ref(),
             &mut telem_rx_opt,
+            &shared_telem_state,
             &mut head_tracker_opt,
+            g29_rx_opt.as_ref(),
         );
 
         if !stop_flag.load(Ordering::Acquire) {
@@ -650,6 +772,8 @@ fn run_engine_worker(
             &optical_params,
             &dvr_cmd,
             &dvr_cfg,
+            &dvr_rec_flag,
+            &head_trim_deg,
             &mut active_dvr,
             &stop_flag,
             &recenter_flag,
@@ -657,7 +781,9 @@ fn run_engine_worker(
             &ht_enabled_flag,
             video_rx_opt.as_ref(),
             &mut telem_rx_opt,
+            &shared_telem_state,
             &mut head_tracker_opt,
+            g29_rx_opt.as_ref(),
         );
     }
 
@@ -678,6 +804,8 @@ fn try_run_openxr_session(
     optical_params: &Arc<Mutex<LiveOpticalParams>>,
     dvr_cmd: &Arc<Mutex<Option<bool>>>,
     dvr_cfg: &Arc<Mutex<DvrConfig>>,
+    dvr_rec_flag: &Arc<AtomicBool>,
+    head_trim_deg: &Arc<Mutex<(f32, f32)>>,
     active_dvr: &mut Option<Arc<DvrRecorder>>,
     stop_flag: &Arc<AtomicBool>,
     recenter_flag: &Arc<AtomicBool>,
@@ -685,7 +813,9 @@ fn try_run_openxr_session(
     ht_enabled_flag: &Arc<AtomicBool>,
     video_rx_opt: Option<&UsbVideoReceiver>,
     telem_rx_opt: &mut RetrySlot<TelemetryReceiver>,
+    shared_telem_state: &Arc<Mutex<TelemetryState>>,
     head_tracker_opt: &mut RetrySlot<NomadHeadTracker>,
+    g29_rx_opt: Option<&G29BridgeReceiver>,
 ) -> Result<()> {
     let entry = unsafe {
         xr::Entry::load().context("libopenxr_loader.so introuvable sur ce système (normal sur PC sans SteamVR)")?
@@ -952,7 +1082,14 @@ fn try_run_openxr_session(
                         ht.recenter(quat);
                         first_pose = false;
                     }
-                    if let Ok(sample) = ht.send_pose(quat) {
+                    let (trim_pan, trim_tilt) = *head_trim_deg.lock();
+                    let trim_q = Quat::from_euler(
+                        EulerRot::YXZ,
+                        (-trim_pan).to_radians(),
+                        trim_tilt.to_radians(),
+                        0.0,
+                    );
+                    if let Ok(sample) = ht.send_pose(quat * trim_q) {
                         current_pose = sample;
                     }
                 }
@@ -1009,11 +1146,20 @@ fn try_run_openxr_session(
                 );
             }
 
-            let telem_snapshot = telem_rx_opt
+            dvr_rec_flag.store(active_dvr.is_some(), Ordering::Release);
+            let g29_snapshot = sync_g29_status(cfg, g29_rx_opt, monitor);
+
+            let mut telem_snapshot = telem_rx_opt
                 .inner
                 .as_ref()
                 .map(|t| t.state().lock().clone())
                 .unwrap_or_default();
+            if telem_snapshot.packets_received == 0 {
+                let g29_telem = shared_telem_state.lock();
+                if g29_telem.packets_received > 0 {
+                    telem_snapshot = g29_telem.clone();
+                }
+            }
 
             let (dvr_rec, dvr_secs) = {
                 let mon = monitor.lock();
@@ -1026,6 +1172,7 @@ fn try_run_openxr_session(
                     cfg.video_width,
                     cfg.video_height,
                     &telem_snapshot,
+                    &g29_snapshot,
                     current_pose.pan_deg,
                     current_pose.tilt_deg,
                     current_pose.roll_deg,
@@ -1187,6 +1334,8 @@ fn run_desktop_fallback_loop(
     optical_params: &Arc<Mutex<LiveOpticalParams>>,
     dvr_cmd: &Arc<Mutex<Option<bool>>>,
     dvr_cfg: &Arc<Mutex<DvrConfig>>,
+    dvr_rec_flag: &Arc<AtomicBool>,
+    head_trim_deg: &Arc<Mutex<(f32, f32)>>,
     active_dvr: &mut Option<Arc<DvrRecorder>>,
     stop_flag: &Arc<AtomicBool>,
     recenter_flag: &Arc<AtomicBool>,
@@ -1194,7 +1343,9 @@ fn run_desktop_fallback_loop(
     ht_enabled_flag: &Arc<AtomicBool>,
     video_rx_opt: Option<&UsbVideoReceiver>,
     telem_rx_opt: &mut RetrySlot<TelemetryReceiver>,
+    shared_telem_state: &Arc<Mutex<TelemetryState>>,
     head_tracker_opt: &mut RetrySlot<NomadHeadTracker>,
+    g29_rx_opt: Option<&G29BridgeReceiver>,
 ) {
     let mut dome_lut = DomeWarpLut::new(
         cfg.video_width,
@@ -1262,10 +1413,11 @@ fn run_desktop_fallback_loop(
 
         let mut current_pose = HeadPoseSample::default();
         if let Some(ref mut ht) = head_tracker_opt.inner {
+            let (trim_pan, trim_tilt) = *head_trim_deg.lock();
             let sim_quat = Quat::from_euler(
                 EulerRot::YXZ,
-                (-manual_pan).to_radians(),
-                manual_tilt.to_radians(),
+                (-(manual_pan + trim_pan)).to_radians(),
+                (manual_tilt + trim_tilt).to_radians(),
                 (-manual_roll).to_radians(),
             );
             if let Ok(sample) = ht.send_pose(sim_quat) {
@@ -1315,11 +1467,20 @@ fn run_desktop_fallback_loop(
             );
         }
 
-        let telem_snapshot = telem_rx_opt
+        dvr_rec_flag.store(active_dvr.is_some(), Ordering::Release);
+        let g29_snapshot = sync_g29_status(cfg, g29_rx_opt, monitor);
+
+        let mut telem_snapshot = telem_rx_opt
             .inner
             .as_ref()
             .map(|t| t.state().lock().clone())
             .unwrap_or_default();
+        if telem_snapshot.packets_received == 0 {
+            let g29_telem = shared_telem_state.lock();
+            if g29_telem.packets_received > 0 {
+                telem_snapshot = g29_telem.clone();
+            }
+        }
 
         let (dvr_rec, dvr_secs) = {
             let mon = monitor.lock();
@@ -1332,6 +1493,7 @@ fn run_desktop_fallback_loop(
                 cfg.video_width,
                 cfg.video_height,
                 &telem_snapshot,
+                &g29_snapshot,
                 current_pose.pan_deg,
                 current_pose.tilt_deg,
                 current_pose.roll_deg,

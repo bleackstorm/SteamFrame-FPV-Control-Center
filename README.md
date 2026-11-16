@@ -2,8 +2,9 @@
 
 Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rust**, conçue pour le casque **Steam Frame** avec :
 
-- **Récepteur Eachine Sphere Link VRX** : Carte **Radxa Zero 3W** (`OpenIPC` / `RubyFPV` avec adaptateur **RTL8812EU** 5.8 GHz, canal par défaut `161`, profils `720p60`, `1080p60`, `1080p90`, `720p120`), via **USB-C OTG RNDIS** (UDP `raw` NAL ou `rtp`, `H.264` / `H.265`) ou **Mini-HDMI + carte capture USB-C UVC**.
-- **Module RadioMaster Nomad (ExpressLRS Backpack)** : Envoi temps réel du suivi de tête (**Head-Tracking Pan / Tilt / Roll**) en **Wi-Fi UDP** (`MSPv2 0x0383`, `CRSF 0x16` ou `MAVLink v1 RC Override`).
+- **Récepteur Eachine Sphere Link VRX** : Carte **Radxa Zero 3W** (`OpenIPC` / `RubyFPV` avec adaptateur **RTL8812EU** 5.8 GHz, canal par défaut `161`, profils `720p60`, `1080p60`, `1080p90`, `720p120`), via **USB-C OTG RNDIS** (`usb0` sur `192.168.1.1`) ou **Mini-HDMI + carte capture USB-C UVC**.
+- **Station Tout-en-un 100 % Filaire (Zéro Wi-Fi) + Charge PD** : Un **Splitter USB-C (Data + Charge PD)** relie le casque Steam Frame à la Radxa Zero 3W (`usb0`) tout en rechargeant le casque en continu. La **Waveshare RP2350 (`g29_crsf`)** centralise le volant **Logitech G29 (`CH1..CH5`)**, le **Head-Tracking (`CH6..CH8` via `$HT`)**, l'émission CRSF 166,7 Hz vers le **RadioMaster Nomad** et la remontée télémétrique (`$G29`, `$G29_EVT`, `$CRSF`) vers l'OSD sur un seul port UDP **`14552`**.
+- **Module RadioMaster Nomad (ExpressLRS)** : Piloté directement en CRSF filaire via `g29_crsf` (mode recommandé **`g29`**, Wi-Fi Backpack coupé) ou en Wi-Fi UDP autonome (`MSPv2 0x0383`, `CRSF 0x16`, `MAVLink v1 RC Override`).
 
 ---
 
@@ -14,13 +15,14 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
   - Support natif `XR_KHR_vulkan_enable2` avec 3 modes de projection VR : **Dôme 140°** (`Equirect2`), **Cylindre 140°** (`Cylinder`) et **Écran Plat** (`Quad`).
   - Correction radiale en barillet temps réel (`k1`, `k2`, FOV) par table LUT 32-bit précalculée (`DomeWarpLut`).
   - Bascule à chaud **Mode VR ON / OFF** et repli automatique en **Mode Bureau / Simulation** si aucun runtime OpenXR (Monado / SteamVR) n'est actif.
-- **Suivi de Tête RadioMaster Nomad (`src/nomad_elrs.rs`)** :
-  - **`msp`** (défaut) : `MSPv2 SET_PTR (0x0383)` avec CRC8 DVB-S2 sur `10.0.0.1:14550` (voir [docs/nomad_backpack_flash.md](docs/nomad_backpack_flash.md) pour le patch UDP Backpack).
+- **Suivi de Tête & Hub G29 Unifié (`src/nomad_elrs.rs`, `src/g29_bridge.rs`)** :
+  - **`g29`** *(défaut)* : Envoi `$HT,<pan>,<tilt>,<roll>` vers `192.168.1.1:14552` (relais Radxa Zero 3W ➔ RP2350 `g29_crsf` sur **CH6–CH8**, avec recentrage auto à `500 ms` et zéro Wi-Fi).
+  - **`msp`** : `MSPv2 SET_PTR (0x0383)` avec CRC8 DVB-S2 sur `10.0.0.1:14550` (voir [docs/nomad_backpack_flash.md](docs/nomad_backpack_flash.md)).
   - **`crsf`** : Trames `RC_CHANNELS_PACKED (0x16)` (11 bits `172..1811`).
   - **`mavlink`** : `MAVLink v1 RC_CHANNELS_OVERRIDE` + `HEARTBEAT` (ex. `elrs_txbp.local:14555`).
-  - Fonction **Tare (Recentrer la tête)** à chaud depuis l'IHM.
+  - **Commandes volant G29 (`$G29` / `$G29_EVT`)** : Tare Head-Tracking (`Cross`/`PS`/`R3`), DVR (`Share`/`Circle`), OSD (`Triangle`), Projection VR (`Square`), Trim Pan/Tilt (`D-Pad`) et affichage rapport engagé / armement / pédales dans le HUD.
 - **Télémétrie & OSD Vectoriel (`src/telemetry_osd.rs`)** :
-  - Récepteur UDP (`14551` par défaut) décodant **MAVLink v1/v2** et **CRSF** avec validation **CRC-16 / CRC-8 DVB-S2**.
+  - Décodage unifié depuis le port UDP `14552` (`$CRSF,<HEX>` remonté par `g29_crsf` via la Radxa) **et/ou** le port UDP `14551` (MAVLink v1/v2 & CRSF) avec validation **CRC-16 / CRC-8 DVB-S2**.
   - Incrustation OSD zéro-allocation (`StackStr`) : horizon artificiel, ruban de cap, radar gimbal Pan/Tilt, tension/courant batterie, LQ/RSSI, vitesse, altitude/VSI, mode de projection et indicateur `REC`.
 - **Enregistreur DVR Intégré (`src/dvr.rs`)** :
   - Conteneurs **`mkv`** (Matroska résistant aux coupures) ou **`mp4`** fragmenté, sans écrasement de fichier existant.
@@ -42,11 +44,16 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
 
 ## Deux modes de branchement USB (VRX Sphere Link)
 
-### Option A : Port USB-C OTG (`--usb-video-mode rndis`, défaut)
-- **Câblage** : Câble USB-C direct entre le port **USB OTG** de la Radxa Zero 3W et le Steam Frame.
+### Option A : Port USB-C OTG Tout-en-un (`--usb-video-mode rndis`, défaut)
+- **Câblage avec Splitter USB-C PD (Recommandé)** :
+  1. **Sortie Host** du Splitter ➔ **Steam Frame** (1 seul câble USB-C : données `usb0` + charge PD 45W/65W).
+  2. **Branche PD In** du Splitter ➔ Chargeur USB-C PD (ou convertisseur 24V ➔ PD).
+  3. **Branche Data** du Splitter ➔ Port **USB-C OTG** de la Radxa Zero 3W (`192.168.1.1`).
+  4. **RP2350 (`g29_crsf`)** reliée à la Radxa par UART (`GP4/GP5` à `460 800 bauds`) ou USB.
 - **Configuration** :
   1. Cliquez sur **`⚡ Lancer setup_usb_rndis.sh`** (ou `scripts/setup_usb_rndis.sh`) pour configurer `usb0` (`192.168.1.10/24`).
-  2. Choisissez votre **Canal 5.8 GHz** (`161` par défaut) et cliquez sur **`🔧 Config Canal par SSH`** pour configurer la Radxa (`192.168.1.1`).
+  2. Déployez le relais Tout-en-un sur la Radxa (`./scripts/setup_radxa_g29_bridge.sh`) pour relayer `g29_crsf` et la télémétrie sur `192.168.1.1:14552` *(voir le [guide complet de câblage et de test sur PC](docs/unified_wired_setup_and_test.md))*.
+  3. Choisissez votre **Canal 5.8 GHz** (`161` par défaut) et cliquez sur **`🔧 Config Canal par SSH`** pour configurer la Radxa (`192.168.1.1`).
 
 ### Option B : Sortie Mini-HDMI (`--usb-video-mode uvc`)
 - **Câblage** : Mini-HDMI du VRX vers une clé d'acquisition **HDMI vers USB-C UVC** (`/dev/video0`), avec alimentation 3S du VRX.
@@ -98,8 +105,9 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, compi
 | `--projection-mode` | `dome` | Projection VR : `dome`, `cylinder`, `flat` |
 | `--camera-fov-deg` / `--lens-k1` / `--lens-k2` | `140.0` / `-0.14` / `0.03` | Paramètres optiques de dé-distorsion |
 | `--head-tracking-enabled` | `false` | Active l'envoi UDP vers le Nomad au démarrage |
-| `--ht-protocol` | `msp` | Protocole Head-Tracking : `msp`, `crsf`, `mavlink` |
-| `--nomad-ip` / `--nomad-port` | `10.0.0.1` / `14550` | Cible UDP du Backpack ExpressLRS |
+| `--ht-protocol` | `g29` | Protocole Head-Tracking : `g29` (pont unifié `$HT`), `msp`, `crsf`, `mavlink` |
+| `--nomad-ip` / `--nomad-port` | `192.168.1.1` / `14552` | Cible UDP du pont unifié Radxa/G29 (`10.0.0.1:14550` pour Backpack AP) |
+| `--g29-enabled` / `--g29-udp-port` | `true` / `14552` | Active la passerelle unifiée G29 + boutons + télémétrie `$CRSF` |
 | `--telemetry-enabled` / `--telemetry-udp-port` | `false` / `14551` | Active l'OSD et écoute MAVLink / CRSF |
 | `--dvr-dir` / `--dvr-format` / `--dvr-mode` | `recordings` / `mkv` / `copy` | Dossier, conteneur (`mkv`, `mp4`) et mode (`copy`, `composited`) |
 | `--log-file` | `steamframe_fpv.log` | Fichier de journalisation persistant |
