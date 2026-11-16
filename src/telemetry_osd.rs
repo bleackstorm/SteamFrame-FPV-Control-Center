@@ -1,3 +1,4 @@
+use crate::g29_bridge::G29State;
 use anyhow::Result;
 use parking_lot::Mutex;
 use std::fmt::Write as FmtWrite;
@@ -88,6 +89,14 @@ pub struct TelemetryReceiver {
 
 impl TelemetryReceiver {
     pub fn start(bind_ip: &str, port: u16) -> Result<Self> {
+        Self::start_with_state(bind_ip, port, Arc::new(Mutex::new(TelemetryState::default())))
+    }
+
+    pub fn start_with_state(
+        bind_ip: &str,
+        port: u16,
+        state: Arc<Mutex<TelemetryState>>,
+    ) -> Result<Self> {
         let addr = format!("{}:{}", bind_ip, port);
         let socket = UdpSocket::bind(&addr).map_err(|e| {
             log::error!(
@@ -103,7 +112,6 @@ impl TelemetryReceiver {
             addr
         );
 
-        let state = Arc::new(Mutex::new(TelemetryState::default()));
         let state_clone = Arc::clone(&state);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
@@ -333,6 +341,7 @@ impl OsdOverlay {
         width: u32,
         height: u32,
         telem: &TelemetryState,
+        g29: &G29State,
         head_pan_deg: f32,
         head_tilt_deg: f32,
         head_roll_deg: f32,
@@ -469,6 +478,58 @@ impl OsdOverlay {
             scale,
             [240, 240, 240, 255],
         );
+
+        Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y);
+    }
+
+    fn draw_g29_hud(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        g29: &G29State,
+        scale: u32,
+        bottom_y: i32,
+    ) {
+        if let Some(toast) = g29.active_toast() {
+            let mut toast_buf = StackStr::<32>::new();
+            let _ = write!(toast_buf, "[ {} ]", toast);
+            let tx = (width as i32 / 2) - ((toast_buf.as_str().len() as i32 * 6 * scale as i32) / 2);
+            let ty = 48 + 46 * scale as i32 / 2;
+            Self::draw_text(rgba, width, height, tx, ty, toast_buf.as_str(), scale, [255, 230, 80, 255]);
+        }
+
+        if g29.packets_received == 0 && !g29.connected {
+            return;
+        }
+
+        let gear_y = bottom_y - (12 * scale as i32);
+        let gear_color = match g29.gear {
+            -1 => [255, 70, 70, 255],   // R : Rouge
+            0 => [255, 165, 40, 255],   // N : Orange
+            1 => [80, 240, 255, 255],   // 1 : Cyan
+            2 => [90, 255, 120, 255],   // 2 : Vert
+            3 => [200, 110, 255, 255],  // 3 : Violet
+            _ => [220, 220, 220, 255],
+        };
+
+        let mut gear_buf = StackStr::<12>::new();
+        let _ = write!(gear_buf, "[{}]", g29.gear_label());
+        Self::draw_text(rgba, width, height, 32, gear_y, gear_buf.as_str(), scale, gear_color);
+
+        let (arm_lbl, arm_color) = if !g29.is_live() || g29.failsafe {
+            ("G29 FAIL", [255, 65, 65, 255])
+        } else if g29.armed {
+            ("ARMED", [90, 255, 120, 255])
+        } else {
+            ("SAFE", [255, 180, 50, 255])
+        };
+        let arm_x = 32 + (4 * 6 * scale as i32);
+        Self::draw_text(rgba, width, height, arm_x, gear_y, arm_lbl, scale, arm_color);
+
+        let mut pedal_buf = StackStr::<32>::new();
+        let _ = write!(pedal_buf, "GAZ {:3}%  FRN {:3}%", g29.throttle_pct, g29.brake_pct);
+        let pedal_x = arm_x + ((arm_lbl.len() as i32 + 2) * 6 * scale as i32);
+        Self::draw_text(rgba, width, height, pedal_x, gear_y, pedal_buf.as_str(), scale, [230, 235, 245, 255]);
     }
 
     #[allow(clippy::too_many_arguments)]
