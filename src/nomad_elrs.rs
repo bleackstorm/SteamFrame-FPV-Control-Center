@@ -19,11 +19,18 @@ pub enum NomadProtocol {
     Crsf,
     /// MAVLink v1 RC_CHANNELS_OVERRIDE (msgid 70) — compatible UDP Backpack /mavlink (port 14555)
     Mavlink,
+    /// Pont unifié G29 / Radxa Zero 3W ($HT,<pan>,<tilt>,<roll>) — 100% filaire via usb0:14552
+    G29Bridge,
 }
 
 impl NomadProtocol {
     pub fn from_str(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("crsf") {
+        if s.eq_ignore_ascii_case("g29")
+            || s.eq_ignore_ascii_case("g29_bridge")
+            || s.eq_ignore_ascii_case("radxa")
+        {
+            Self::G29Bridge
+        } else if s.eq_ignore_ascii_case("crsf") {
             Self::Crsf
         } else if s.eq_ignore_ascii_case("mavlink") || s.eq_ignore_ascii_case("mav") {
             Self::Mavlink
@@ -37,6 +44,7 @@ impl NomadProtocol {
             Self::Msp => "MSPv2 0x0383",
             Self::Crsf => "CRSF 0x16",
             Self::Mavlink => "MAVLink v1 (RC Override)",
+            Self::G29Bridge => "G29 Hub ($HT)",
         }
     }
 }
@@ -208,6 +216,10 @@ impl NomadHeadTracker {
                 self.mav_seq = self.mav_seq.wrapping_add(1);
                 self.socket.send_to(&packet, self.target)
             }
+            NomadProtocol::G29Bridge => {
+                let msg = Self::encode_g29_ht(pan_crsf, tilt_crsf, roll_crsf);
+                self.socket.send_to(msg.as_bytes(), self.target)
+            }
         };
 
         let last_send_ok = match send_res {
@@ -258,6 +270,10 @@ impl NomadHeadTracker {
             CRSF_CHANNEL_MID as f32 + norm * (CRSF_CHANNEL_MID - CRSF_CHANNEL_MIN) as f32
         };
         (crsf_val.round() as u16).clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX)
+    }
+
+    pub fn encode_g29_ht(pan: u16, tilt: u16, roll: u16) -> String {
+        format!("$HT,{},{},{}\n", pan, tilt, roll)
     }
 
     pub fn encode_mspv2_ptr(pan: u16, tilt: u16, roll: u16) -> [u8; 15] {
@@ -473,5 +489,14 @@ mod tests {
     fn test_hostname_resolution_default_ip() {
         let ht = NomadHeadTracker::new("10.0.0.1", 14550, 90.0, 60.0, 45.0, NomadProtocol::Msp);
         assert!(ht.is_ok());
+    }
+
+    #[test]
+    fn test_g29_bridge_ht_format() {
+        assert_eq!(NomadProtocol::from_str("g29"), NomadProtocol::G29Bridge);
+        assert_eq!(
+            NomadHeadTracker::encode_g29_ht(992, 1200, 800),
+            "$HT,992,1200,800\n"
+        );
     }
 }

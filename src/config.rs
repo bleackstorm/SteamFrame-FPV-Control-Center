@@ -40,6 +40,14 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 14551)]
     pub telemetry_udp_port: u16,
 
+    /// Activer la passerelle Wi-Fi UDP du volant Logitech G29 (g29_crsf)
+    #[arg(long, default_value_t = true)]
+    pub g29_enabled: bool,
+
+    /// Port UDP d'écoute pour la télémétrie et les boutons du volant G29
+    #[arg(long, default_value_t = 14552)]
+    pub g29_udp_port: u16,
+
     /// Codec vidéo reçu depuis le VRX OpenIPC / Ruby ("h264" ou "h265")
     #[arg(long, default_value = "h264")]
     pub codec: String,
@@ -88,16 +96,16 @@ pub struct AppConfig {
     #[arg(long, default_value = "gpui")]
     pub gui_engine: String,
 
-    /// Adresse IP du Backpack Wi-Fi du module RadioMaster Nomad (en mode AP ELRS : 10.0.0.1)
-    #[arg(long, default_value = "10.0.0.1")]
+    /// Adresse IP du pont unifié G29/Radxa (192.168.1.1) ou du Backpack Wi-Fi Nomad (10.0.0.1)
+    #[arg(long, default_value = "192.168.1.1")]
     pub nomad_ip: String,
 
-    /// Port UDP du Backpack ELRS du RadioMaster Nomad
-    #[arg(long, default_value_t = 14550)]
+    /// Port UDP cible du Head-Tracking (14552 = pont unifié Radxa/G29, 14550 = Backpack Nomad)
+    #[arg(long, default_value_t = 14552)]
     pub nomad_port: u16,
 
-    /// Protocole Head-Tracking / Données vers le Nomad : "msp" (MSP_ELRS_BACKPACK_SET_PTR 0x0383), "crsf" ou "mavlink"
-    #[arg(long, default_value = "msp")]
+    /// Protocole Head-Tracking / Données : "g29" (pont unifié $HT), "msp", "crsf" ou "mavlink"
+    #[arg(long, default_value = "g29")]
     pub ht_protocol: String,
 
     /// Angle maximal Pan (Lacet/Yaw) en degrés correspondant à la course complète servo (172..1811 CRSF)

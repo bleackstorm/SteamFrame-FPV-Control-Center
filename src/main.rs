@@ -2,6 +2,7 @@ mod config;
 mod dome_projection;
 mod dvr;
 mod engine;
+mod g29_bridge;
 mod gui;
 mod gui_gpui;
 mod logger;
