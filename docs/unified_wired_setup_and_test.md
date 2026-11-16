@@ -48,7 +48,7 @@ Ce guide explique comment câbler, configurer et tester sur **PC Ubuntu** (en at
 Branchez la RP2350 en USB-C sur votre PC (maintenez **BOOT** si elle n'apparaît pas sur `/dev/ttyACM0`) :
 
 ```bash
-cd /home/bleack/projects/g29_crsf
+cd firmware/g29_crsf
 arduino-cli compile --fqbn rp2040:rp2040:waveshare_rp2350_plus:usbstack=tinyusb --build-path ./build .
 arduino-cli upload --fqbn rp2040:rp2040:waveshare_rp2350_plus:usbstack=tinyusb --input-dir ./build -p /dev/ttyACM0
 ```
