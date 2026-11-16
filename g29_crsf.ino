@@ -810,10 +810,8 @@ void traiterTelemetrieCRSF() {
 }
 
 void emettreLigneCockpit(const char* ligne) {
+  Serial2.println(ligne);
   int needed = (int)strlen(ligne) + 2;
-  if (Serial2.availableForWrite() >= needed) {
-    Serial2.println(ligne);
-  }
   if (cockpitEchoUSB && Serial && Serial.availableForWrite() >= needed) {
     Serial.println(ligne);
   }
