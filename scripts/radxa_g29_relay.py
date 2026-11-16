@@ -19,8 +19,10 @@ UDP_PORT = int(os.environ.get("STEAMFRAME_G29_PORT", "14552"))
 SERIAL_CANDIDATES = (
     "/dev/ttyACM0",
     "/dev/ttyACM1",
+    "/dev/ttyS4",
+    "/dev/ttyS5",
     "/dev/ttyS3",
-    "/dev/ttyS2",
+    "/dev/ttyS9",
     "/dev/ttyS0",
     "/dev/ttyAMA0",
 )
