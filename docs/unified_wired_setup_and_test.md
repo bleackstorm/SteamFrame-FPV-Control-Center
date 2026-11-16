@@ -29,12 +29,13 @@ Ce guide explique comment câbler, configurer et tester sur **PC Ubuntu** (en at
    - `GP0` (TX RP2350) ➔ RX Baie JR Nomad
    - `GP1` (RX RP2350) ➔ TX Baie JR Nomad
    - `GND` ➔ `GND`
-3. **RP2350 ➔ Radxa Zero 3W (UART GPIO 40 broches — port `/dev/ttyS3`)** :
-   *(Le port USB Host de la Radxa est déjà occupé par le récepteur radio RTL8812EU, on utilise donc **UART3** sur le connecteur 40 broches — et **surtout pas** les broches 8/10 qui servent de console debug U-Boot à 1,5 Mbauds).*
-   - **`GP4` (TX RP2350)** ➔ **Pin 32 (`UART3_RX_M0`)** sur la Radxa Zero 3W
-   - **`GP5` (RX RP2350)** ➔ **Pin 33 (`UART3_TX_M0`)** sur la Radxa Zero 3W
-   - **`GND` (RP2350)** ➔ **Pin 30 ou Pin 34 (`GND`)** sur la Radxa Zero 3W
-   - *(Niveaux logiques 3.3 V des deux côtés — aucun convertisseur nécessaire. Pensez à activer l'overlay **`UART3-M0`** via `sudo rsetup` ➔ `Overlays` si `/dev/ttyS3` n'apparaît pas encore).*
+3. **RP2350 ➔ Radxa Zero 3W (UART GPIO 40 broches — recommandé : `UART4_M1` `/dev/ttyS4`)** :
+   *(Le port USB Host de la Radxa est déjà occupé par le récepteur radio RTL8812EU. On évite **Pin 8/10 (`UART2`)** qui sert de console debug U-Boot à 1,5 Mbauds, ainsi que **Pin 3/5 (`UART3`)** qui possède des résistances pull-up I2C.)*
+   - **`GP4` (TX RP2350)** ➔ **Pin 16 (`UART4_RX_M1`)** sur la Radxa Zero 3W
+   - **`GP5` (RX RP2350)** ➔ **Pin 18 (`UART4_TX_M1`)** sur la Radxa Zero 3W
+   - **`GND` (RP2350)** ➔ **Pin 14 ou Pin 20 (`GND`)** sur la Radxa Zero 3W
+   - *(Alternative possible sans pull-up : **`UART5_M1`** `/dev/ttyS5` sur **Pin 33 `RX` / Pin 32 `TX` / Pin 34 `GND`**).*
+   - *(Niveaux logiques 3.3 V des deux côtés — aucun convertisseur nécessaire. Activez l'overlay **`Enable UART4-M1`** via `sudo rsetup` ➔ `Overlays` si `/dev/ttyS4` n'apparaît pas encore).*
 4. **Radxa Zero 3W + Charge PD ➔ PC / Steam Frame** :
    - Branche **Data** du Splitter USB-C ➔ Port **USB-C OTG** de la Radxa (`usb0`).
    - Branche **PD In** du Splitter USB-C ➔ Chargeur USB-C PD (45W/65W).
