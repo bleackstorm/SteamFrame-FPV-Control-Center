@@ -29,9 +29,12 @@ Ce guide explique comment câbler, configurer et tester sur **PC Ubuntu** (en at
    - `GP0` (TX RP2350) ➔ RX Baie JR Nomad
    - `GP1` (RX RP2350) ➔ TX Baie JR Nomad
    - `GND` ➔ `GND`
-3. **RP2350 ➔ Radxa Zero 3W** *(au choix)* :
-   - **Option UART (3 fils)** : `GP4` (TX RP2350) ➔ RX UART Radxa, `GP5` (RX RP2350) ➔ TX UART Radxa, `GND` ➔ `GND`.
-   - **Option USB** : Câble USB-C de la RP2350 vers un port USB Host libre de la Radxa (`/dev/ttyACM0`).
+3. **RP2350 ➔ Radxa Zero 3W (UART GPIO 40 broches — port `/dev/ttyS3`)** :
+   *(Le port USB Host de la Radxa est déjà occupé par le récepteur radio RTL8812EU, on utilise donc **UART3** sur le connecteur 40 broches — et **surtout pas** les broches 8/10 qui servent de console debug U-Boot à 1,5 Mbauds).*
+   - **`GP4` (TX RP2350)** ➔ **Pin 32 (`UART3_RX_M0`)** sur la Radxa Zero 3W
+   - **`GP5` (RX RP2350)** ➔ **Pin 33 (`UART3_TX_M0`)** sur la Radxa Zero 3W
+   - **`GND` (RP2350)** ➔ **Pin 30 ou Pin 34 (`GND`)** sur la Radxa Zero 3W
+   - *(Niveaux logiques 3.3 V des deux côtés — aucun convertisseur nécessaire. Pensez à activer l'overlay **`UART3-M0`** via `sudo rsetup` ➔ `Overlays` si `/dev/ttyS3` n'apparaît pas encore).*
 4. **Radxa Zero 3W + Charge PD ➔ PC / Steam Frame** :
    - Branche **Data** du Splitter USB-C ➔ Port **USB-C OTG** de la Radxa (`usb0`).
    - Branche **PD In** du Splitter USB-C ➔ Chargeur USB-C PD (45W/65W).
