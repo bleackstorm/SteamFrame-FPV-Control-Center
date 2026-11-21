@@ -1,10 +1,11 @@
 use crate::engine::EngineControlHandle;
 use crate::g29_bridge::G29State;
 use crate::nomad_elrs::{CRSF_CHANNEL_MAX, CRSF_CHANNEL_MID, CRSF_CHANNEL_MIN};
+use crate::telemetry_osd::TelemetryState;
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
@@ -59,11 +60,13 @@ const GAZ_ARRIERE_MAX: u16 = 800;
 
 const TOAST_DURATION_MS: u64 = 1500;
 const RC_SEND_INTERVAL_MS: u64 = 10; // 100 Hz vers RP2350
+const HAPTICS_INTERVAL_MS: u64 = 40; // 25 Hz (identique au G29)
 const SRC_RESYNC_INTERVAL_MS: u64 = 500;
 const DEVICE_RESCAN_INTERVAL_MS: u64 = 1000;
 const IBEX_HIDRAW_TIMEOUT_MS: u64 = 1500;
 const IBEX_REPORT_ID: u8 = 0x42;
 const IBEX_REPORT_LEN: usize = 54;
+const IBEX_RUMBLE_REPORT_ID: u8 = 0x80;
 
 extern "C" {
     fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
@@ -198,6 +201,9 @@ pub struct SteamControllerState {
     pub throttle_crsf: u16,
     pub brake_crsf: u16,
     pub clutch_crsf: u16,
+    pub vibration_pct: u8,
+    pub rumble_left_pct: u8,
+    pub rumble_right_pct: u8,
     pub packets_sent: u64,
     pub send_errors: u64,
     pub last_button: String,
@@ -222,6 +228,9 @@ impl Default for SteamControllerState {
             throttle_crsf: CRSF_CHANNEL_MID,
             brake_crsf: CRSF_CHANNEL_MID,
             clutch_crsf: CRSF_CHANNEL_MID,
+            vibration_pct: 100,
+            rumble_left_pct: 0,
+            rumble_right_pct: 0,
             packets_sent: 0,
             send_errors: 0,
             last_button: String::new(),
@@ -276,7 +285,7 @@ impl SteamControllerState {
             clutch_crsf: self.clutch_crsf,
             ffb_raw: 0,
             ffb_pct: 0,
-            vib_pct: 0,
+            vib_pct: self.rumble_left_pct.max(self.rumble_right_pct),
             remote_source: ControlSource::SteamController,
             packets_received: self.packets_sent.max(u64::from(self.connected)),
             last_packet: if self.connected {
@@ -778,8 +787,256 @@ fn parse_ibex_hidraw_report(data: &[u8]) -> Option<IbexParsedReport> {
     })
 }
 
+// =========================================================================
+// MOTEUR HAPTIQUE STEAM CONTROLLER 2 (IBEX OUTPUT REPORT 0x80, 25 Hz)
+// Reproduit les retours du volant G29 : armement, passage de rapports,
+// freinage ABS (> 70%), grondement moteur, grain de roulement & rugosité terrain.
+// =========================================================================
+
+/// Encode le rapport HID Output 0x80 (10 octets) natif du Steam Controller 2 (Ibex / Puck).
+/// Format vérifié dans `hid-steam.ko` (`steam_haptic_rumble_cb`) et le descripteur `/dev/hidraw*` :
+/// `[0x80, 0x00, 0x00, 0x00, left_strong_lo, left_strong_hi, 0x02, right_weak_lo, right_weak_hi, 0x00]`.
+pub fn encode_ibex_rumble_report(left: u16, right: u16) -> [u8; 10] {
+    let [s_lo, s_hi] = left.to_le_bytes();
+    let [w_lo, w_hi] = right.to_le_bytes();
+    [
+        IBEX_RUMBLE_REPORT_ID,
+        0x00,
+        0x00,
+        0x00,
+        s_lo,
+        s_hi,
+        0x02,
+        w_lo,
+        w_hi,
+        0x00,
+    ]
+}
+
+#[inline]
+fn scale_rumble_u16(norm: f32) -> u16 {
+    (norm.clamp(0.0, 1.0) * u16::MAX as f32).round() as u16
+}
+
+/// Synthétiseur haptique temps réel cadencé à 25 Hz (40 ms).
+#[derive(Debug, Clone)]
+pub struct SteamHapticsSynthesizer {
+    origin: Instant,
+    test_started_at: Option<Instant>,
+    arm_started_at: Option<Instant>,
+    disarm_started_at: Option<Instant>,
+    shift_started_at: Option<Instant>,
+    shift_dir: i8, // +1 montée (droite), -1 rétrogradage (gauche)
+}
+
+impl Default for SteamHapticsSynthesizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SteamHapticsSynthesizer {
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            test_started_at: None,
+            arm_started_at: None,
+            disarm_started_at: None,
+            shift_started_at: None,
+            shift_dir: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.test_started_at = None;
+        self.arm_started_at = None;
+        self.disarm_started_at = None;
+        self.shift_started_at = None;
+        self.shift_dir = 0;
+    }
+
+    pub fn trigger_test_at(&mut self, now: Instant) {
+        self.test_started_at = Some(now);
+    }
+
+    pub fn trigger_test(&mut self) {
+        self.trigger_test_at(Instant::now());
+    }
+
+    pub fn on_arm_at(&mut self, now: Instant) {
+        self.disarm_started_at = None;
+        self.arm_started_at = Some(now);
+    }
+
+    pub fn on_arm(&mut self) {
+        self.on_arm_at(Instant::now());
+    }
+
+    pub fn on_disarm_at(&mut self, now: Instant) {
+        self.arm_started_at = None;
+        self.shift_started_at = None;
+        self.disarm_started_at = Some(now);
+    }
+
+    pub fn on_disarm(&mut self) {
+        self.on_disarm_at(Instant::now());
+    }
+
+    pub fn on_shift_at(&mut self, dir: i8, now: Instant) {
+        if dir != 0 {
+            self.shift_dir = dir.signum();
+            self.shift_started_at = Some(now);
+        }
+    }
+
+    pub fn on_shift(&mut self, dir: i8) {
+        self.on_shift_at(dir, Instant::now());
+    }
+
+    /// Calcule les consignes `(left_strong, right_weak)` dans `0..=65535` selon l'ordre de priorité :
+    /// 1. Test manuel UI (250 ms gauche puis 250 ms droite, fonctionne même désarmé)
+    /// 2. Animation Armement (double pulse 2×70 ms) / Désarmement (pulse grave 120 ms)
+    /// 3. Garde silence (inactif, déconnecté, désarmé, vibration 0% ou rapport <= 0)
+    /// 4. À-coup passage de rapport (70 ms : droite en montée, gauche en rétrogradage)
+    /// 5. Freinage violent ABS (`brake_pct > 70%`, pulsation ~12 Hz sur les deux moteurs)
+    /// 6. Double couche conduite (rapports 1..3) : gauche = moteur + chocs terrain, droite = roulement + terrain
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        &mut self,
+        now: Instant,
+        active_is_steam: bool,
+        connected: bool,
+        armed: bool,
+        gear: i8,
+        throttle_pct: u8,
+        brake_pct: u8,
+        terrain_roughness: u8,
+        vibration_pct: u8,
+    ) -> (u16, u16) {
+        if !connected {
+            self.reset();
+            return (0, 0);
+        }
+
+        // 1. Test manuel UI (fonctionne même désarmé / hors RP2350)
+        if let Some(started) = self.test_started_at {
+            let ms = now.saturating_duration_since(started).as_millis() as u64;
+            let test_gain = if vibration_pct == 0 {
+                0.40
+            } else {
+                (vibration_pct.min(100) as f32) / 100.0
+            };
+            if ms < 250 {
+                return (scale_rumble_u16(0.75 * test_gain), 0);
+            } else if ms < 500 {
+                return (0, scale_rumble_u16(0.75 * test_gain));
+            } else {
+                self.test_started_at = None;
+            }
+        }
+
+        let gain = (vibration_pct.min(100) as f32) / 100.0;
+        if !active_is_steam || vibration_pct == 0 {
+            self.arm_started_at = None;
+            self.disarm_started_at = None;
+            self.shift_started_at = None;
+            return (0, 0);
+        }
+
+        // 2. Animations tactiles Armement / Désarmement
+        if let Some(started) = self.arm_started_at {
+            let ms = now.saturating_duration_since(started).as_millis() as u64;
+            if ms < 70 || (130..200).contains(&ms) {
+                let amp = scale_rumble_u16(0.75 * gain);
+                return (amp, amp);
+            } else if ms < 130 {
+                return (0, 0);
+            } else {
+                self.arm_started_at = None;
+            }
+        }
+
+        if let Some(started) = self.disarm_started_at {
+            let ms = now.saturating_duration_since(started).as_millis() as u64;
+            if ms < 120 {
+                return (scale_rumble_u16(0.65 * gain), 0);
+            } else {
+                self.disarm_started_at = None;
+            }
+        }
+
+        // 3. Silence garanti hors conduite avant armée
+        if !armed || gear <= 0 {
+            self.shift_started_at = None;
+            return (0, 0);
+        }
+
+        // 4. À-coup passage de rapport (70 ms)
+        if let Some(started) = self.shift_started_at {
+            let ms = now.saturating_duration_since(started).as_millis() as u64;
+            if ms < 70 {
+                let kick = scale_rumble_u16(0.85 * gain);
+                return if self.shift_dir > 0 {
+                    (0, kick)
+                } else {
+                    (kick, 0)
+                };
+            } else {
+                self.shift_started_at = None;
+            }
+        }
+
+        // 5. Freinage violent ABS (> 70%) : pulsation ~12.5 Hz (40 ms crête / 40 ms creux)
+        if brake_pct > 70 {
+            let abs_norm = ((brake_pct.min(100) - 70) as f32 / 30.0).clamp(0.0, 1.0);
+            let crest = ((now.saturating_duration_since(self.origin).as_millis() / 40) % 2) == 0;
+            if crest {
+                let left = scale_rumble_u16((0.35 + 0.55 * abs_norm) * gain);
+                let right = scale_rumble_u16((0.45 + 0.50 * abs_norm) * gain);
+                return (left, right);
+            } else {
+                let left = scale_rumble_u16(0.10 * abs_norm * gain);
+                let right = scale_rumble_u16(0.12 * abs_norm * gain);
+                return (left, right);
+            }
+        }
+
+        // 6. Double couche conduite (rapports 1, 2, 3)
+        let throttle_norm = (throttle_pct.min(100) as f32) / 100.0;
+        let rough_norm = (terrain_roughness as f32) / 255.0;
+        let gear_factor = match gear {
+            1 => 0.35,
+            2 => 0.65,
+            3 => 1.0,
+            _ => 0.0,
+        };
+
+        let engine_left = if throttle_pct > 0 {
+            0.14 + 0.46 * throttle_norm
+        } else {
+            0.0
+        };
+        let terrain_left = 0.55 * rough_norm;
+        let left_norm = (engine_left + terrain_left).clamp(0.0, 1.0);
+
+        let rolling_right = if throttle_pct > 0 {
+            (0.10 + 0.35 * throttle_norm) * gear_factor
+        } else {
+            0.0
+        };
+        let terrain_right = 0.65 * rough_norm;
+        let right_norm = (rolling_right + terrain_right).clamp(0.0, 1.0);
+
+        (
+            scale_rumble_u16(left_norm * gain),
+            scale_rumble_u16(right_norm * gain),
+        )
+    }
+}
+
 struct OpenIbexHidraw {
     file: File,
+    writable: bool,
     name: String,
     path: String,
     vendor: u16,
@@ -816,11 +1073,22 @@ impl OpenIbexHidraw {
     }
 
     fn probe_single(path: &str, name: String, vendor: u16, product: u16) -> Option<Self> {
-        let mut file = OpenOptions::new()
+        let (mut file, writable) = match OpenOptions::new()
             .read(true)
+            .write(true)
             .custom_flags(O_NONBLOCK_FLAG)
             .open(path)
-            .ok()?;
+        {
+            Ok(f) => (f, true),
+            Err(_) => {
+                let f = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(O_NONBLOCK_FLAG)
+                    .open(path)
+                    .ok()?;
+                (f, false)
+            }
+        };
 
         let mut buf = [0u8; 64];
         // Sonde brève (jusqu'à 45 ms) : seule l'interface active du Puck diffuse les trames 0x42 (54 o)
@@ -830,6 +1098,7 @@ impl OpenIbexHidraw {
                     if let Some(parsed) = parse_ibex_hidraw_report(&buf[..n]) {
                         return Some(Self {
                             file,
+                            writable,
                             name: if name.is_empty() {
                                 "Steam Controller (HIDRAW)".to_string()
                             } else {
@@ -856,6 +1125,14 @@ impl OpenIbexHidraw {
             }
         }
         None
+    }
+
+    fn set_rumble(&mut self, left: u16, right: u16) {
+        if !self.writable {
+            return;
+        }
+        let report = encode_ibex_rumble_report(left, right);
+        let _ = self.file.write(&report);
     }
 
     fn find_and_open(override_path: Option<&str>) -> Option<Self> {
@@ -986,8 +1263,12 @@ impl OpenGamepad {
     fn summary_log(&self) -> String {
         match self {
             Self::IbexHidraw(h) => format!(
-                "'{}' sur {} (VID={:04X}, PID={:04X}, mode=HIDRAW Ibex 0x42 natif)",
-                h.name, h.path, h.vendor, h.product
+                "'{}' sur {} (VID={:04X}, PID={:04X}, mode=HIDRAW Ibex 0x42 natif, haptique={})",
+                h.name,
+                h.path,
+                h.vendor,
+                h.product,
+                if h.writable { "ON (0x80)" } else { "RO" }
             ),
             Self::Evdev(e) => format!(
                 "'{}' sur {} (VID={:04X}, PID={:04X}, mode=evdev {})",
@@ -1001,6 +1282,12 @@ impl OpenGamepad {
                     "standard RZ/Z"
                 }
             ),
+        }
+    }
+
+    fn set_rumble(&mut self, left: u16, right: u16) {
+        if let Self::IbexHidraw(h) = self {
+            h.set_rumble(left, right);
         }
     }
 
@@ -1051,13 +1338,17 @@ pub struct SteamControllerWorker {
 }
 
 impl SteamControllerWorker {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         target_ip: &str,
         target_port: u16,
         cfg: SteamControllerConfig,
         active_source: Arc<AtomicU8>,
+        vibration_pct: Arc<AtomicU8>,
+        rumble_test_flag: Arc<AtomicBool>,
         control: EngineControlHandle,
         g29_state_opt: Option<Arc<Mutex<G29State>>>,
+        telemetry_state_opt: Option<Arc<Mutex<TelemetryState>>>,
     ) -> Result<Self> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_nonblocking(true)?;
@@ -1076,7 +1367,9 @@ impl SteamControllerWorker {
                 .ok_or_else(|| anyhow!("Impossible de résoudre la cible contrôleur {}", host_port))?
         };
 
-        let state = Arc::new(Mutex::new(SteamControllerState::default()));
+        let mut initial_state = SteamControllerState::default();
+        initial_state.vibration_pct = vibration_pct.load(Ordering::Acquire).min(100);
+        let state = Arc::new(Mutex::new(initial_state));
         let state_clone = Arc::clone(&state);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
@@ -1089,8 +1382,11 @@ impl SteamControllerWorker {
                     target,
                     cfg,
                     active_source,
+                    vibration_pct,
+                    rumble_test_flag,
                     control,
                     g29_state_opt,
+                    telemetry_state_opt,
                     state_clone,
                     stop_clone,
                 );
@@ -1113,8 +1409,11 @@ impl SteamControllerWorker {
         target: SocketAddr,
         cfg: SteamControllerConfig,
         active_source: Arc<AtomicU8>,
+        vibration_pct: Arc<AtomicU8>,
+        rumble_test_flag: Arc<AtomicBool>,
         control: EngineControlHandle,
         g29_state_opt: Option<Arc<Mutex<G29State>>>,
+        telemetry_state_opt: Option<Arc<Mutex<TelemetryState>>>,
         state: Arc<Mutex<SteamControllerState>>,
         stop_flag: Arc<AtomicBool>,
     ) {
@@ -1123,6 +1422,9 @@ impl SteamControllerWorker {
         let mut last_src_sync = Instant::now() - Duration::from_secs(10);
         let mut last_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
         let mut pressed_keys: Vec<u16> = Vec::with_capacity(16);
+        let mut haptics = SteamHapticsSynthesizer::new();
+        let mut last_haptics_tick = Instant::now() - Duration::from_millis(HAPTICS_INTERVAL_MS);
+        let mut rumble_is_zero = true;
 
         // Synchronisation initiale de la source souhaitée auprès de la RP2350
         let init_cmd = encode_src_command(last_source);
@@ -1131,10 +1433,16 @@ impl SteamControllerWorker {
         while !stop_flag.load(Ordering::Acquire) {
             let loop_start = Instant::now();
             let desired_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
+            let mut haptics_force_tick = false;
 
             // 1. Changement de source actif (G29 <-> Steam Controller)
             if desired_source != last_source {
                 last_source = desired_source;
+                haptics.reset();
+                if let Some(ref mut gp) = gamepad {
+                    gp.set_rumble(0, 0);
+                }
+                rumble_is_zero = true;
                 {
                     let mut st = state.lock();
                     st.armed = false;
@@ -1145,6 +1453,8 @@ impl SteamControllerWorker {
                     st.throttle_crsf = CRSF_CHANNEL_MID;
                     st.brake_crsf = CRSF_CHANNEL_MID;
                     st.clutch_crsf = CRSF_CHANNEL_MID;
+                    st.rumble_left_pct = 0;
+                    st.rumble_right_pct = 0;
                     st.set_toast(format!("CTRL: {}", desired_source.label()));
                 }
                 let cmd = encode_src_command(desired_source);
@@ -1183,11 +1493,14 @@ impl SteamControllerWorker {
                     st.device_path = opened.path().to_string();
                     st.armed = false;
                     st.gear = 0;
+                    st.rumble_left_pct = 0;
+                    st.rumble_right_pct = 0;
                     gamepad = Some(opened);
+                    rumble_is_zero = true;
                 }
             }
 
-            // 3. Lecture non-bloquante des événements evdev
+            // 3. Lecture non-bloquante des événements evdev / hidraw
             pressed_keys.clear();
             let mut disconnected = false;
             if let Some(ref mut gp) = gamepad {
@@ -1197,7 +1510,12 @@ impl SteamControllerWorker {
                 }
             }
             if disconnected {
+                if let Some(ref mut gp) = gamepad {
+                    gp.set_rumble(0, 0);
+                }
                 gamepad = None;
+                haptics.reset();
+                rumble_is_zero = true;
                 let mut st = state.lock();
                 st.connected = false;
                 st.armed = false;
@@ -1210,6 +1528,8 @@ impl SteamControllerWorker {
                 st.throttle_crsf = CRSF_CHANNEL_MID;
                 st.brake_crsf = CRSF_CHANNEL_MID;
                 st.clutch_crsf = CRSF_CHANNEL_MID;
+                st.rumble_left_pct = 0;
+                st.rumble_right_pct = 0;
                 st.set_toast("SC DECONNECTE");
             }
 
@@ -1249,7 +1569,15 @@ impl SteamControllerWorker {
                         for &key in &pressed_keys {
                             st.last_button = key_code_label(key);
                             st.last_button_at = Some(Instant::now());
-                            Self::handle_key_press(key, gas_released, &mut st, &control);
+                            if Self::handle_key_press(
+                                key,
+                                gas_released,
+                                &mut st,
+                                &control,
+                                &mut haptics,
+                            ) {
+                                haptics_force_tick = true;
+                            }
                         }
                         if clutch_pressed && st.clutch_pct == 0 {
                             st.last_button = key_code_label(BTN_GRIPL2);
@@ -1316,11 +1644,66 @@ impl SteamControllerWorker {
                 }
             }
 
+            // 5. Moteur Haptique temps réel à 25 Hz (40 ms) + réactivité immédiate sur événements
+            if rumble_test_flag.swap(false, Ordering::AcqRel) {
+                haptics.trigger_test();
+                haptics_force_tick = true;
+            }
+            let vib_pct = vibration_pct.load(Ordering::Acquire).min(100);
+            if haptics_force_tick
+                || last_haptics_tick.elapsed() >= Duration::from_millis(HAPTICS_INTERVAL_MS)
+            {
+                last_haptics_tick = Instant::now();
+                let roughness = telemetry_state_opt
+                    .as_ref()
+                    .map(|t| t.lock().effective_terrain_roughness())
+                    .unwrap_or(0);
+                let (connected, armed, gear, throt_pct, brk_pct) = {
+                    let st = state.lock();
+                    (
+                        st.connected,
+                        st.armed,
+                        st.gear,
+                        st.throttle_pct,
+                        st.brake_pct,
+                    )
+                };
+                let (left, right) = haptics.compute(
+                    last_haptics_tick,
+                    desired_source == ControlSource::SteamController,
+                    connected,
+                    armed,
+                    gear,
+                    throt_pct,
+                    brk_pct,
+                    roughness,
+                    vib_pct,
+                );
+                if let Some(ref mut gp) = gamepad {
+                    if left > 0 || right > 0 {
+                        gp.set_rumble(left, right);
+                        rumble_is_zero = false;
+                    } else if !rumble_is_zero {
+                        gp.set_rumble(0, 0);
+                        rumble_is_zero = true;
+                    }
+                }
+                let mut st = state.lock();
+                st.vibration_pct = vib_pct;
+                st.rumble_left_pct = ((left as u32 * 100 + 32767) / 65535) as u8;
+                st.rumble_right_pct = ((right as u32 * 100 + 32767) / 65535) as u8;
+            }
+
             let elapsed = loop_start.elapsed();
             let interval = Duration::from_millis(RC_SEND_INTERVAL_MS);
             if elapsed < interval {
                 thread::sleep(interval - elapsed);
             }
+        }
+
+        // Arrêt garanti des moteurs haptiques à la fermeture
+        if let Some(ref mut gp) = gamepad {
+            gp.set_rumble(0, 0);
         }
 
         // À l'arrêt propre, envoyer un état désarmé si le Steam Controller était actif
@@ -1340,23 +1723,29 @@ impl SteamControllerWorker {
         log::info!("[Steam Controller] Thread contrôleur arrêté.");
     }
 
+    /// Retourne `true` si un événement haptique immédiat (armement, désarmement, passage de rapport) a été déclenché.
     fn handle_key_press(
         key: u16,
         gas_released: bool,
         st: &mut SteamControllerState,
         control: &EngineControlHandle,
-    ) {
+        haptics: &mut SteamHapticsSynthesizer,
+    ) -> bool {
         match key {
             // Armement / Désarmement (Start / Menu) — même règle de sécurité que R2 sur G29
             BTN_START => {
                 if st.armed {
                     st.armed = false;
                     st.set_toast("DESARME");
+                    haptics.on_disarm();
                     log::info!("[Steam Controller] Véhicule DÉSARMÉ (Menu/Start).");
+                    return true;
                 } else if st.gear == 0 && gas_released {
                     st.armed = true;
                     st.set_toast("ARME (SC)");
+                    haptics.on_arm();
                     log::info!("[Steam Controller] Véhicule ARMÉ (Menu/Start).");
+                    return true;
                 } else {
                     st.set_toast("ARM REFUSE (N+GAZ 0)");
                     log::warn!(
@@ -1370,6 +1759,10 @@ impl SteamControllerWorker {
                     st.gear += 1;
                     let lbl = st.gear_label();
                     st.set_toast(format!("RAPPORT {}", lbl));
+                    if st.armed {
+                        haptics.on_shift(1);
+                        return true;
+                    }
                 }
             }
             // Boîte séquentielle : Rétrograder (LB ou Palette arrière gauche L4)
@@ -1378,6 +1771,10 @@ impl SteamControllerWorker {
                     st.gear -= 1;
                     let lbl = st.gear_label();
                     st.set_toast(format!("RAPPORT {}", lbl));
+                    if st.armed {
+                        haptics.on_shift(-1);
+                        return true;
+                    }
                 }
             }
             // Actions Cockpit (identiques au mapping G29)
@@ -1415,6 +1812,7 @@ impl SteamControllerWorker {
             }
             _ => {}
         }
+        false
     }
 }
 
@@ -1524,5 +1922,126 @@ mod tests {
         assert_eq!(parsed.steer_raw, -16384);
         assert!(parsed.clutch_pressed);
         assert_eq!(parsed.btn_bytes, [0x41, 0x02, 0x04, 0x00]);
+    }
+
+    #[test]
+    fn test_encode_ibex_rumble_report() {
+        let rep = encode_ibex_rumble_report(0x1234, 0xABCD);
+        assert_eq!(
+            rep,
+            [0x80, 0x00, 0x00, 0x00, 0x34, 0x12, 0x02, 0xCD, 0xAB, 0x00]
+        );
+        let zero = encode_ibex_rumble_report(0, 0);
+        assert_eq!(
+            zero,
+            [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn test_haptics_synthesizer_priorities() {
+        let mut h = SteamHapticsSynthesizer::new();
+        let t0 = h.origin;
+
+        // 1. Silence garanti si désarmé, point mort (N), ou 0%
+        assert_eq!(h.compute(t0, true, true, false, 1, 80, 0, 200, 80), (0, 0));
+        assert_eq!(h.compute(t0, true, true, true, 0, 80, 0, 200, 80), (0, 0));
+        assert_eq!(h.compute(t0, true, true, true, 2, 80, 0, 200, 0), (0, 0));
+        assert_eq!(h.compute(t0, false, true, true, 2, 80, 0, 200, 80), (0, 0));
+
+        // 2. Test manuel UI : 250 ms gauche puis 250 ms droite, même désarmé
+        h.trigger_test_at(t0);
+        let (tl1, tr1) = h.compute(
+            t0 + Duration::from_millis(50),
+            false,
+            true,
+            false,
+            0,
+            0,
+            0,
+            0,
+            60,
+        );
+        assert!(tl1 > 0 && tr1 == 0);
+        let (tl2, tr2) = h.compute(
+            t0 + Duration::from_millis(300),
+            false,
+            true,
+            false,
+            0,
+            0,
+            0,
+            0,
+            60,
+        );
+        assert!(tl2 == 0 && tr2 > 0);
+        // Fin du test après 500 ms -> silence
+        assert_eq!(
+            h.compute(
+                t0 + Duration::from_millis(520),
+                false,
+                true,
+                false,
+                0,
+                0,
+                0,
+                0,
+                60,
+            ),
+            (0, 0)
+        );
+
+        // 3. Montée de rapport : coup sec moteur droit uniquement (70 ms)
+        let t_shift = t0 + Duration::from_secs(1);
+        h.on_shift_at(1, t_shift);
+        let (sl, sr) = h.compute(
+            t_shift + Duration::from_millis(20),
+            true,
+            true,
+            true,
+            2,
+            50,
+            0,
+            0,
+            80,
+        );
+        assert_eq!(sl, 0);
+        assert!(sr > 0);
+
+        // 4. Rétrogradage : coup sec moteur gauche uniquement (70 ms)
+        let t_down = t_shift + Duration::from_millis(100);
+        h.on_shift_at(-1, t_down);
+        let (dl, dr) = h.compute(
+            t_down + Duration::from_millis(20),
+            true,
+            true,
+            true,
+            1,
+            50,
+            0,
+            0,
+            80,
+        );
+        assert!(dl > 0);
+        assert_eq!(dr, 0);
+
+        // 5. Freinage violent ABS (> 70%) : pulsation crête > creux sur les deux moteurs
+        let t_abs_crest = t0 + Duration::from_millis(2000); // 2000 / 40 = 50 (pair -> crête)
+        let t_abs_trough = t0 + Duration::from_millis(2040); // 2040 / 40 = 51 (impair -> creux)
+        let (al1, ar1) = h.compute(t_abs_crest, true, true, true, 2, 0, 95, 0, 80);
+        let (al2, ar2) = h.compute(t_abs_trough, true, true, true, 2, 0, 95, 0, 80);
+        assert!(al1 > al2 && ar1 > ar2 && al1 > 0 && ar1 > 0);
+
+        // 6. Double couche conduite : moteur gauche + grain de roulement droit croissant avec le rapport
+        let t_drv = t0 + Duration::from_secs(3);
+        let (g1_l, g1_r) = h.compute(t_drv, true, true, true, 1, 60, 0, 0, 80);
+        let (g3_l, g3_r) = h.compute(t_drv, true, true, true, 3, 60, 0, 0, 80);
+        assert!(g1_l > 0 && g1_r > 0);
+        assert_eq!(g1_l, g3_l);
+        assert!(g3_r > g1_r);
+
+        // 7. Contribution rugosité terrain sur les deux moteurs (même gaz à 0)
+        let (t_l, t_r) = h.compute(t_drv, true, true, true, 1, 0, 0, 220, 80);
+        assert!(t_l > 0 && t_r > 0);
     }
 }
