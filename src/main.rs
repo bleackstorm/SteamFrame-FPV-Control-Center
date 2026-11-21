@@ -1,4 +1,5 @@
 mod config;
+mod controller;
 mod dome_projection;
 mod dvr;
 mod engine;

@@ -1,3 +1,4 @@
+use crate::controller::ControlSource;
 use crate::g29_bridge::G29State;
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -516,12 +517,22 @@ impl OsdOverlay {
         let _ = write!(gear_buf, "[{}]", g29.gear_label());
         Self::draw_text(rgba, width, height, 32, gear_y, gear_buf.as_str(), scale, gear_color);
 
+        let is_steam = g29.remote_source == ControlSource::SteamController;
         let (arm_lbl, arm_color) = if !g29.is_live() || g29.failsafe {
-            ("G29 FAIL", [255, 65, 65, 255])
+            (
+                if is_steam { "SC FAIL" } else { "G29 FAIL" },
+                [255, 65, 65, 255],
+            )
         } else if g29.armed {
-            ("ARMED", [90, 255, 120, 255])
+            (
+                if is_steam { "SC ARMED" } else { "ARMED" },
+                [90, 255, 120, 255],
+            )
         } else {
-            ("SAFE", [255, 180, 50, 255])
+            (
+                if is_steam { "SC SAFE" } else { "SAFE" },
+                [255, 180, 50, 255],
+            )
         };
         let arm_x = 32 + (4 * 6 * scale as i32);
         Self::draw_text(rgba, width, height, arm_x, gear_y, arm_lbl, scale, arm_color);
