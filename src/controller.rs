@@ -228,7 +228,7 @@ impl Default for SteamControllerState {
             throttle_crsf: CRSF_CHANNEL_MID,
             brake_crsf: CRSF_CHANNEL_MID,
             clutch_crsf: CRSF_CHANNEL_MID,
-            vibration_pct: 50,
+            vibration_pct: 100,
             rumble_left_pct: 0,
             rumble_right_pct: 0,
             packets_sent: 0,

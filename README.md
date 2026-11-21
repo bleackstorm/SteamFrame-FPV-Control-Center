@@ -113,7 +113,7 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, compi
 | `--controller-device` | *(auto)* | Chemin `evdev` explicite du Steam Controller (ex. `/dev/input/event28`, auto-détecté par défaut) |
 | `--controller-expo` / `--controller-deadzone` | `0.25` / `0.08` | Expo cubique et zone morte du stick gauche du Steam Controller |
 | `--controller-invert-steering` | `false` | Inverse le sens de direction du Steam Controller |
-| `--controller-vibration` | `50` | Intensité des vibrations haptiques du Steam Controller (`0` = OFF, `1..=100%`, réglable à chaud dans l'IHM) |
+| `--controller-vibration` | `100` | Intensité des vibrations haptiques du Steam Controller (`0` = OFF, `1..=100%`, réglable à chaud dans l'IHM) |
 | `--telemetry-enabled` / `--telemetry-udp-port` | `false` / `14551` | Active l'OSD et écoute MAVLink / CRSF |
 | `--dvr-dir` / `--dvr-format` / `--dvr-mode` | `recordings` / `mkv` / `copy` | Dossier, conteneur (`mkv`, `mp4`) et mode (`copy`, `composited`) |
 | `--log-file` | `steamframe_fpv.log` | Fichier de journalisation persistant |

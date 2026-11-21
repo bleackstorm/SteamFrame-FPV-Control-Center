@@ -69,7 +69,7 @@ pub struct AppConfig {
     pub controller_invert_steering: bool,
 
     /// Intensité des vibrations haptiques du Steam Controller (0 = désactivé, 1..=100%)
-    #[arg(long, default_value_t = 50)]
+    #[arg(long, default_value_t = 100)]
     pub controller_vibration: u8,
 
     /// Codec vidéo reçu depuis le VRX OpenIPC / Ruby ("h264" ou "h265")
