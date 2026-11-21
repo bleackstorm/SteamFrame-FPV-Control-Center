@@ -313,7 +313,7 @@ impl FpvEngineController {
             telemetry_enabled_flag: Arc::new(AtomicBool::new(initial_telemetry_enabled)),
             head_tracking_enabled_flag: Arc::new(AtomicBool::new(initial_head_tracking_enabled)),
             control_source_flag: Arc::new(AtomicU8::new(ControlSource::G29.as_u8())),
-            controller_vibration_pct: Arc::new(AtomicU8::new(50)),
+            controller_vibration_pct: Arc::new(AtomicU8::new(100)),
             controller_rumble_test: Arc::new(AtomicBool::new(false)),
             worker_handle: None,
         }
