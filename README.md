@@ -1,4 +1,4 @@
-# SteamFrame FPV (`steamframe-fpv` v0.2.0)
+# SteamFrame FPV (`steamframe-fpv` v0.3.0)
 
 Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rust**, conçue pour le casque **Steam Frame** avec :
 
@@ -8,7 +8,7 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
 
 ---
 
-## Architecture & Fonctionnalités (v0.2)
+## Architecture & Fonctionnalités (v0.3)
 
 - **Acquisition Vidéo Résiliente (`src/video_usb.rs`)** : Superviseur GStreamer dédié avec reconnexion automatique (backoff exponentiel), gestion de perte de signal et mire de veille animée si le VRX est hors ligne.
 - **Rendu OpenXR + Vulkan (`src/vulkan_xr.rs`, `src/dome_projection.rs`)** :
