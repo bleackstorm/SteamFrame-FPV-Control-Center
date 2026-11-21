@@ -26,13 +26,36 @@ if ! ip link show "${USB_IFACE}" >/dev/null 2>&1; then
     exit 1
 fi
 
-echo "[3/4] Attribution de l'adresse IP ${HOST_USB_IP} sur ${USB_IFACE}..."
-sudo ip link set dev "${USB_IFACE}" up
-sudo ip addr flush dev "${USB_IFACE}"
-sudo ip addr add "${HOST_USB_IP}" dev "${USB_IFACE}"
+echo "[3/4] Attribution persistante de l'adresse IP ${HOST_USB_IP} sur ${USB_IFACE}..."
+if command -v nmcli >/dev/null 2>&1 && nmcli -t -f RUNNING general 2>/dev/null | grep -qi "running"; then
+    # Profil NetworkManager statique (évite que le timeout DHCP 45s ne coupe la Radxa)
+    # match.driver couvre les MAC aléatoires générées par la Radxa à chaque redémarrage.
+    nmcli connection delete "Radxa-VRX" >/dev/null 2>&1 || true
+    nmcli connection add type ethernet con-name "Radxa-VRX" \
+        match.driver "cdc_ether,rndis_host" \
+        ipv4.method manual \
+        ipv4.addresses "${HOST_USB_IP}" \
+        ipv4.never-default yes \
+        ipv6.method disabled \
+        connection.autoconnect yes \
+        connection.autoconnect-priority 100 >/dev/null
+    nmcli connection up "Radxa-VRX" ifname "${USB_IFACE}" >/dev/null 2>&1 \
+        || nmcli device connect "${USB_IFACE}" >/dev/null
+    echo "  -> Profil NetworkManager 'Radxa-VRX' activé sur ${USB_IFACE} (${HOST_USB_IP}, sans DHCP)."
+else
+    sudo ip link set dev "${USB_IFACE}" up
+    sudo ip addr flush dev "${USB_IFACE}"
+    sudo ip addr add "${HOST_USB_IP}" dev "${USB_IFACE}"
+fi
 
-sudo sysctl -w net.core.rmem_max=8388608 >/dev/null
-sudo sysctl -w net.core.rmem_default=4194304 >/dev/null
+# Augmentation des tampons UDP si sudo non-interactif ou root disponible
+if [ "$(id -u)" -eq 0 ]; then
+    sysctl -w net.core.rmem_max=8388608 >/dev/null 2>&1 || true
+    sysctl -w net.core.rmem_default=4194304 >/dev/null 2>&1 || true
+elif sudo -n true 2>/dev/null; then
+    sudo -n sysctl -w net.core.rmem_max=8388608 >/dev/null 2>&1 || true
+    sudo -n sysctl -w net.core.rmem_default=4194304 >/dev/null 2>&1 || true
+fi
 
 echo "[4/4] Test de communication avec la Radxa Zero 3W (192.168.1.1)..."
 if ping -c 1 -W 1 192.168.1.1 >/dev/null 2>&1; then
