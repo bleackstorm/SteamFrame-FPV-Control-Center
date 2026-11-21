@@ -118,6 +118,8 @@ pub struct EngineControlHandle {
     telemetry_enabled_flag: Arc<AtomicBool>,
     head_tracking_enabled_flag: Arc<AtomicBool>,
     control_source_flag: Arc<AtomicU8>,
+    controller_vibration_pct: Arc<AtomicU8>,
+    controller_rumble_test: Arc<AtomicBool>,
     monitor_ref: Arc<Mutex<RuntimeMonitor>>,
     optical_params: Arc<Mutex<LiveOpticalParams>>,
     dvr_toggle_cmd: Arc<Mutex<Option<bool>>>,
@@ -238,6 +240,32 @@ impl EngineControlHandle {
         );
         Ok(())
     }
+
+    #[allow(dead_code)]
+    pub fn controller_vibration_pct(&self) -> u8 {
+        self.controller_vibration_pct.load(Ordering::Acquire).min(100)
+    }
+
+    /// Modifie à chaud l'intensité des vibrations haptiques du Steam Controller (0..=100%).
+    pub fn set_controller_vibration_pct(&self, pct: u8) {
+        let clamped = pct.min(100);
+        let prev = self
+            .controller_vibration_pct
+            .swap(clamped, Ordering::AcqRel);
+        if prev != clamped {
+            self.monitor_ref.lock().latest_controller.vibration_pct = clamped;
+            log::info!(
+                "[Action Utilisateur] Vibrations Steam Controller réglées sur : {}%",
+                clamped
+            );
+        }
+    }
+
+    /// Déclenche une impulsion de test gauche/droite (250 ms + 250 ms) sur le Steam Controller.
+    pub fn trigger_controller_rumble_test(&self) {
+        self.controller_rumble_test.store(true, Ordering::Release);
+        log::info!("[Action Utilisateur] Test haptique Steam Controller déclenché.");
+    }
 }
 
 pub struct FpvEngineController {
@@ -252,6 +280,8 @@ pub struct FpvEngineController {
     telemetry_enabled_flag: Arc<AtomicBool>,
     head_tracking_enabled_flag: Arc<AtomicBool>,
     control_source_flag: Arc<AtomicU8>,
+    controller_vibration_pct: Arc<AtomicU8>,
+    controller_rumble_test: Arc<AtomicBool>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -283,6 +313,8 @@ impl FpvEngineController {
             telemetry_enabled_flag: Arc::new(AtomicBool::new(initial_telemetry_enabled)),
             head_tracking_enabled_flag: Arc::new(AtomicBool::new(initial_head_tracking_enabled)),
             control_source_flag: Arc::new(AtomicU8::new(ControlSource::G29.as_u8())),
+            controller_vibration_pct: Arc::new(AtomicU8::new(50)),
+            controller_rumble_test: Arc::new(AtomicBool::new(false)),
             worker_handle: None,
         }
     }
@@ -293,6 +325,8 @@ impl FpvEngineController {
             telemetry_enabled_flag: Arc::clone(&self.telemetry_enabled_flag),
             head_tracking_enabled_flag: Arc::clone(&self.head_tracking_enabled_flag),
             control_source_flag: Arc::clone(&self.control_source_flag),
+            controller_vibration_pct: Arc::clone(&self.controller_vibration_pct),
+            controller_rumble_test: Arc::clone(&self.controller_rumble_test),
             monitor_ref: Arc::clone(&self.monitor),
             optical_params: Arc::clone(&self.optical_params),
             dvr_toggle_cmd: Arc::clone(&self.dvr_toggle_cmd),
@@ -354,6 +388,9 @@ impl FpvEngineController {
         let initial_src = ControlSource::from_str(&cfg.control_source);
         self.control_source_flag
             .store(initial_src.as_u8(), Ordering::Relaxed);
+        self.controller_vibration_pct
+            .store(cfg.controller_vibration.min(100), Ordering::Relaxed);
+        self.controller_rumble_test.store(false, Ordering::Relaxed);
 
         *self.optical_params.lock() = LiveOpticalParams {
             camera_fov_deg: cfg.camera_fov_deg,
@@ -409,6 +446,8 @@ impl FpvEngineController {
         let telem_flag_clone = Arc::clone(&self.telemetry_enabled_flag);
         let ht_flag_clone = Arc::clone(&self.head_tracking_enabled_flag);
         let control_source_clone = Arc::clone(&self.control_source_flag);
+        let controller_vib_clone = Arc::clone(&self.controller_vibration_pct);
+        let controller_test_clone = Arc::clone(&self.controller_rumble_test);
 
         let handle = thread::Builder::new()
             .name("fpv-engine-worker".into())
@@ -428,6 +467,8 @@ impl FpvEngineController {
                     telem_flag_clone,
                     ht_flag_clone,
                     control_source_clone,
+                    controller_vib_clone,
+                    controller_test_clone,
                 );
             })
             .expect("Impossible de créer le thread fpv-engine-worker");
@@ -472,13 +513,18 @@ fn sync_telemetry_receiver(
     cfg: &AppConfig,
     telem_enabled: bool,
     telem_slot: &mut RetrySlot<TelemetryReceiver>,
+    shared_telem_state: &Arc<Mutex<TelemetryState>>,
     monitor: &Arc<Mutex<RuntimeMonitor>>,
 ) {
     if telem_enabled && telem_slot.inner.is_none() {
         if !telem_slot.should_retry() {
             return;
         }
-        match TelemetryReceiver::start(&cfg.usb_bind_ip, cfg.telemetry_udp_port) {
+        match TelemetryReceiver::start_with_state(
+            &cfg.usb_bind_ip,
+            cfg.telemetry_udp_port,
+            Arc::clone(shared_telem_state),
+        ) {
             Ok(rx) => {
                 monitor.lock().telemetry_status = SubsystemStatus::Running(format!(
                     "ON - UDP {}:{}",
@@ -751,6 +797,8 @@ fn run_engine_worker(
     telem_enabled_flag: Arc<AtomicBool>,
     ht_enabled_flag: Arc<AtomicBool>,
     control_source_flag: Arc<AtomicU8>,
+    controller_vibration_pct: Arc<AtomicU8>,
+    controller_rumble_test: Arc<AtomicBool>,
 ) {
     let mut active_dvr: Option<Arc<DvrRecorder>> = None;
     log::info!(
@@ -789,6 +837,7 @@ fn run_engine_worker(
         &cfg,
         telem_enabled_flag.load(Ordering::Relaxed),
         &mut telem_rx_opt,
+        &shared_telem_state,
         &monitor,
     );
 
@@ -824,7 +873,7 @@ fn run_engine_worker(
         None
     };
 
-    // 3c. Démarrage du gestionnaire Steam Controller (evdev -> $SRC / $RC sur le même pont UDP)
+    // 3c. Démarrage du gestionnaire Steam Controller (HIDRAW Ibex / evdev -> $SRC / $RC + haptique 0x80)
     let ctrl_cfg = SteamControllerConfig {
         device_override: if cfg.controller_device.trim().is_empty() {
             None
@@ -841,8 +890,11 @@ fn run_engine_worker(
         cfg.nomad_port,
         ctrl_cfg,
         Arc::clone(&control_source_flag),
+        Arc::clone(&controller_vibration_pct),
+        Arc::clone(&controller_rumble_test),
         control_for_ctrl,
         g29_rx_opt.as_ref().map(|rx| rx.state()),
+        Some(Arc::clone(&shared_telem_state)),
     ) {
         Ok(worker) => Some(worker),
         Err(e) => {
@@ -1109,7 +1161,7 @@ fn try_run_openxr_session(
             );
 
             let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
-            sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
+            sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, shared_telem_state, monitor);
 
             let ht_on = ht_enabled_flag.load(Ordering::Relaxed);
             sync_head_tracker(cfg, ht_on, head_tracker_opt, monitor);
@@ -1544,7 +1596,7 @@ fn run_desktop_fallback_loop(
         );
 
         let telem_on = telem_enabled_flag.load(Ordering::Relaxed);
-        sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, monitor);
+        sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, shared_telem_state, monitor);
 
         let ht_on = ht_enabled_flag.load(Ordering::Relaxed);
         sync_head_tracker(cfg, ht_on, head_tracker_opt, monitor);
