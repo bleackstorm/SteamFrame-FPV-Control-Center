@@ -58,6 +58,11 @@ pub struct TelemetryState {
     pub rssi_dbm: i8,
     pub packets_received: u64,
     pub last_update: Option<Instant>,
+    /// Rugosité terrain dérivée de l'attitude Pitch/Roll (0..255) pour le retour haptique
+    pub terrain_roughness: u8,
+    pub prev_pitch_rad: Option<f32>,
+    pub prev_roll_rad: Option<f32>,
+    pub last_attitude_update: Option<Instant>,
 }
 
 impl Default for TelemetryState {
@@ -77,6 +82,59 @@ impl Default for TelemetryState {
             rssi_dbm: -50,
             packets_received: 0,
             last_update: None,
+            terrain_roughness: 0,
+            prev_pitch_rad: None,
+            prev_roll_rad: None,
+            last_attitude_update: None,
+        }
+    }
+}
+
+impl TelemetryState {
+    /// Calcule la rugosité du terrain (0..255) à partir de la dérivée Pitch/Roll,
+    /// alignée sur l'algorithme du firmware RP2350 (seuil mort 0.006 rad ≈ 0.35°, saturation 0.045 rad).
+    pub fn update_attitude_roughness(&mut self, pitch_rad: f32, roll_rad: f32) {
+        const DEADBAND_RAD: f32 = 0.006;
+        const SATURATION_RAD: f32 = 0.045;
+
+        let now = Instant::now();
+        if let (Some(prev_p), Some(prev_r)) = (self.prev_pitch_rad, self.prev_roll_rad) {
+            let delta = (pitch_rad - prev_p).abs() + (roll_rad - prev_r).abs();
+            let instant = if delta <= DEADBAND_RAD {
+                0u8
+            } else {
+                let norm = ((delta - DEADBAND_RAD) / (SATURATION_RAD - DEADBAND_RAD)).clamp(0.0, 1.0);
+                (norm * 255.0).round() as u8
+            };
+            // Attaque instantanée sur choc, décroissance douce entre trames
+            self.terrain_roughness = if instant >= self.terrain_roughness {
+                instant
+            } else {
+                ((self.terrain_roughness as u16 * 3 + instant as u16) / 4) as u8
+            };
+        } else {
+            self.terrain_roughness = 0;
+        }
+        self.prev_pitch_rad = Some(pitch_rad);
+        self.prev_roll_rad = Some(roll_rad);
+        self.last_attitude_update = Some(now);
+    }
+
+    /// Retourne la rugosité terrain active avec décroissance linéaire entre 200 ms et 500 ms sans nouvelle attitude.
+    pub fn effective_terrain_roughness(&self) -> u8 {
+        if self.terrain_roughness == 0 {
+            return 0;
+        }
+        let Some(last) = self.last_attitude_update else {
+            return 0;
+        };
+        let elapsed_ms = Instant::now().saturating_duration_since(last).as_millis() as u64;
+        if elapsed_ms <= 200 {
+            self.terrain_roughness
+        } else if elapsed_ms >= 500 {
+            0
+        } else {
+            ((self.terrain_roughness as u64 * (500 - elapsed_ms)) / 300) as u8
         }
     }
 }
@@ -89,6 +147,7 @@ pub struct TelemetryReceiver {
 }
 
 impl TelemetryReceiver {
+    #[allow(dead_code)]
     pub fn start(bind_ip: &str, port: u16) -> Result<Self> {
         Self::start_with_state(bind_ip, port, Arc::new(Mutex::new(TelemetryState::default())))
     }
@@ -250,6 +309,9 @@ impl TelemetryReceiver {
                 st.drone_pitch_rad = f32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
                 let yaw_rad = f32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
                 st.drone_heading_deg = yaw_rad.to_degrees().rem_euclid(360.0);
+                let pitch = st.drone_pitch_rad;
+                let roll = st.drone_roll_rad;
+                st.update_attitude_roughness(pitch, roll);
             }
             74 if payload.len() >= 20 => {
                 st.groundspeed_ms = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
@@ -296,6 +358,9 @@ impl TelemetryReceiver {
                 st.drone_pitch_rad = pitch_10000 as f32 / 10000.0;
                 st.drone_roll_rad = roll_10000 as f32 / 10000.0;
                 st.drone_heading_deg = (yaw_10000 as f32 / 10000.0).to_degrees().rem_euclid(360.0);
+                let pitch = st.drone_pitch_rad;
+                let roll = st.drone_roll_rad;
+                st.update_attitude_roughness(pitch, roll);
             }
             _ => {}
         }
@@ -833,5 +898,34 @@ mod tests {
         assert!((st.battery_voltage_v - 16.8).abs() < 0.01);
         assert!((st.battery_current_a - 12.5).abs() < 0.01);
         assert_eq!(st.battery_remaining_pct, 75);
+    }
+
+    #[test]
+    fn test_crsf_attitude_terrain_roughness() {
+        let state = Arc::new(Mutex::new(TelemetryState::default()));
+
+        let make_att_frame = |pitch_10000: i16, roll_10000: i16| -> [u8; 10] {
+            let mut f = [0u8; 10];
+            f[0] = 0xEA;
+            f[1] = 8; // type(1) + payload(6) + crc(1)
+            f[2] = 0x1E;
+            f[3..5].copy_from_slice(&pitch_10000.to_be_bytes());
+            f[5..7].copy_from_slice(&roll_10000.to_be_bytes());
+            f[7..9].copy_from_slice(&0i16.to_be_bytes());
+            f[9] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&f[2..9]);
+            f
+        };
+
+        // Première trame : initialise la référence -> rugosité 0
+        TelemetryReceiver::parse_datagram(&make_att_frame(0, 0), &state);
+        assert_eq!(state.lock().effective_terrain_roughness(), 0);
+
+        // Micro-bruit sous le seuil de 60 (0.006 rad) -> filtré à 0
+        TelemetryReceiver::parse_datagram(&make_att_frame(20, 20), &state);
+        assert_eq!(state.lock().effective_terrain_roughness(), 0);
+
+        // Grosse secousse (> 450 -> saturation à 255)
+        TelemetryReceiver::parse_datagram(&make_att_frame(300, 300), &state);
+        assert_eq!(state.lock().effective_terrain_roughness(), 255);
     }
 }

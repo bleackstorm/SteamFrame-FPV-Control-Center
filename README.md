@@ -1,4 +1,4 @@
-# SteamFrame FPV (`steamframe-fpv` v0.2.0)
+# SteamFrame FPV (`steamframe-fpv` v0.3.0)
 
 Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rust**, conçue pour le casque **Steam Frame** avec :
 
@@ -8,7 +8,7 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
 
 ---
 
-## Architecture & Fonctionnalités (v0.2)
+## Architecture & Fonctionnalités (v0.3)
 
 - **Acquisition Vidéo Résiliente (`src/video_usb.rs`)** : Superviseur GStreamer dédié avec reconnexion automatique (backoff exponentiel), gestion de perte de signal et mire de veille animée si le VRX est hors ligne.
 - **Rendu OpenXR + Vulkan (`src/vulkan_xr.rs`, `src/dome_projection.rs`)** :
@@ -21,7 +21,7 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
   - **`crsf`** : Trames `RC_CHANNELS_PACKED (0x16)` (11 bits `172..1811`).
   - **`mavlink`** : `MAVLink v1 RC_CHANNELS_OVERRIDE` + `HEARTBEAT` (ex. `elrs_txbp.local:14555`).
   - **Commandes volant G29 (`$G29` / `$G29_EVT`)** : Tare Head-Tracking (`Cross`/`PS`/`R3`), DVR (`Share`/`Circle`), OSD (`Triangle`), Projection VR (`Square`), Trim Pan/Tilt (`D-Pad`) et affichage rapport engagé / armement / pédales dans le HUD.
-  - **Support Steam Controller (`src/controller.rs`, bascule à chaud G29 ⇄ Steam Controller)** : Lecture Linux `evdev` native (dongle sans fil `Steam Controller Puck`, USB ou gamepad standard) avec boîte séquentielle `R/N/1/2/3`, sécurité d'armement, mêmes raccourcis cockpit et injection `$SRC,EXT` / `$RC,...` à `100 Hz` vers la RP2350 via le pont UDP `14552`.
+  - **Support Steam Controller & Haptique 25 Hz (`src/controller.rs`, bascule à chaud G29 ⇄ Steam Controller)** : Lecture Linux **HIDRAW Ibex `0x42` natif** (`28de:1302..1305` / Puck, contournant le Lizard Mode) avec repli `evdev`, boîte séquentielle `R/N/1/2/3`, sécurité d'armement, mêmes raccourcis cockpit, injection `$SRC,EXT` / `$RC,...` à `100 Hz` vers la RP2350 et **retours haptiques natifs Output Report `0x80`** (armement, passages de rapports gauche/droite, ABS > 70 %, grondement moteur, grain de roulement & rugosité terrain CRSF `0x1E` / MAVLink).
 - **Télémétrie & OSD Vectoriel (`src/telemetry_osd.rs`)** :
   - Décodage unifié depuis le port UDP `14552` (`$CRSF,<HEX>` remonté par `g29_crsf` via la Radxa) **et/ou** le port UDP `14551` (MAVLink v1/v2 & CRSF) avec validation **CRC-16 / CRC-8 DVB-S2**.
   - Incrustation OSD zéro-allocation (`StackStr`) : horizon artificiel, ruban de cap, radar gimbal Pan/Tilt, tension/courant batterie, LQ/RSSI, vitesse, altitude/VSI, mode de projection et indicateur `REC`.
@@ -113,6 +113,7 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, compi
 | `--controller-device` | *(auto)* | Chemin `evdev` explicite du Steam Controller (ex. `/dev/input/event28`, auto-détecté par défaut) |
 | `--controller-expo` / `--controller-deadzone` | `0.25` / `0.08` | Expo cubique et zone morte du stick gauche du Steam Controller |
 | `--controller-invert-steering` | `false` | Inverse le sens de direction du Steam Controller |
+| `--controller-vibration` | `100` | Intensité des vibrations haptiques du Steam Controller (`0` = OFF, `1..=100%`, réglable à chaud dans l'IHM) |
 | `--telemetry-enabled` / `--telemetry-udp-port` | `false` / `14551` | Active l'OSD et écoute MAVLink / CRSF |
 | `--dvr-dir` / `--dvr-format` / `--dvr-mode` | `recordings` / `mkv` / `copy` | Dossier, conteneur (`mkv`, `mp4`) et mode (`copy`, `composited`) |
 | `--log-file` | `steamframe_fpv.log` | Fichier de journalisation persistant |
