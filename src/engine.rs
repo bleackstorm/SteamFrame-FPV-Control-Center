@@ -1,4 +1,7 @@
 use crate::config::AppConfig;
+use crate::controller::{
+    ControlSource, SteamControllerConfig, SteamControllerState, SteamControllerWorker,
+};
 use crate::dome_projection::{DomeWarpLut, ProjectionMode};
 use crate::dvr::{DvrContainer, DvrMode, DvrRecorder};
 use crate::g29_bridge::{G29BridgeReceiver, G29State};
@@ -10,7 +13,7 @@ use anyhow::{Context, Result};
 use glam::{EulerRot, Quat};
 use openxr as xr;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -48,6 +51,8 @@ pub struct RuntimeMonitor {
     pub nomad_wifi_status: SubsystemStatus,
     pub telemetry_status: SubsystemStatus,
     pub g29_status: SubsystemStatus,
+    pub controller_status: SubsystemStatus,
+    pub active_control_source: ControlSource,
     pub dvr_status: SubsystemStatus,
     pub dvr_recording: bool,
     pub dvr_elapsed_secs: u64,
@@ -60,6 +65,7 @@ pub struct RuntimeMonitor {
     pub latest_head_pose: HeadPoseSample,
     pub latest_telemetry: TelemetryState,
     pub latest_g29: G29State,
+    pub latest_controller: SteamControllerState,
     pub preview_rgba: Vec<u8>,
     pub preview_width: u32,
     pub preview_height: u32,
@@ -77,6 +83,8 @@ impl Default for RuntimeMonitor {
             nomad_wifi_status: SubsystemStatus::Stopped,
             telemetry_status: SubsystemStatus::Disabled,
             g29_status: SubsystemStatus::Disabled,
+            controller_status: SubsystemStatus::Disabled,
+            active_control_source: ControlSource::G29,
             dvr_status: SubsystemStatus::Stopped,
             dvr_recording: false,
             dvr_elapsed_secs: 0,
@@ -89,6 +97,7 @@ impl Default for RuntimeMonitor {
             latest_head_pose: HeadPoseSample::default(),
             latest_telemetry: TelemetryState::default(),
             latest_g29: G29State::default(),
+            latest_controller: SteamControllerState::default(),
             preview_rgba: Vec::new(),
             preview_width: 0,
             preview_height: 0,
@@ -108,6 +117,8 @@ pub struct EngineControlHandle {
     recenter_flag: Arc<AtomicBool>,
     telemetry_enabled_flag: Arc<AtomicBool>,
     head_tracking_enabled_flag: Arc<AtomicBool>,
+    control_source_flag: Arc<AtomicU8>,
+    monitor_ref: Arc<Mutex<RuntimeMonitor>>,
     optical_params: Arc<Mutex<LiveOpticalParams>>,
     dvr_toggle_cmd: Arc<Mutex<Option<bool>>>,
     dvr_config: Arc<Mutex<DvrConfig>>,
@@ -191,6 +202,42 @@ impl EngineControlHandle {
         *self.dvr_toggle_cmd.lock() = Some(next);
         next
     }
+
+    pub fn active_control_source(&self) -> ControlSource {
+        ControlSource::from_u8(self.control_source_flag.load(Ordering::Acquire))
+    }
+
+    /// Bascule la source de conduite (Volant G29 <-> Steam Controller).
+    /// Refusé par sécurité tant que le véhicule est armé.
+    pub fn set_control_source(&self, target: ControlSource) -> Result<(), String> {
+        let current = self.active_control_source();
+        if current == target {
+            return Ok(());
+        }
+        {
+            let mon = self.monitor_ref.lock();
+            let armed_now = match current {
+                ControlSource::G29 => mon.latest_g29.is_live() && mon.latest_g29.armed,
+                ControlSource::SteamController => mon.latest_controller.armed,
+            };
+            if armed_now {
+                let msg = format!(
+                    "Bascule vers {} refusée : désarmez d'abord le véhicule !",
+                    target.label()
+                );
+                log::warn!("[Contrôleur] {}", msg);
+                return Err(msg);
+            }
+        }
+        self.control_source_flag
+            .store(target.as_u8(), Ordering::Release);
+        self.monitor_ref.lock().active_control_source = target;
+        log::info!(
+            "[Action Utilisateur] Source de conduite basculée sur : {}",
+            target.label()
+        );
+        Ok(())
+    }
 }
 
 pub struct FpvEngineController {
@@ -204,6 +251,7 @@ pub struct FpvEngineController {
     recenter_flag: Arc<AtomicBool>,
     telemetry_enabled_flag: Arc<AtomicBool>,
     head_tracking_enabled_flag: Arc<AtomicBool>,
+    control_source_flag: Arc<AtomicU8>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -234,6 +282,7 @@ impl FpvEngineController {
             recenter_flag: Arc::new(AtomicBool::new(false)),
             telemetry_enabled_flag: Arc::new(AtomicBool::new(initial_telemetry_enabled)),
             head_tracking_enabled_flag: Arc::new(AtomicBool::new(initial_head_tracking_enabled)),
+            control_source_flag: Arc::new(AtomicU8::new(ControlSource::G29.as_u8())),
             worker_handle: None,
         }
     }
@@ -243,6 +292,8 @@ impl FpvEngineController {
             recenter_flag: Arc::clone(&self.recenter_flag),
             telemetry_enabled_flag: Arc::clone(&self.telemetry_enabled_flag),
             head_tracking_enabled_flag: Arc::clone(&self.head_tracking_enabled_flag),
+            control_source_flag: Arc::clone(&self.control_source_flag),
+            monitor_ref: Arc::clone(&self.monitor),
             optical_params: Arc::clone(&self.optical_params),
             dvr_toggle_cmd: Arc::clone(&self.dvr_toggle_cmd),
             dvr_config: Arc::clone(&self.dvr_config),
@@ -300,6 +351,9 @@ impl FpvEngineController {
             .store(cfg.telemetry_enabled, Ordering::Relaxed);
         self.head_tracking_enabled_flag
             .store(cfg.head_tracking_enabled, Ordering::Relaxed);
+        let initial_src = ControlSource::from_str(&cfg.control_source);
+        self.control_source_flag
+            .store(initial_src.as_u8(), Ordering::Relaxed);
 
         *self.optical_params.lock() = LiveOpticalParams {
             camera_fov_deg: cfg.camera_fov_deg,
@@ -338,9 +392,12 @@ impl FpvEngineController {
             } else {
                 SubsystemStatus::Disabled
             };
+            mon.active_control_source = initial_src;
+            mon.controller_status = SubsystemStatus::Starting;
         }
 
         let control_for_g29 = self.control_handle();
+        let control_for_ctrl = self.control_handle();
         let monitor_clone = Arc::clone(&self.monitor);
         let optical_clone = Arc::clone(&self.optical_params);
         let dvr_cmd_clone = Arc::clone(&self.dvr_toggle_cmd);
@@ -351,6 +408,7 @@ impl FpvEngineController {
         let recenter_clone = Arc::clone(&self.recenter_flag);
         let telem_flag_clone = Arc::clone(&self.telemetry_enabled_flag);
         let ht_flag_clone = Arc::clone(&self.head_tracking_enabled_flag);
+        let control_source_clone = Arc::clone(&self.control_source_flag);
 
         let handle = thread::Builder::new()
             .name("fpv-engine-worker".into())
@@ -364,10 +422,12 @@ impl FpvEngineController {
                     dvr_rec_flag_clone,
                     head_trim_clone,
                     control_for_g29,
+                    control_for_ctrl,
                     stop_clone,
                     recenter_clone,
                     telem_flag_clone,
                     ht_flag_clone,
+                    control_source_clone,
                 );
             })
             .expect("Impossible de créer le thread fpv-engine-worker");
@@ -628,6 +688,53 @@ fn sync_g29_status(
     st
 }
 
+fn sync_controller_status(
+    control_source_flag: &Arc<AtomicU8>,
+    ctrl_worker_opt: Option<&SteamControllerWorker>,
+    g29_snapshot: &G29State,
+    monitor: &Arc<Mutex<RuntimeMonitor>>,
+) -> G29State {
+    let active_src = ControlSource::from_u8(control_source_flag.load(Ordering::Acquire));
+    let ctrl_state = ctrl_worker_opt
+        .map(|w| w.state().lock().clone())
+        .unwrap_or_default();
+
+    let status = match active_src {
+        ControlSource::SteamController => {
+            if ctrl_state.connected {
+                SubsystemStatus::Running(format!(
+                    "{} ([{}], {})",
+                    ctrl_state.device_name,
+                    ctrl_state.gear_label(),
+                    if ctrl_state.armed { "ARMED" } else { "SAFE" }
+                ))
+            } else {
+                SubsystemStatus::Warning("Steam Controller non détecté".to_string())
+            }
+        }
+        ControlSource::G29 => {
+            if ctrl_state.connected {
+                SubsystemStatus::Stopped
+            } else {
+                SubsystemStatus::Disabled
+            }
+        }
+    };
+
+    {
+        let mut mon = monitor.lock();
+        mon.active_control_source = active_src;
+        mon.controller_status = status;
+        mon.latest_controller = ctrl_state.clone();
+    }
+
+    if active_src == ControlSource::SteamController {
+        ctrl_state.to_hud_g29_state(g29_snapshot.is_live() && g29_snapshot.failsafe)
+    } else {
+        g29_snapshot.clone()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_engine_worker(
     cfg: AppConfig,
@@ -638,10 +745,12 @@ fn run_engine_worker(
     dvr_rec_flag: Arc<AtomicBool>,
     head_trim_deg: Arc<Mutex<(f32, f32)>>,
     control_for_g29: EngineControlHandle,
+    control_for_ctrl: EngineControlHandle,
     stop_flag: Arc<AtomicBool>,
     recenter_flag: Arc<AtomicBool>,
     telem_enabled_flag: Arc<AtomicBool>,
     ht_enabled_flag: Arc<AtomicBool>,
+    control_source_flag: Arc<AtomicU8>,
 ) {
     let mut active_dvr: Option<Arc<DvrRecorder>> = None;
     log::info!(
@@ -715,6 +824,34 @@ fn run_engine_worker(
         None
     };
 
+    // 3c. Démarrage du gestionnaire Steam Controller (evdev -> $SRC / $RC sur le même pont UDP)
+    let ctrl_cfg = SteamControllerConfig {
+        device_override: if cfg.controller_device.trim().is_empty() {
+            None
+        } else {
+            Some(cfg.controller_device.clone())
+        },
+        steering_deadzone: cfg.controller_deadzone,
+        steering_expo: cfg.controller_expo,
+        trigger_deadzone: 0.05,
+        invert_steering: cfg.controller_invert_steering,
+    };
+    let ctrl_worker_opt = match SteamControllerWorker::start(
+        &cfg.nomad_ip,
+        cfg.nomad_port,
+        ctrl_cfg,
+        Arc::clone(&control_source_flag),
+        control_for_ctrl,
+        g29_rx_opt.as_ref().map(|rx| rx.state()),
+    ) {
+        Ok(worker) => Some(worker),
+        Err(e) => {
+            log::error!("[Steam Controller] Erreur démarrage worker : {}", e);
+            monitor.lock().controller_status = SubsystemStatus::Error(format!("{}", e));
+            None
+        }
+    };
+
     // 4. Tentative d'initialisation OpenXR sur le Steam Frame (sauf si mode VR désactivé / headless)
     let fallback_needed = if cfg.headless {
         log::info!("[OpenXR] Mode VR désactivé (Mode Bureau léger actif).");
@@ -734,11 +871,13 @@ fn run_engine_worker(
             &recenter_flag,
             &telem_enabled_flag,
             &ht_enabled_flag,
+            &control_source_flag,
             video_rx_opt.as_ref(),
             &mut telem_rx_opt,
             &shared_telem_state,
             &mut head_tracker_opt,
             g29_rx_opt.as_ref(),
+            ctrl_worker_opt.as_ref(),
         );
 
         if !stop_flag.load(Ordering::Acquire) {
@@ -779,11 +918,13 @@ fn run_engine_worker(
             &recenter_flag,
             &telem_enabled_flag,
             &ht_enabled_flag,
+            &control_source_flag,
             video_rx_opt.as_ref(),
             &mut telem_rx_opt,
             &shared_telem_state,
             &mut head_tracker_opt,
             g29_rx_opt.as_ref(),
+            ctrl_worker_opt.as_ref(),
         );
     }
 
@@ -811,11 +952,13 @@ fn try_run_openxr_session(
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
     ht_enabled_flag: &Arc<AtomicBool>,
+    control_source_flag: &Arc<AtomicU8>,
     video_rx_opt: Option<&UsbVideoReceiver>,
     telem_rx_opt: &mut RetrySlot<TelemetryReceiver>,
     shared_telem_state: &Arc<Mutex<TelemetryState>>,
     head_tracker_opt: &mut RetrySlot<NomadHeadTracker>,
     g29_rx_opt: Option<&G29BridgeReceiver>,
+    ctrl_worker_opt: Option<&SteamControllerWorker>,
 ) -> Result<()> {
     let entry = unsafe {
         xr::Entry::load().context("libopenxr_loader.so introuvable sur ce système (normal sur PC sans SteamVR)")?
@@ -1148,6 +1291,12 @@ fn try_run_openxr_session(
 
             dvr_rec_flag.store(active_dvr.is_some(), Ordering::Release);
             let g29_snapshot = sync_g29_status(cfg, g29_rx_opt, monitor);
+            let hud_ctrl_snapshot = sync_controller_status(
+                control_source_flag,
+                ctrl_worker_opt,
+                &g29_snapshot,
+                monitor,
+            );
 
             let mut telem_snapshot = telem_rx_opt
                 .inner
@@ -1172,7 +1321,7 @@ fn try_run_openxr_session(
                     cfg.video_width,
                     cfg.video_height,
                     &telem_snapshot,
-                    &g29_snapshot,
+                    &hud_ctrl_snapshot,
                     current_pose.pan_deg,
                     current_pose.tilt_deg,
                     current_pose.roll_deg,
@@ -1341,11 +1490,13 @@ fn run_desktop_fallback_loop(
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
     ht_enabled_flag: &Arc<AtomicBool>,
+    control_source_flag: &Arc<AtomicU8>,
     video_rx_opt: Option<&UsbVideoReceiver>,
     telem_rx_opt: &mut RetrySlot<TelemetryReceiver>,
     shared_telem_state: &Arc<Mutex<TelemetryState>>,
     head_tracker_opt: &mut RetrySlot<NomadHeadTracker>,
     g29_rx_opt: Option<&G29BridgeReceiver>,
+    ctrl_worker_opt: Option<&SteamControllerWorker>,
 ) {
     let mut dome_lut = DomeWarpLut::new(
         cfg.video_width,
@@ -1469,6 +1620,12 @@ fn run_desktop_fallback_loop(
 
         dvr_rec_flag.store(active_dvr.is_some(), Ordering::Release);
         let g29_snapshot = sync_g29_status(cfg, g29_rx_opt, monitor);
+        let hud_ctrl_snapshot = sync_controller_status(
+            control_source_flag,
+            ctrl_worker_opt,
+            &g29_snapshot,
+            monitor,
+        );
 
         let mut telem_snapshot = telem_rx_opt
             .inner
@@ -1493,7 +1650,7 @@ fn run_desktop_fallback_loop(
                 cfg.video_width,
                 cfg.video_height,
                 &telem_snapshot,
-                &g29_snapshot,
+                &hud_ctrl_snapshot,
                 current_pose.pan_deg,
                 current_pose.tilt_deg,
                 current_pose.roll_deg,

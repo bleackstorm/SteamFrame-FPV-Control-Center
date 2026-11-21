@@ -21,10 +21,10 @@ Firmware dual-core pour **Waveshare RP2350-USB-A** transformant un volant **Logi
 ```
 
 ### Ce qui est centralisé sur la RP2350 :
-1. **Pilotage G29 (`CH1..CH5`)** : Volant (`CH1`), Accélérateur avec boîte séquentielle R/N/1/2/3 (`CH2`), Frein (`CH3`), Embrayage (`CH4`), Armement R2 (`CH5`).
+1. **Pilotage G29 (`CH1..CH5`) ou Steam Controller externe (`$SRC,EXT` + `$RC,...`)** : Volant/Stick (`CH1`), Accélérateur avec boîte séquentielle R/N/1/2/3 (`CH2`), Frein (`CH3`), Embrayage (`CH4`), Armement (`CH5`). En mode `EXT`, la RP2350 applique un **watchdog failsafe de `400 ms`** sur `$RC` et fonctionne même si le G29 est débranché.
 2. **Mixage Head-Tracking (`CH6..CH8`)** : Réception des trames `$HT,<pan>,<tilt>,<roll>` (valeurs CRSF `172..1811`, neutre `992`) depuis le casque via la Radxa Zero 3W (`Serial2` à `460 800 bauds` ou `Serial` USB-C), avec **watchdog de recentrage automatique à `500 ms`**.
 3. **Relais Télémétrie & État Cockpit** :
-   - État G29 à 20 Hz (`$G29,ARM=...,GEAR=...,THROT=...,BRAKE=...,FFB=...,VIB=...,FAIL=...`).
+   - État actif à 20 Hz (`$G29,ARM=...,GEAR=...,THROT=...,BRAKE=...,FFB=...,VIB=...,FAIL=...,SRC=G29|EXT`).
    - Événements boutons immédiats (`$G29_EVT,BTN=...`) pour piloter l'OSD, le DVR, le mode de projection VR et la Tare Head-Tracking depuis le volant.
    - Relais complet des trames CRSF valides reçues sur `GP1` (`$CRSF,<HEX>`) vers l'OSD de `steamframe-fpv`, tout en conservant le calcul local de rugosité (`0x1E`) pour le retour de force haptique du volant.
 
@@ -76,6 +76,8 @@ Firmware dual-core pour **Waveshare RP2350-USB-A** transformant un volant **Logi
 
 | Commande | Description |
 | :--- | :--- |
+| `$SRC,G29` / `$SRC,EXT` | Bascule la source de conduite active (Volant G29 ou Steam Controller externe, désarmé uniquement) |
+| `$RC,<dir>,<gaz>,<frn>,<emb>,<arm>,<gear>` | Injecte la conduite externe (`CH1..CH5`, valeurs CRSF `172..1811`, watchdog `400 ms`) en mode `EXT` |
 | `$HT,<pan>,<tilt>,<roll>` | Injecte le Head-Tracking sur `CH6, CH7, CH8` (`172..1811`) |
 | `D=<0..255>` | Règle la dureté du ressort FFB (sauvegarde différée si armé) |
 | `T=<0..100>` | Règle l'intensité des vibrations haptiques (`0` = désactivé) |

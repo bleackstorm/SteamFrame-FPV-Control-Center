@@ -48,6 +48,26 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 14552)]
     pub g29_udp_port: u16,
 
+    /// Source active de pilotage : "g29" (Volant Logitech G29) ou "steam" (Steam Controller via PC/Steam Frame)
+    #[arg(long, default_value = "g29")]
+    pub control_source: String,
+
+    /// Périphérique evdev explicite pour le Steam Controller (vide = détection automatique)
+    #[arg(long, default_value = "")]
+    pub controller_device: String,
+
+    /// Expo de direction du Steam Controller (0.0 = linéaire, 0.25 = doux au centre, max 0.8)
+    #[arg(long, default_value_t = 0.25)]
+    pub controller_expo: f32,
+
+    /// Zone morte du stick gauche du Steam Controller (0.0..0.45)
+    #[arg(long, default_value_t = 0.08)]
+    pub controller_deadzone: f32,
+
+    /// Inverser le sens de direction du Steam Controller
+    #[arg(long, default_value_t = false)]
+    pub controller_invert_steering: bool,
+
     /// Codec vidéo reçu depuis le VRX OpenIPC / Ruby ("h264" ou "h265")
     #[arg(long, default_value = "h264")]
     pub codec: String,
