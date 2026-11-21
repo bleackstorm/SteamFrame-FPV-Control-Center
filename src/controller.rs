@@ -1,0 +1,1140 @@
+use crate::engine::EngineControlHandle;
+use crate::g29_bridge::G29State;
+use crate::nomad_elrs::{CRSF_CHANNEL_MAX, CRSF_CHANNEL_MID, CRSF_CHANNEL_MIN};
+use anyhow::{anyhow, Result};
+use parking_lot::Mutex;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+// =========================================================================
+// CONSTANTES EVDEV LINUX (identiques sur x86_64 et aarch64)
+// =========================================================================
+const EV_KEY: u16 = 0x01;
+const EV_ABS: u16 = 0x03;
+
+const ABS_X: u16 = 0x00;
+const ABS_Z: u16 = 0x02;
+const ABS_RZ: u16 = 0x05;
+const ABS_HAT2X: u16 = 0x14; // 20 : Gâchette droite (R2) sur hid-steam (Steam Controller / Deck)
+const ABS_HAT2Y: u16 = 0x15; // 21 : Gâchette gauche (L2) sur hid-steam (Steam Controller / Deck)
+
+const BTN_SOUTH: u16 = 304; // A
+const BTN_EAST: u16 = 305; // B
+const BTN_NORTH: u16 = 307; // Y
+const BTN_WEST: u16 = 308; // X
+const BTN_TL: u16 = 310; // LB (Rétrograder)
+const BTN_TR: u16 = 311; // RB (Monter un rapport)
+const BTN_SELECT: u16 = 314; // View / Back
+const BTN_START: u16 = 315; // Menu / Start (Armement / Désarmement)
+const BTN_MODE: u16 = 316; // Bouton Steam
+const BTN_THUMBR: u16 = 318; // R3
+const BTN_DPAD_UP: u16 = 544;
+const BTN_DPAD_DOWN: u16 = 545;
+const BTN_DPAD_LEFT: u16 = 546;
+const BTN_DPAD_RIGHT: u16 = 547;
+const BTN_GRIPL: u16 = 548; // Palette arrière gauche L4 (Rétrograder)
+const BTN_GRIPR: u16 = 549; // Palette arrière droite R4 (Monter un rapport)
+const BTN_GRIPL2: u16 = 550; // Palette arrière basse gauche L5 (Embrayage)
+
+const INPUT_PROP_ACCELEROMETER: usize = 6;
+const VALVE_VENDOR_ID: u16 = 0x28de;
+const O_NONBLOCK_FLAG: i32 = 0x800; // O_NONBLOCK sur Linux x86_64 et aarch64
+
+// Plages de gaz progressives identiques au firmware RP2350 (g29_crsf.ino)
+const GAZ_AVANT_MIN: u16 = 1065;
+const GAZ_AVANT_MAX_PAR_VITESSE: [u16; 3] = [
+    1100, // 1ère vitesse (Manœuvre)
+    1150, // 2ème vitesse (Normale)
+    1220, // 3ème vitesse (Rapide)
+];
+const GAZ_ARRIERE_MIN: u16 = 905;
+const GAZ_ARRIERE_MAX: u16 = 850;
+
+const TOAST_DURATION_MS: u64 = 1500;
+const RC_SEND_INTERVAL_MS: u64 = 10; // 100 Hz vers RP2350
+const SRC_RESYNC_INTERVAL_MS: u64 = 500;
+const DEVICE_RESCAN_INTERVAL_MS: u64 = 1000;
+
+extern "C" {
+    fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LinuxInputEvent {
+    tv_sec: std::ffi::c_long,
+    tv_usec: std::ffi::c_long,
+    ev_type: u16,
+    code: u16,
+    value: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+struct LinuxInputAbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+fn eviocgabs(abs_code: u16) -> std::ffi::c_ulong {
+    // _IOR('E', 0x40 + abs_code, struct input_absinfo) = 0x8018_4540 + abs_code
+    (0x8018_4540u64 + abs_code as u64) as std::ffi::c_ulong
+}
+
+// =========================================================================
+// TYPES PUBLICS : SOURCE DE CONTRÔLE & ÉTAT STEAM CONTROLLER
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ControlSource {
+    G29 = 0,
+    SteamController = 1,
+}
+
+impl Default for ControlSource {
+    fn default() -> Self {
+        Self::G29
+    }
+}
+
+impl ControlSource {
+    pub fn from_str(s: &str) -> Self {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower == "steam"
+            || lower == "steam_controller"
+            || lower == "steam-controller"
+            || lower == "controller"
+            || lower == "gamepad"
+            || lower == "ext"
+        {
+            Self::SteamController
+        } else {
+            Self::G29
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::SteamController,
+            _ => Self::G29,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::G29 => "g29",
+            Self::SteamController => "steam",
+        }
+    }
+
+    pub fn wire_tag(self) -> &'static str {
+        match self {
+            Self::G29 => "G29",
+            Self::SteamController => "EXT",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::G29 => "Volant G29",
+            Self::SteamController => "Steam Controller",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SteamControllerConfig {
+    pub device_override: Option<String>,
+    pub steering_deadzone: f32,
+    pub steering_expo: f32,
+    pub trigger_deadzone: f32,
+    pub invert_steering: bool,
+}
+
+impl Default for SteamControllerConfig {
+    fn default() -> Self {
+        Self {
+            device_override: None,
+            steering_deadzone: 0.08,
+            steering_expo: 0.25,
+            trigger_deadzone: 0.05,
+            invert_steering: false,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct SteamControllerState {
+    pub connected: bool,
+    pub device_name: String,
+    pub device_path: String,
+    pub armed: bool,
+    pub gear: i8,
+    pub steering_norm: f32,
+    pub throttle_pct: u8,
+    pub brake_pct: u8,
+    pub clutch_pct: u8,
+    pub steer_crsf: u16,
+    pub throttle_crsf: u16,
+    pub brake_crsf: u16,
+    pub clutch_crsf: u16,
+    pub packets_sent: u64,
+    pub send_errors: u64,
+    pub toast_text: String,
+    pub toast_until: Option<Instant>,
+}
+
+impl Default for SteamControllerState {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            device_name: String::new(),
+            device_path: String::new(),
+            armed: false,
+            gear: 0,
+            steering_norm: 0.0,
+            throttle_pct: 0,
+            brake_pct: 0,
+            clutch_pct: 0,
+            steer_crsf: CRSF_CHANNEL_MID,
+            throttle_crsf: CRSF_CHANNEL_MID,
+            brake_crsf: CRSF_CHANNEL_MID,
+            clutch_crsf: CRSF_CHANNEL_MID,
+            packets_sent: 0,
+            send_errors: 0,
+            toast_text: String::new(),
+            toast_until: None,
+        }
+    }
+}
+
+impl SteamControllerState {
+    pub fn gear_label(&self) -> &'static str {
+        match self.gear {
+            -1 => "R",
+            0 => "N",
+            1 => "1",
+            2 => "2",
+            3 => "3",
+            _ => "?",
+        }
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast_text = msg.into();
+        self.toast_until = Some(Instant::now() + Duration::from_millis(TOAST_DURATION_MS));
+    }
+
+    #[allow(dead_code)]
+    pub fn active_toast(&self) -> Option<&str> {
+        match self.toast_until {
+            Some(until) if Instant::now() < until && !self.toast_text.is_empty() => {
+                Some(&self.toast_text)
+            }
+            _ => None,
+        }
+    }
+
+    /// Construit un état compatible OSD pour afficher le HUD Steam Controller sans allocation supplémentaire.
+    pub fn to_hud_g29_state(&self, hub_failsafe: bool) -> G29State {
+        G29State {
+            connected: self.connected,
+            failsafe: !self.connected || hub_failsafe,
+            armed: self.armed,
+            gear: self.gear,
+            throttle_pct: self.throttle_pct,
+            brake_pct: self.brake_pct,
+            ffb_raw: 0,
+            ffb_pct: 0,
+            vib_pct: 0,
+            remote_source: ControlSource::SteamController,
+            packets_received: self.packets_sent.max(u64::from(self.connected)),
+            last_packet: if self.connected {
+                Some(Instant::now())
+            } else {
+                None
+            },
+            toast_text: self.toast_text.clone(),
+            toast_until: self.toast_until,
+        }
+    }
+}
+
+// =========================================================================
+// LOGIQUE DE CALCUL DES CANAUX CRSF & BOÎTE SÉQUENTIELLE
+// =========================================================================
+
+/// Applique la zone morte, l'expo cubique (identique G29) et convertit en CRSF 11-bit (172..1811).
+pub fn steering_to_crsf(raw_norm: f32, deadzone: f32, expo: f32, invert: bool) -> u16 {
+    let clamped = raw_norm.clamp(-1.0, 1.0);
+    let dz = deadzone.clamp(0.0, 0.45);
+    let abs_v = clamped.abs();
+    let scaled = if abs_v <= dz {
+        0.0
+    } else {
+        let mag = ((abs_v - dz) / (1.0 - dz)).clamp(0.0, 1.0);
+        mag.copysign(clamped)
+    };
+
+    let e = expo.clamp(0.0, 0.8);
+    let curved = scaled * (1.0 - e + e * (scaled * scaled));
+    let directed = if invert { -curved } else { curved };
+
+    let crsf = CRSF_CHANNEL_MID as f32 - directed * (CRSF_CHANNEL_MAX - CRSF_CHANNEL_MID) as f32;
+    (crsf.round() as u16).clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX)
+}
+
+/// Normalise une gâchette [0.0..1.0] avec zone morte et calcule le canal gaz CRSF selon la boîte séquentielle.
+pub fn throttle_to_crsf(throttle_norm: f32, deadzone: f32, armed: bool, gear: i8) -> (u8, u16) {
+    let dz = deadzone.clamp(0.0, 0.45);
+    let clamped = throttle_norm.clamp(0.0, 1.0);
+    let active = if clamped <= dz {
+        0.0
+    } else {
+        ((clamped - dz) / (1.0 - dz)).clamp(0.0, 1.0)
+    };
+    let pct = (active * 100.0).round() as u8;
+
+    if !armed || active <= 0.0 || gear == 0 {
+        return (pct, CRSF_CHANNEL_MID);
+    }
+
+    let crsf = if gear == -1 {
+        let span = GAZ_ARRIERE_MIN as f32 - GAZ_ARRIERE_MAX as f32;
+        (GAZ_ARRIERE_MIN as f32 - active * span).round() as u16
+    } else if (1..=3).contains(&gear) {
+        let max_v = GAZ_AVANT_MAX_PAR_VITESSE[(gear - 1) as usize];
+        let span = max_v as f32 - GAZ_AVANT_MIN as f32;
+        (GAZ_AVANT_MIN as f32 + active * span).round() as u16
+    } else {
+        CRSF_CHANNEL_MID
+    };
+
+    (pct, crsf.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX))
+}
+
+/// Normalise la gâchette frein [0.0..1.0] et convertit en CRSF (992..1811).
+pub fn brake_to_crsf(brake_norm: f32, deadzone: f32) -> (u8, u16) {
+    let dz = deadzone.clamp(0.0, 0.45);
+    let clamped = brake_norm.clamp(0.0, 1.0);
+    let active = if clamped <= dz {
+        0.0
+    } else {
+        ((clamped - dz) / (1.0 - dz)).clamp(0.0, 1.0)
+    };
+    let pct = (active * 100.0).round() as u8;
+    let crsf = if active <= 0.0 {
+        CRSF_CHANNEL_MID
+    } else {
+        let span = (CRSF_CHANNEL_MAX - CRSF_CHANNEL_MID) as f32;
+        (CRSF_CHANNEL_MID as f32 + active * span).round() as u16
+    };
+    (pct, crsf.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX))
+}
+
+pub fn encode_src_command(source: ControlSource) -> String {
+    format!("$SRC,{}\n", source.wire_tag())
+}
+
+pub fn encode_rc_frame(
+    steer: u16,
+    accel: u16,
+    brake: u16,
+    clutch: u16,
+    armed: bool,
+    gear: i8,
+) -> String {
+    format!(
+        "$RC,{},{},{},{},{},{}\n",
+        steer.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX),
+        accel.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX),
+        brake.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX),
+        clutch.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX),
+        if armed { 1 } else { 0 },
+        gear.clamp(-1, 3),
+    )
+}
+
+// =========================================================================
+// DÉCOUVERTE & LECTURE EVDEV LINUX (SANS DÉPENDANCE EXTERNE)
+// =========================================================================
+
+#[derive(Debug, Clone)]
+struct DetectedEvdevDevice {
+    path: String,
+    name: String,
+    vendor: u16,
+    product: u16,
+    has_hat2_triggers: bool,
+    priority: u8,
+}
+
+fn sysfs_bitmap_has_bit(text: &str, bit: usize) -> bool {
+    let bits_per_word = usize::BITS as usize;
+    let word_idx = bit / bits_per_word;
+    let bit_in_word = bit % bits_per_word;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if word_idx >= words.len() {
+        return false;
+    }
+    let rev_idx = words.len() - 1 - word_idx;
+    usize::from_str_radix(words[rev_idx], 16)
+        .map(|w| ((w >> bit_in_word) & 1) != 0)
+        .unwrap_or(false)
+}
+
+fn inspect_sysfs_event_node(event_name: &str) -> Option<DetectedEvdevDevice> {
+    let sys_dev = format!("/sys/class/input/{}/device", event_name);
+    let name = fs::read_to_string(format!("{}/name", sys_dev))
+        .ok()?
+        .trim()
+        .to_string();
+    let key_caps = fs::read_to_string(format!("{}/capabilities/key", sys_dev)).unwrap_or_default();
+    let abs_caps = fs::read_to_string(format!("{}/capabilities/abs", sys_dev)).unwrap_or_default();
+    let prop_caps = fs::read_to_string(format!("{}/properties", sys_dev)).unwrap_or_default();
+
+    // Exclure les périphériques purement IMU / accéléromètres ("Steam Controller Motion Sensors")
+    if sysfs_bitmap_has_bit(&prop_caps, INPUT_PROP_ACCELEROMETER)
+        || name.to_ascii_lowercase().contains("motion sensor")
+    {
+        return None;
+    }
+
+    // Exiger un vrai gamepad (BTN_SOUTH + ABS_X)
+    let has_btn_south = sysfs_bitmap_has_bit(&key_caps, BTN_SOUTH as usize);
+    let has_abs_x = sysfs_bitmap_has_bit(&abs_caps, ABS_X as usize);
+    if !has_btn_south || !has_abs_x {
+        return None;
+    }
+
+    let vendor = fs::read_to_string(format!("{}/id/vendor", sys_dev))
+        .ok()
+        .and_then(|s| u16::from_str_radix(s.trim(), 16).ok())
+        .unwrap_or(0);
+    let product = fs::read_to_string(format!("{}/id/product", sys_dev))
+        .ok()
+        .and_then(|s| u16::from_str_radix(s.trim(), 16).ok())
+        .unwrap_or(0);
+
+    let has_hat2_triggers = sysfs_bitmap_has_bit(&abs_caps, ABS_HAT2X as usize)
+        && sysfs_bitmap_has_bit(&abs_caps, ABS_HAT2Y as usize);
+
+    let lower = name.to_ascii_lowercase();
+    let priority = if vendor == VALVE_VENDOR_ID && lower.contains("steam controller") {
+        3
+    } else if vendor == VALVE_VENDOR_ID {
+        2
+    } else {
+        1
+    };
+
+    Some(DetectedEvdevDevice {
+        path: format!("/dev/input/{}", event_name),
+        name,
+        vendor,
+        product,
+        has_hat2_triggers,
+        priority,
+    })
+}
+
+fn find_steam_controller_device(override_path: Option<&str>) -> Option<DetectedEvdevDevice> {
+    if let Some(path) = override_path {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            if let Some(file_name) = std::path::Path::new(trimmed)
+                .file_name()
+                .and_then(|s| s.to_str())
+            {
+                if let Some(info) = inspect_sysfs_event_node(file_name) {
+                    return Some(info);
+                }
+            }
+            // Fallback direct si le chemin est fourni explicitement
+            if std::path::Path::new(trimmed).exists() {
+                return Some(DetectedEvdevDevice {
+                    path: trimmed.to_string(),
+                    name: format!("Contrôleur ({})", trimmed),
+                    vendor: 0,
+                    product: 0,
+                    has_hat2_triggers: true,
+                    priority: 3,
+                });
+            }
+            return None;
+        }
+    }
+
+    let entries = fs::read_dir("/sys/class/input").ok()?;
+    let mut best: Option<DetectedEvdevDevice> = None;
+
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("event") {
+            continue;
+        }
+        let Some(candidate) = inspect_sysfs_event_node(name_str) else {
+            continue;
+        };
+        // Vérifier que le nœud est réellement ouvrable en lecture
+        if OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK_FLAG)
+            .open(&candidate.path)
+            .is_err()
+        {
+            continue;
+        }
+
+        let replace = match &best {
+            None => true,
+            Some(prev) => candidate.priority > prev.priority,
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    }
+
+    best
+}
+
+struct AxisRange {
+    min: i32,
+    max: i32,
+    current: i32,
+}
+
+impl AxisRange {
+    fn centered(min: i32, max: i32, val: i32) -> Self {
+        Self {
+            min,
+            max,
+            current: val,
+        }
+    }
+
+    fn normalized_signed(&self) -> f32 {
+        let span = (self.max - self.min) as f32;
+        if span <= 0.0 {
+            return 0.0;
+        }
+        let mid = (self.max as f32 + self.min as f32) * 0.5;
+        ((self.current as f32 - mid) / (span * 0.5)).clamp(-1.0, 1.0)
+    }
+
+    fn normalized_unsigned(&self) -> f32 {
+        let span = (self.max - self.min) as f32;
+        if span <= 0.0 {
+            return 0.0;
+        }
+        ((self.current - self.min) as f32 / span).clamp(0.0, 1.0)
+    }
+}
+
+struct OpenEvdevGamepad {
+    file: File,
+    info: DetectedEvdevDevice,
+    throttle_code: u16,
+    brake_code: u16,
+    steer_axis: AxisRange,
+    throttle_axis: AxisRange,
+    brake_axis: AxisRange,
+    clutch_pressed: bool,
+}
+
+impl OpenEvdevGamepad {
+    fn open(info: DetectedEvdevDevice) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK_FLAG)
+            .open(&info.path)?;
+
+        let steer_info = Self::query_abs(&file, ABS_X).unwrap_or(LinuxInputAbsInfo {
+            value: 0,
+            minimum: -32767,
+            maximum: 32767,
+            ..Default::default()
+        });
+
+        let (throttle_code, brake_code) = if info.has_hat2_triggers {
+            (ABS_HAT2X, ABS_HAT2Y)
+        } else {
+            (ABS_RZ, ABS_Z)
+        };
+
+        let throttle_info = Self::query_abs(&file, throttle_code).unwrap_or(LinuxInputAbsInfo {
+            value: 0,
+            minimum: 0,
+            maximum: 32767,
+            ..Default::default()
+        });
+        let brake_info = Self::query_abs(&file, brake_code).unwrap_or(LinuxInputAbsInfo {
+            value: 0,
+            minimum: 0,
+            maximum: 32767,
+            ..Default::default()
+        });
+
+        Ok(Self {
+            file,
+            info,
+            throttle_code,
+            brake_code,
+            steer_axis: AxisRange::centered(
+                steer_info.minimum,
+                steer_info.maximum,
+                steer_info.value,
+            ),
+            throttle_axis: AxisRange::centered(
+                throttle_info.minimum,
+                throttle_info.maximum,
+                throttle_info.value,
+            ),
+            brake_axis: AxisRange::centered(
+                brake_info.minimum,
+                brake_info.maximum,
+                brake_info.value,
+            ),
+            clutch_pressed: false,
+        })
+    }
+
+    fn query_abs(file: &File, code: u16) -> Option<LinuxInputAbsInfo> {
+        let mut info = LinuxInputAbsInfo::default();
+        let ret = unsafe {
+            ioctl(
+                file.as_raw_fd(),
+                eviocgabs(code),
+                &mut info as *mut LinuxInputAbsInfo,
+            )
+        };
+        if ret >= 0 && info.maximum > info.minimum {
+            Some(info)
+        } else {
+            None
+        }
+    }
+
+    /// Lit tous les événements en attente de manière non-bloquante.
+    /// Retourne `Err` si le périphérique a été débranché / éteint.
+    fn poll_events(&mut self, out_pressed_keys: &mut Vec<u16>) -> Result<()> {
+        const EV_SIZE: usize = std::mem::size_of::<LinuxInputEvent>();
+        let mut buf = [0u8; EV_SIZE * 64];
+
+        loop {
+            match self.file.read(&mut buf) {
+                Ok(0) => return Err(anyhow!("EOF evdev (manette déconnectée)")),
+                Ok(n) => {
+                    let count = n / EV_SIZE;
+                    for i in 0..count {
+                        let ev = unsafe {
+                            std::ptr::read_unaligned(
+                                buf.as_ptr().add(i * EV_SIZE) as *const LinuxInputEvent
+                            )
+                        };
+                        match ev.ev_type {
+                            EV_ABS => {
+                                if ev.code == ABS_X {
+                                    self.steer_axis.current = ev.value;
+                                } else if ev.code == self.throttle_code {
+                                    self.throttle_axis.current = ev.value;
+                                } else if ev.code == self.brake_code {
+                                    self.brake_axis.current = ev.value;
+                                }
+                            }
+                            EV_KEY => {
+                                if ev.code == BTN_GRIPL2 {
+                                    self.clutch_pressed = ev.value != 0;
+                                } else if ev.value == 1 {
+                                    out_pressed_keys.push(ev.code);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => return Err(anyhow!("Erreur lecture evdev : {}", e)),
+            }
+        }
+        Ok(())
+    }
+}
+
+// =========================================================================
+// WORKER TEMPS RÉEL STEAM CONTROLLER -> UDP :14552 -> RADXA -> RP2350
+// =========================================================================
+
+pub struct SteamControllerWorker {
+    state: Arc<Mutex<SteamControllerState>>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl SteamControllerWorker {
+    pub fn start(
+        target_ip: &str,
+        target_port: u16,
+        cfg: SteamControllerConfig,
+        active_source: Arc<AtomicU8>,
+        control: EngineControlHandle,
+        g29_state_opt: Option<Arc<Mutex<G29State>>>,
+    ) -> Result<Self> {
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        socket.set_nonblocking(true)?;
+
+        let trimmed_ip = target_ip.trim();
+        let host_port = format!("{}:{}", trimmed_ip, target_port);
+        let target: SocketAddr = if let Ok(ip) = trimmed_ip.parse::<std::net::IpAddr>() {
+            SocketAddr::new(ip, target_port)
+        } else {
+            let addrs: Vec<SocketAddr> = host_port.to_socket_addrs()?.collect();
+            addrs
+                .iter()
+                .copied()
+                .find(|a| a.is_ipv4())
+                .or_else(|| addrs.into_iter().next())
+                .ok_or_else(|| anyhow!("Impossible de résoudre la cible contrôleur {}", host_port))?
+        };
+
+        let state = Arc::new(Mutex::new(SteamControllerState::default()));
+        let state_clone = Arc::clone(&state);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_flag);
+
+        let worker = thread::Builder::new()
+            .name("steam-ctrl-worker".into())
+            .spawn(move || {
+                Self::run_loop(
+                    socket,
+                    target,
+                    cfg,
+                    active_source,
+                    control,
+                    g29_state_opt,
+                    state_clone,
+                    stop_clone,
+                );
+            })?;
+
+        Ok(Self {
+            state,
+            stop_flag,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn state(&self) -> Arc<Mutex<SteamControllerState>> {
+        Arc::clone(&self.state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_loop(
+        socket: UdpSocket,
+        target: SocketAddr,
+        cfg: SteamControllerConfig,
+        active_source: Arc<AtomicU8>,
+        control: EngineControlHandle,
+        g29_state_opt: Option<Arc<Mutex<G29State>>>,
+        state: Arc<Mutex<SteamControllerState>>,
+        stop_flag: Arc<AtomicBool>,
+    ) {
+        let mut gamepad: Option<OpenEvdevGamepad> = None;
+        let mut last_scan = Instant::now() - Duration::from_secs(10);
+        let mut last_src_sync = Instant::now() - Duration::from_secs(10);
+        let mut last_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
+        let mut pressed_keys: Vec<u16> = Vec::with_capacity(16);
+
+        // Synchronisation initiale de la source souhaitée auprès de la RP2350
+        let init_cmd = encode_src_command(last_source);
+        let _ = socket.send_to(init_cmd.as_bytes(), target);
+
+        while !stop_flag.load(Ordering::Acquire) {
+            let loop_start = Instant::now();
+            let desired_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
+
+            // 1. Changement de source actif (G29 <-> Steam Controller)
+            if desired_source != last_source {
+                last_source = desired_source;
+                {
+                    let mut st = state.lock();
+                    st.armed = false;
+                    st.gear = 0;
+                    st.throttle_pct = 0;
+                    st.brake_pct = 0;
+                    st.steer_crsf = CRSF_CHANNEL_MID;
+                    st.throttle_crsf = CRSF_CHANNEL_MID;
+                    st.brake_crsf = CRSF_CHANNEL_MID;
+                    st.clutch_crsf = CRSF_CHANNEL_MID;
+                    st.set_toast(format!("CTRL: {}", desired_source.label()));
+                }
+                let cmd = encode_src_command(desired_source);
+                let _ = socket.send_to(cmd.as_bytes(), target);
+                last_src_sync = Instant::now();
+                log::info!(
+                    "[Contrôleur] Bascule source envoyée vers {} : {}",
+                    target,
+                    cmd.trim()
+                );
+            } else if last_src_sync.elapsed() >= Duration::from_millis(SRC_RESYNC_INTERVAL_MS) {
+                // Resynchroniser si la RP2350 (après reboot ou paquet UDP perdu) n'est pas sur la source attendue
+                let needs_resync = if let Some(ref g29_st) = g29_state_opt {
+                    let g = g29_st.lock();
+                    g.is_live() && !g.armed && g.remote_source != desired_source
+                } else {
+                    desired_source == ControlSource::SteamController
+                };
+                if needs_resync {
+                    let cmd = encode_src_command(desired_source);
+                    let _ = socket.send_to(cmd.as_bytes(), target);
+                }
+                last_src_sync = Instant::now();
+            }
+
+            // 2. Découverte / reconnexion à chaud du Steam Controller (evdev)
+            if gamepad.is_none()
+                && last_scan.elapsed() >= Duration::from_millis(DEVICE_RESCAN_INTERVAL_MS)
+            {
+                last_scan = Instant::now();
+                if let Some(dev_info) = find_steam_controller_device(cfg.device_override.as_deref())
+                {
+                    match OpenEvdevGamepad::open(dev_info) {
+                        Ok(opened) => {
+                            log::info!(
+                                "[Steam Controller] Connecté : '{}' sur {} (VID={:04X}, PID={:04X}, triggers={})",
+                                opened.info.name,
+                                opened.info.path,
+                                opened.info.vendor,
+                                opened.info.product,
+                                if opened.info.has_hat2_triggers {
+                                    "hid-steam HAT2X/Y"
+                                } else {
+                                    "standard RZ/Z"
+                                }
+                            );
+                            let mut st = state.lock();
+                            st.connected = true;
+                            st.device_name = opened.info.name.clone();
+                            st.device_path = opened.info.path.clone();
+                            st.armed = false;
+                            st.gear = 0;
+                            gamepad = Some(opened);
+                        }
+                        Err(e) => {
+                            log::warn!("[Steam Controller] Impossible d'ouvrir le périphérique : {}", e);
+                        }
+                    }
+                }
+            }
+
+            // 3. Lecture non-bloquante des événements evdev
+            pressed_keys.clear();
+            let mut disconnected = false;
+            if let Some(ref mut gp) = gamepad {
+                if let Err(e) = gp.poll_events(&mut pressed_keys) {
+                    log::warn!("[Steam Controller] Liaison perdue ({}) : désarmement immédiat.", e);
+                    disconnected = true;
+                }
+            }
+            if disconnected {
+                gamepad = None;
+                let mut st = state.lock();
+                st.connected = false;
+                st.armed = false;
+                st.gear = 0;
+                st.steering_norm = 0.0;
+                st.throttle_pct = 0;
+                st.brake_pct = 0;
+                st.clutch_pct = 0;
+                st.steer_crsf = CRSF_CHANNEL_MID;
+                st.throttle_crsf = CRSF_CHANNEL_MID;
+                st.brake_crsf = CRSF_CHANNEL_MID;
+                st.clutch_crsf = CRSF_CHANNEL_MID;
+                st.set_toast("SC DECONNECTE");
+            }
+
+            // 4. Traitement axes, boîte séquentielle, boutons cockpit & émission $RC à 100 Hz
+            if desired_source == ControlSource::SteamController {
+                if let Some(ref gp) = gamepad {
+                    let steer_norm = gp.steer_axis.normalized_signed();
+                    let throttle_norm = gp.throttle_axis.normalized_unsigned();
+                    let brake_norm = gp.brake_axis.normalized_unsigned();
+                    let clutch_pressed = gp.clutch_pressed;
+
+                    let steer_crsf = steering_to_crsf(
+                        steer_norm,
+                        cfg.steering_deadzone,
+                        cfg.steering_expo,
+                        cfg.invert_steering,
+                    );
+                    let (brake_pct, brake_crsf) = brake_to_crsf(brake_norm, cfg.trigger_deadzone);
+                    let clutch_pct = if clutch_pressed { 100 } else { 0 };
+                    let clutch_crsf = if clutch_pressed {
+                        CRSF_CHANNEL_MAX
+                    } else {
+                        CRSF_CHANNEL_MID
+                    };
+
+                    // Évaluer les boutons avant le calcul final des gaz
+                    let (armed, gear, throttle_pct, throttle_crsf) = {
+                        let mut st = state.lock();
+                        let (pre_throt_pct, _) = throttle_to_crsf(
+                            throttle_norm,
+                            cfg.trigger_deadzone,
+                            st.armed,
+                            st.gear,
+                        );
+                        let gas_released = pre_throt_pct == 0;
+
+                        for &key in &pressed_keys {
+                            Self::handle_key_press(key, gas_released, &mut st, &control);
+                        }
+
+                        let (throt_pct, throt_crsf) = throttle_to_crsf(
+                            throttle_norm,
+                            cfg.trigger_deadzone,
+                            st.armed,
+                            st.gear,
+                        );
+                        st.steering_norm = steer_norm;
+                        st.throttle_pct = throt_pct;
+                        st.brake_pct = brake_pct;
+                        st.clutch_pct = clutch_pct;
+                        st.steer_crsf = steer_crsf;
+                        st.throttle_crsf = throt_crsf;
+                        st.brake_crsf = brake_crsf;
+                        st.clutch_crsf = clutch_crsf;
+
+                        (st.armed, st.gear, throt_pct, throt_crsf)
+                    };
+
+                    let _ = throttle_pct;
+                    let frame = encode_rc_frame(
+                        steer_crsf,
+                        throttle_crsf,
+                        brake_crsf,
+                        clutch_crsf,
+                        armed,
+                        gear,
+                    );
+                    match socket.send_to(frame.as_bytes(), target) {
+                        Ok(_) => {
+                            let mut st = state.lock();
+                            st.packets_sent = st.packets_sent.wrapping_add(1);
+                        }
+                        Err(_) => {
+                            let mut st = state.lock();
+                            st.send_errors = st.send_errors.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+
+            let elapsed = loop_start.elapsed();
+            let interval = Duration::from_millis(RC_SEND_INTERVAL_MS);
+            if elapsed < interval {
+                thread::sleep(interval - elapsed);
+            }
+        }
+
+        // À l'arrêt propre, envoyer un état désarmé si le Steam Controller était actif
+        if ControlSource::from_u8(active_source.load(Ordering::Acquire))
+            == ControlSource::SteamController
+        {
+            let safe_frame = encode_rc_frame(
+                CRSF_CHANNEL_MID,
+                CRSF_CHANNEL_MID,
+                CRSF_CHANNEL_MID,
+                CRSF_CHANNEL_MID,
+                false,
+                0,
+            );
+            let _ = socket.send_to(safe_frame.as_bytes(), target);
+        }
+        log::info!("[Steam Controller] Thread contrôleur arrêté.");
+    }
+
+    fn handle_key_press(
+        key: u16,
+        gas_released: bool,
+        st: &mut SteamControllerState,
+        control: &EngineControlHandle,
+    ) {
+        match key {
+            // Armement / Désarmement (Start / Menu) — même règle de sécurité que R2 sur G29
+            BTN_START => {
+                if st.armed {
+                    st.armed = false;
+                    st.set_toast("DESARME");
+                    log::info!("[Steam Controller] Véhicule DÉSARMÉ (Menu/Start).");
+                } else if st.gear == 0 && gas_released {
+                    st.armed = true;
+                    st.set_toast("ARME (SC)");
+                    log::info!("[Steam Controller] Véhicule ARMÉ (Menu/Start).");
+                } else {
+                    st.set_toast("ARM REFUSE (N+GAZ 0)");
+                    log::warn!(
+                        "[Steam Controller] Armement refusé : passer au point mort (N) et relâcher la gâchette R2 !"
+                    );
+                }
+            }
+            // Boîte séquentielle : Monter un rapport (RB ou Palette arrière droite R4)
+            BTN_TR | BTN_GRIPR => {
+                if st.gear < 3 && !(st.gear < 0 && !gas_released) {
+                    st.gear += 1;
+                    let lbl = st.gear_label();
+                    st.set_toast(format!("RAPPORT {}", lbl));
+                }
+            }
+            // Boîte séquentielle : Rétrograder (LB ou Palette arrière gauche L4)
+            BTN_TL | BTN_GRIPL => {
+                if st.gear > -1 && !(st.gear <= 0 && !gas_released) {
+                    st.gear -= 1;
+                    let lbl = st.gear_label();
+                    st.set_toast(format!("RAPPORT {}", lbl));
+                }
+            }
+            // Actions Cockpit (identiques au mapping G29)
+            BTN_SOUTH | BTN_THUMBR | BTN_MODE => {
+                control.request_recenter();
+                st.set_toast("TARE HT OK");
+            }
+            BTN_EAST | BTN_SELECT => {
+                let now_rec = control.toggle_dvr();
+                st.set_toast(if now_rec { "DVR REC" } else { "DVR STOP" });
+            }
+            BTN_NORTH => {
+                let now_on = control.toggle_telemetry();
+                st.set_toast(if now_on { "OSD ON" } else { "OSD OFF" });
+            }
+            BTN_WEST => {
+                let mode_lbl = control.cycle_projection_mode();
+                st.set_toast(format!("PROJ: {}", mode_lbl));
+            }
+            BTN_DPAD_UP => {
+                control.adjust_head_trim(0.0, 1.0);
+                st.set_toast("TILT +1");
+            }
+            BTN_DPAD_DOWN => {
+                control.adjust_head_trim(0.0, -1.0);
+                st.set_toast("TILT -1");
+            }
+            BTN_DPAD_LEFT => {
+                control.adjust_head_trim(-1.0, 0.0);
+                st.set_toast("PAN -1");
+            }
+            BTN_DPAD_RIGHT => {
+                control.adjust_head_trim(1.0, 0.0);
+                st.set_toast("PAN +1");
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for SteamControllerWorker {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_control_source_parsing() {
+        assert_eq!(ControlSource::from_str("g29"), ControlSource::G29);
+        assert_eq!(ControlSource::from_str("wheel"), ControlSource::G29);
+        assert_eq!(
+            ControlSource::from_str("steam"),
+            ControlSource::SteamController
+        );
+        assert_eq!(
+            ControlSource::from_str("EXT"),
+            ControlSource::SteamController
+        );
+        assert_eq!(ControlSource::G29.wire_tag(), "G29");
+        assert_eq!(ControlSource::SteamController.wire_tag(), "EXT");
+    }
+
+    #[test]
+    fn test_sysfs_bitmap_has_bit_steam_controller() {
+        // Capacités réelles d'un Wireless Steam Controller (28de:1304)
+        let key_caps = "ff00000000 0 0 0 7fdb004600000000 0 0 0 0";
+        let abs_caps = "3f001b";
+        assert!(sysfs_bitmap_has_bit(key_caps, BTN_SOUTH as usize));
+        assert!(sysfs_bitmap_has_bit(key_caps, BTN_START as usize));
+        assert!(sysfs_bitmap_has_bit(key_caps, BTN_GRIPR as usize));
+        assert!(sysfs_bitmap_has_bit(abs_caps, ABS_X as usize));
+        assert!(sysfs_bitmap_has_bit(abs_caps, ABS_HAT2X as usize));
+        assert!(sysfs_bitmap_has_bit(abs_caps, ABS_HAT2Y as usize));
+        assert!(!sysfs_bitmap_has_bit("40", 0));
+        assert!(sysfs_bitmap_has_bit("40", INPUT_PROP_ACCELEROMETER));
+    }
+
+    #[test]
+    fn test_steering_curve_and_polarity() {
+        // Neutre dans la zone morte
+        assert_eq!(steering_to_crsf(0.05, 0.08, 0.25, false), CRSF_CHANNEL_MID);
+        // À droite (+1.0) -> descend vers MIN (172), identique au G29
+        assert_eq!(steering_to_crsf(1.0, 0.08, 0.25, false), CRSF_CHANNEL_MIN);
+        // À gauche (-1.0) -> monte vers MAX (1811), identique au G29
+        assert_eq!(steering_to_crsf(-1.0, 0.08, 0.25, false), CRSF_CHANNEL_MAX);
+        // Inversion
+        assert_eq!(steering_to_crsf(1.0, 0.08, 0.25, true), CRSF_CHANNEL_MAX);
+    }
+
+    #[test]
+    fn test_sequential_gearbox_throttle_and_brake() {
+        // Désarmé : toujours au neutre
+        assert_eq!(throttle_to_crsf(1.0, 0.05, false, 2), (100, CRSF_CHANNEL_MID));
+        // Point mort N : toujours au neutre
+        assert_eq!(throttle_to_crsf(1.0, 0.05, true, 0), (100, CRSF_CHANNEL_MID));
+        // 1ère vitesse plein gaz -> 1100
+        assert_eq!(throttle_to_crsf(1.0, 0.05, true, 1), (100, 1100));
+        // 3ème vitesse plein gaz -> 1220
+        assert_eq!(throttle_to_crsf(1.0, 0.05, true, 3), (100, 1220));
+        // Marche arrière plein gaz -> 850
+        assert_eq!(throttle_to_crsf(1.0, 0.05, true, -1), (100, 850));
+        // Frein plein -> 1811
+        assert_eq!(brake_to_crsf(1.0, 0.05), (100, CRSF_CHANNEL_MAX));
+        assert_eq!(brake_to_crsf(0.02, 0.05), (0, CRSF_CHANNEL_MID));
+    }
+
+    #[test]
+    fn test_encode_rc_and_src_frames() {
+        assert_eq!(encode_src_command(ControlSource::G29), "$SRC,G29\n");
+        assert_eq!(
+            encode_src_command(ControlSource::SteamController),
+            "$SRC,EXT\n"
+        );
+        assert_eq!(
+            encode_rc_frame(992, 1150, 992, 992, true, 2),
+            "$RC,992,1150,992,992,1,2\n"
+        );
+    }
+}
