@@ -72,6 +72,30 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 100)]
     pub controller_vibration: u8,
 
+    /// Seuil CRSF de démarrage des gaz en marche avant (1ère, 2ème, 3ème)
+    #[arg(long, default_value_t = 1065)]
+    pub gaz_avant_min: u16,
+
+    /// Plafond CRSF de la 1ère vitesse (Manœuvre)
+    #[arg(long, default_value_t = 1100)]
+    pub gear_1_max: u16,
+
+    /// Plafond CRSF de la 2ème vitesse (Normale)
+    #[arg(long, default_value_t = 1150)]
+    pub gear_2_max: u16,
+
+    /// Plafond CRSF de la 3ème vitesse (Rapide)
+    #[arg(long, default_value_t = 1220)]
+    pub gear_3_max: u16,
+
+    /// Seuil CRSF de démarrage des gaz en marche arrière (R)
+    #[arg(long, default_value_t = 905)]
+    pub gaz_arriere_min: u16,
+
+    /// Plafond CRSF de la marche arrière (R)
+    #[arg(long, default_value_t = 800)]
+    pub gear_reverse_max: u16,
+
     /// Codec vidéo reçu depuis le VRX OpenIPC / Ruby ("h264" ou "h265")
     #[arg(long, default_value = "h264")]
     pub codec: String,
