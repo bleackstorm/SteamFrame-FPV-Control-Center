@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
-use crate::controller::ControlSource;
+use crate::controller::{ControlSource, GearSpeedLimits};
+use crate::nomad_elrs::{CRSF_CHANNEL_MAX, CRSF_CHANNEL_MID, CRSF_CHANNEL_MIN};
 use crate::dome_projection::ProjectionMode;
 use crate::dvr::{DvrContainer, DvrMode};
 use crate::engine::{EngineControlHandle, FpvEngineController, LiveOpticalParams, RuntimeMonitor, SubsystemStatus};
@@ -1042,6 +1043,103 @@ impl eframe::App for SteamFrameGuiApp {
                                 });
                                 ui.end_row();
                             });
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Vitesses CRSF (Volant G29 + Steam Controller)")
+                                .strong(),
+                        );
+                        let mut gears_changed = false;
+                        egui::Grid::new("ctrl_gears_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Seuil Gaz Avant (Min) :");
+                                gears_changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.cfg.gaz_avant_min,
+                                        CRSF_CHANNEL_MID..=CRSF_CHANNEL_MAX,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+
+                                ui.label("1ère Vitesse (Manœuvre) :");
+                                gears_changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.cfg.gear_1_max,
+                                        self.cfg.gaz_avant_min..=CRSF_CHANNEL_MAX,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+
+                                ui.label("2ème Vitesse (Normale) :");
+                                gears_changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.cfg.gear_2_max,
+                                        self.cfg.gaz_avant_min..=CRSF_CHANNEL_MAX,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+
+                                ui.label("3ème Vitesse (Rapide) :");
+                                gears_changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.cfg.gear_3_max,
+                                        self.cfg.gaz_avant_min..=CRSF_CHANNEL_MAX,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+
+                                ui.label("Seuil Gaz Arrière (Min) :");
+                                gears_changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.cfg.gaz_arriere_min,
+                                        CRSF_CHANNEL_MIN..=CRSF_CHANNEL_MID,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+
+                                ui.label("Plafond Marche Arrière (R) :");
+                                gears_changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut self.cfg.gear_reverse_max,
+                                        CRSF_CHANNEL_MIN..=self.cfg.gaz_arriere_min,
+                                    ))
+                                    .changed();
+                                ui.end_row();
+                            });
+
+                        if ui.button("↺ Vitesses par défaut").clicked() {
+                            let def = GearSpeedLimits::default();
+                            self.cfg.gaz_avant_min = def.forward_min;
+                            self.cfg.gear_1_max = def.forward_max[0];
+                            self.cfg.gear_2_max = def.forward_max[1];
+                            self.cfg.gear_3_max = def.forward_max[2];
+                            self.cfg.gaz_arriere_min = def.reverse_min;
+                            self.cfg.gear_reverse_max = def.reverse_max;
+                            gears_changed = true;
+                        }
+
+                        if gears_changed {
+                            let sanitized = GearSpeedLimits {
+                                forward_min: self.cfg.gaz_avant_min,
+                                forward_max: [
+                                    self.cfg.gear_1_max,
+                                    self.cfg.gear_2_max,
+                                    self.cfg.gear_3_max,
+                                ],
+                                reverse_min: self.cfg.gaz_arriere_min,
+                                reverse_max: self.cfg.gear_reverse_max,
+                            }
+                            .sanitized();
+                            self.cfg.gaz_avant_min = sanitized.forward_min;
+                            self.cfg.gear_1_max = sanitized.forward_max[0];
+                            self.cfg.gear_2_max = sanitized.forward_max[1];
+                            self.cfg.gear_3_max = sanitized.forward_max[2];
+                            self.cfg.gaz_arriere_min = sanitized.reverse_min;
+                            self.cfg.gear_reverse_max = sanitized.reverse_max;
+                            self.controls.set_gear_speed_limits(sanitized);
+                        }
 
                         ui.add_space(6.0);
                         egui::Frame::group(ui.style())
