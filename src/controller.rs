@@ -448,20 +448,20 @@ pub fn brake_to_crsf(brake_norm: f32, deadzone: f32) -> (u8, u16) {
 }
 
 pub fn encode_src_command(source: ControlSource) -> String {
-    format!("$SRC,{}\n", source.wire_tag())
+    crate::nomad_elrs::NomadHeadTracker::append_nmea_crc8(&format!("$SRC,{}", source.wire_tag()))
 }
 
 pub fn encode_gears_command(limits: GearSpeedLimits) -> String {
     let s = limits.sanitized();
-    format!(
-        "$GEARS,{},{},{},{},{},{}\n",
+    crate::nomad_elrs::NomadHeadTracker::append_nmea_crc8(&format!(
+        "$GEARS,{},{},{},{},{},{}",
         s.forward_min,
         s.forward_max[0],
         s.forward_max[1],
         s.forward_max[2],
         s.reverse_min,
         s.reverse_max,
-    )
+    ))
 }
 
 pub fn encode_rc_frame(
@@ -472,15 +472,15 @@ pub fn encode_rc_frame(
     armed: bool,
     gear: i8,
 ) -> String {
-    format!(
-        "$RC,{},{},{},{},{},{}\n",
+    crate::nomad_elrs::NomadHeadTracker::append_nmea_crc8(&format!(
+        "$RC,{},{},{},{},{},{}",
         steer.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX),
         accel.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX),
         brake.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX),
         clutch.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX),
         if armed { 1 } else { 0 },
         gear.clamp(-1, 3),
-    )
+    ))
 }
 
 // =========================================================================
@@ -732,6 +732,8 @@ impl OpenEvdevGamepad {
 
     fn query_abs(file: &File, code: u16) -> Option<LinuxInputAbsInfo> {
         let mut info = LinuxInputAbsInfo::default();
+        // SAFETY: `file` est un fd evdev valide ouvert, `eviocgabs(code)` encode `struct input_absinfo` (24 octets)
+        // et `info` est un `LinuxInputAbsInfo` #[repr(C)] de même taille passé par pointeur mutable valide.
         let ret = unsafe {
             ioctl(
                 file.as_raw_fd(),
@@ -758,6 +760,7 @@ impl OpenEvdevGamepad {
                 Ok(n) => {
                     let count = n / EV_SIZE;
                     for i in 0..count {
+                        // SAFETY: `i < n / EV_SIZE` garantit que `i * EV_SIZE + EV_SIZE <= n <= buf.len()`.
                         let ev = unsafe {
                             std::ptr::read_unaligned(
                                 buf.as_ptr().add(i * EV_SIZE) as *const LinuxInputEvent
@@ -1985,18 +1988,25 @@ mod tests {
 
     #[test]
     fn test_encode_rc_and_src_frames() {
-        assert_eq!(encode_src_command(ControlSource::G29), "$SRC,G29\n");
-        assert_eq!(
-            encode_src_command(ControlSource::SteamController),
-            "$SRC,EXT\n"
-        );
-        assert_eq!(
+        let check_crc = |frame: String, expected_body: &str| {
+            assert!(frame.ends_with('\n'));
+            let (body, hex_crc) = frame.trim_end_matches('\n').split_once('*').unwrap();
+            assert_eq!(body, expected_body);
+            let expected = format!(
+                "{:02X}",
+                crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(body.as_bytes())
+            );
+            assert_eq!(hex_crc, expected);
+        };
+        check_crc(encode_src_command(ControlSource::G29), "$SRC,G29");
+        check_crc(encode_src_command(ControlSource::SteamController), "$SRC,EXT");
+        check_crc(
             encode_rc_frame(992, 1150, 992, 992, true, 2),
-            "$RC,992,1150,992,992,1,2\n"
+            "$RC,992,1150,992,992,1,2",
         );
-        assert_eq!(
+        check_crc(
             encode_gears_command(GearSpeedLimits::default()),
-            "$GEARS,1065,1100,1150,1220,905,800\n"
+            "$GEARS,1065,1100,1150,1220,905,800",
         );
     }
 

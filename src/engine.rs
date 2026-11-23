@@ -67,7 +67,7 @@ pub struct RuntimeMonitor {
     pub latest_telemetry: TelemetryState,
     pub latest_g29: G29State,
     pub latest_controller: SteamControllerState,
-    pub preview_rgba: Vec<u8>,
+    pub preview_rgba: Arc<Vec<u8>>,
     pub preview_width: u32,
     pub preview_height: u32,
     pub preview_frame_seq: u64,
@@ -99,7 +99,7 @@ impl Default for RuntimeMonitor {
             latest_telemetry: TelemetryState::default(),
             latest_g29: G29State::default(),
             latest_controller: SteamControllerState::default(),
-            preview_rgba: Vec::new(),
+            preview_rgba: Arc::new(Vec::new()),
             preview_width: 0,
             preview_height: 0,
             preview_frame_seq: 0,
@@ -218,24 +218,23 @@ impl EngineControlHandle {
         if current == target {
             return Ok(());
         }
-        {
-            let mon = self.monitor_ref.lock();
-            let armed_now = match current {
-                ControlSource::G29 => mon.latest_g29.is_live() && mon.latest_g29.armed,
-                ControlSource::SteamController => mon.latest_controller.armed,
-            };
-            if armed_now {
-                let msg = format!(
-                    "Bascule vers {} refusée : désarmez d'abord le véhicule !",
-                    target.label()
-                );
-                log::warn!("[Contrôleur] {}", msg);
-                return Err(msg);
-            }
+        // Verrou unique englobant vérification + bascule pour éviter toute race TOCTOU sur l'armement.
+        let mut mon = self.monitor_ref.lock();
+        let armed_now = match current {
+            ControlSource::G29 => mon.latest_g29.is_live() && mon.latest_g29.armed,
+            ControlSource::SteamController => mon.latest_controller.armed,
+        };
+        if armed_now {
+            let msg = format!(
+                "Bascule vers {} refusée : désarmez d'abord le véhicule !",
+                target.label()
+            );
+            log::warn!("[Contrôleur] {}", msg);
+            return Err(msg);
         }
         self.control_source_flag
             .store(target.as_u8(), Ordering::Release);
-        self.monitor_ref.lock().active_control_source = target;
+        mon.active_control_source = target;
         log::info!(
             "[Action Utilisateur] Source de conduite basculée sur : {}",
             target.label()
@@ -552,10 +551,20 @@ fn sync_telemetry_receiver(
         if !telem_slot.should_retry() {
             return;
         }
+        let mut allowed_peers = Vec::new();
+        if let Ok(ip) = cfg.radxa_vrx_ip.trim().parse::<std::net::IpAddr>() {
+            allowed_peers.push(ip);
+        }
+        if let Ok(ip) = cfg.nomad_ip.trim().parse::<std::net::IpAddr>() {
+            if !allowed_peers.contains(&ip) {
+                allowed_peers.push(ip);
+            }
+        }
         match TelemetryReceiver::start_with_state(
             &cfg.usb_bind_ip,
             cfg.telemetry_udp_port,
             Arc::clone(shared_telem_state),
+            allowed_peers,
         ) {
             Ok(rx) => {
                 monitor.lock().telemetry_status = SubsystemStatus::Running(format!(
@@ -885,11 +894,18 @@ fn run_engine_worker(
 
     // 3b. Démarrage optionnel Passerelle Unifiée UDP G29 + Télémétrie CRSF
     let g29_rx_opt = if cfg.g29_enabled {
+        let allowed_g29_peers: Vec<std::net::IpAddr> = cfg
+            .radxa_vrx_ip
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .into_iter()
+            .collect();
         match G29BridgeReceiver::start(
             &cfg.usb_bind_ip,
             cfg.g29_udp_port,
             control_for_g29,
             Some(Arc::clone(&shared_telem_state)),
+            allowed_g29_peers,
         ) {
             Ok(rx) => {
                 sync_g29_status(&cfg, Some(&rx), &monitor);
@@ -1429,6 +1445,7 @@ fn try_run_openxr_session(
 
             if standby_tick % 2 == 0 || last_frame_id % 2 == 0 {
                 sync_video_status(cfg, video_rx_opt, monitor);
+                let preview_arc = Arc::new(composited_rgba.clone());
                 let mut mon = monitor.lock();
                 if fps_timer.elapsed() >= Duration::from_secs(1) {
                     if has_video_stream {
@@ -1455,7 +1472,7 @@ fn try_run_openxr_session(
                 mon.latest_telemetry = telem_snapshot;
                 mon.preview_width = cfg.video_width;
                 mon.preview_height = cfg.video_height;
-                mon.preview_rgba.clone_from(&composited_rgba);
+                mon.preview_rgba = preview_arc;
                 mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
             }
 
@@ -1755,6 +1772,7 @@ fn run_desktop_fallback_loop(
         }
 
         sync_video_status(cfg, video_rx_opt, monitor);
+        let preview_arc = Arc::new(composited_rgba.clone());
         {
             let mut mon = monitor.lock();
             if fps_timer.elapsed() >= Duration::from_secs(1) {
@@ -1782,7 +1800,7 @@ fn run_desktop_fallback_loop(
             mon.latest_telemetry = telem_snapshot;
             mon.preview_width = cfg.video_width;
             mon.preview_height = cfg.video_height;
-            mon.preview_rgba.clone_from(&composited_rgba);
+            mon.preview_rgba = preview_arc;
             mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
         }
 

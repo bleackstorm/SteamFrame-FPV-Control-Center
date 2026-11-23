@@ -28,6 +28,9 @@ pub struct VulkanXrContext {
     pub height: u32,
 }
 
+// SAFETY: VulkanXrContext ne partage aucun accès mutable concurrent (pas de `Sync`) ;
+// le transfert entre threads est sûr tant que le contexte est utilisé exclusivement
+// depuis le thread de rendu OpenXR propriétaire via `&mut self`.
 unsafe impl Send for VulkanXrContext {}
 
 impl VulkanXrContext {
@@ -66,7 +69,10 @@ impl VulkanXrContext {
             xr_instance
                 .create_vulkan_instance(
                     system,
-                    std::mem::transmute(vk_entry.static_fn().get_instance_proc_addr),
+                    // SAFETY: vkGetInstanceProcAddr d'ash a exactement l'ABI C PFN_vkGetInstanceProcAddr attendue par openxr.
+                    std::mem::transmute::<vk::PFN_vkGetInstanceProcAddr, _>(
+                        vk_entry.static_fn().get_instance_proc_addr,
+                    ),
                     &vk_instance_create_info as *const _ as *const _,
                 )
                 .context("Échec de xrCreateVulkanInstanceKHR")?
@@ -116,7 +122,10 @@ impl VulkanXrContext {
             xr_instance
                 .create_vulkan_device(
                     system,
-                    std::mem::transmute(vk_entry.static_fn().get_instance_proc_addr),
+                    // SAFETY: vkGetInstanceProcAddr d'ash a exactement l'ABI C PFN_vkGetInstanceProcAddr attendue par openxr.
+                    std::mem::transmute::<vk::PFN_vkGetInstanceProcAddr, _>(
+                        vk_entry.static_fn().get_instance_proc_addr,
+                    ),
                     phys_device.as_raw() as _,
                     &device_create_info as *const _ as *const _,
                 )
