@@ -272,8 +272,14 @@ impl NomadHeadTracker {
         (crsf_val.round() as u16).clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX)
     }
 
+    /// Ajoute un suffixe CRC-8 DVB-S2 (`*XX\n`) à une trame texte `$...` pour validation UART RP2350.
+    pub fn append_nmea_crc8(payload: &str) -> String {
+        let crc = Self::crc8_dvb_s2(payload.as_bytes());
+        format!("{}*{:02X}\n", payload, crc)
+    }
+
     pub fn encode_g29_ht(pan: u16, tilt: u16, roll: u16) -> String {
-        format!("$HT,{},{},{}\n", pan, tilt, roll)
+        Self::append_nmea_crc8(&format!("$HT,{},{},{}", pan, tilt, roll))
     }
 
     pub fn encode_mspv2_ptr(pan: u16, tilt: u16, roll: u16) -> [u8; 15] {
@@ -494,9 +500,10 @@ mod tests {
     #[test]
     fn test_g29_bridge_ht_format() {
         assert_eq!(NomadProtocol::from_str("g29"), NomadProtocol::G29Bridge);
-        assert_eq!(
-            NomadHeadTracker::encode_g29_ht(992, 1200, 800),
-            "$HT,992,1200,800\n"
-        );
+        let frame = NomadHeadTracker::encode_g29_ht(992, 1200, 800);
+        let (body, hex_crc) = frame.trim_end_matches('\n').split_once('*').unwrap();
+        assert_eq!(body, "$HT,992,1200,800");
+        let expected = format!("{:02X}", NomadHeadTracker::crc8_dvb_s2(body.as_bytes()));
+        assert_eq!(hex_crc, expected);
     }
 }
