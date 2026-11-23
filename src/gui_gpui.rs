@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::controller::{ControlSource, SteamControllerState};
+use crate::controller::{ControlSource, GearSpeedLimits, SteamControllerState};
 use crate::dome_projection::ProjectionMode;
 use crate::dvr::{DvrContainer, DvrMode};
 use crate::engine::{
@@ -230,9 +230,10 @@ impl SteamFrameGpuiApp {
             }
             self.latest_pose = mon.latest_head_pose;
             self.latest_telem = mon.latest_telemetry.clone();
-            if self.latest_g29.packets_received != mon.latest_g29.packets_received
-                || self.latest_g29.connected != mon.latest_g29.connected
+            if self.latest_g29.connected != mon.latest_g29.connected
                 || self.latest_g29.last_button != mon.latest_g29.last_button
+                || (self.active_tab == ActiveTab::Settings
+                    && self.latest_g29.packets_received != mon.latest_g29.packets_received)
             {
                 changed = true;
             }
@@ -257,14 +258,14 @@ impl SteamFrameGpuiApp {
             }
             self.latest_controller = mon.latest_controller.clone();
 
-            // Ne cloner et décoder la trame QUE si l'onglet Cockpit est actif !
-            let frame_data: Option<(u32, u32, Vec<u8>)> = if self.active_tab == ActiveTab::Cockpit
+            // Ne cloner que le pointeur Arc sous verrou ; la copie/conversion BGRA se fait hors verrou !
+            let frame_data: Option<(u32, u32, Arc<Vec<u8>>)> = if self.active_tab == ActiveTab::Cockpit
                 && mon.preview_frame_seq != self.last_frame_seq
                 && !mon.preview_rgba.is_empty()
                 && mon.preview_width > 0
                 && mon.preview_height > 0
             {
-                Some((mon.preview_width, mon.preview_height, mon.preview_rgba.clone()))
+                Some((mon.preview_width, mon.preview_height, Arc::clone(&mon.preview_rgba)))
             } else {
                 None
             };
@@ -273,7 +274,8 @@ impl SteamFrameGpuiApp {
         }; // Verrou `engine_monitor` immédiatement libéré !
 
         // 2. Conversion BGRA et allocation GPU hors du verrou monitor
-        if let Some((w, h, mut raw_buf)) = new_frame_data {
+        if let Some((w, h, raw_arc)) = new_frame_data {
+            let mut raw_buf = (*raw_arc).clone();
             for pixel in raw_buf.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
@@ -632,6 +634,8 @@ impl Render for SteamFrameGpuiApp {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_h_0()
+                    .min_w_0()
                     .overflow_hidden()
                     .child(match self.active_tab {
                         ActiveTab::Cockpit => self.render_cockpit_view(cx).into_any_element(),
@@ -651,6 +655,7 @@ impl SteamFrameGpuiApp {
         div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .justify_between()
             .items_center()
             .bg(rgb(COLOR_SURFACE_CARD))
@@ -664,6 +669,7 @@ impl SteamFrameGpuiApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2p5()
                     .child(
@@ -681,6 +687,7 @@ impl SteamFrameGpuiApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1()
                     .bg(rgb(COLOR_SURFACE_ELEVATED))
@@ -705,6 +712,7 @@ impl SteamFrameGpuiApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
@@ -907,6 +915,8 @@ impl SteamFrameGpuiApp {
             .flex()
             .flex_col()
             .size_full()
+            .min_h_0()
+            .min_w_0()
             .relative()
             .bg(rgb(0x030508))
             .border_1()
@@ -915,9 +925,20 @@ impl SteamFrameGpuiApp {
             .overflow_hidden()
             .items_center()
             .justify_center()
-            // 2.1 Flux Vidéo
+            // 2.1 Flux Vidéo (cadrage proportionnel intégral sans rognage)
             .child(if let Some(ref img_src) = self.current_render_image {
-                div().size_full().child(img(img_src.clone()).size_full())
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size_full()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(
+                        img(img_src.clone())
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
             } else {
                 div()
                     .flex()
@@ -940,6 +961,8 @@ impl SteamFrameGpuiApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
+                            .justify_center()
                             .gap_2()
                             .pt_2()
                             .child(
@@ -1132,6 +1155,8 @@ impl SteamFrameGpuiApp {
             .flex()
             .flex_col()
             .size_full()
+            .min_h_0()
+            .min_w_0()
             .id("settings_view_scroll")
             .overflow_y_scroll()
             .bg(rgb(COLOR_SURFACE_CARD))
@@ -1144,8 +1169,10 @@ impl SteamFrameGpuiApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .border_b_1()
                     .border_color(rgb(COLOR_BORDER_SUBTLE))
                     .pb_3()
@@ -1206,6 +1233,7 @@ impl SteamFrameGpuiApp {
                                 "Mode Acquisition Vidéo",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .child(self.render_selectable_pill(
                                         "pill_mode_rndis",
@@ -1231,6 +1259,7 @@ impl SteamFrameGpuiApp {
                                 "Canal 5.8 GHz (RTL8812EU)",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_1p5()
                                     .child(self.render_channel_button(149, 5745, cx))
                                     .child(self.render_channel_button(153, 5765, cx))
@@ -1242,6 +1271,7 @@ impl SteamFrameGpuiApp {
                                 "Codec Décodage",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .child(self.render_selectable_pill(
                                         "pill_codec_h264",
@@ -1266,6 +1296,7 @@ impl SteamFrameGpuiApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .pt_2()
                                     .child(
@@ -1373,6 +1404,7 @@ impl SteamFrameGpuiApp {
                                 "Cible Réseau (clic pour éditer)",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_1()
                                     .child(
@@ -1536,6 +1568,7 @@ impl SteamFrameGpuiApp {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .gap_2()
                                             .pt_1()
                                             .child(
@@ -1594,6 +1627,7 @@ impl SteamFrameGpuiApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .pt_1()
                                     .child(
@@ -1715,6 +1749,7 @@ impl SteamFrameGpuiApp {
                                 "Sens Direction Steam Controller",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(self.render_selectable_pill(
@@ -1868,6 +1903,91 @@ impl SteamFrameGpuiApp {
                                             .child("📳 Tester Vibrations"),
                                     ),
                             ))
+                            .child(self.render_setting_row(
+                                "Réglage des Vitesses CRSF (G29 + Steam Controller)",
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .p_2p5()
+                                    .rounded_md()
+                                    .bg(rgb(COLOR_BG_DARK))
+                                    .border_1()
+                                    .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                    .child(self.render_gear_stepper_row(
+                                        "av_min",
+                                        "Seuil Gaz Avant (Min)",
+                                        self.cfg.gaz_avant_min,
+                                        COLOR_TEXT_MAIN,
+                                        |cfg, d| cfg.gaz_avant_min = cfg.gaz_avant_min.saturating_add_signed(d),
+                                        cx,
+                                    ))
+                                    .child(self.render_gear_stepper_row(
+                                        "g1",
+                                        "1ère Vitesse (Manœuvre)",
+                                        self.cfg.gear_1_max,
+                                        COLOR_CYAN,
+                                        |cfg, d| cfg.gear_1_max = cfg.gear_1_max.saturating_add_signed(d),
+                                        cx,
+                                    ))
+                                    .child(self.render_gear_stepper_row(
+                                        "g2",
+                                        "2ème Vitesse (Normale)",
+                                        self.cfg.gear_2_max,
+                                        COLOR_GREEN,
+                                        |cfg, d| cfg.gear_2_max = cfg.gear_2_max.saturating_add_signed(d),
+                                        cx,
+                                    ))
+                                    .child(self.render_gear_stepper_row(
+                                        "g3",
+                                        "3ème Vitesse (Rapide)",
+                                        self.cfg.gear_3_max,
+                                        COLOR_ORANGE,
+                                        |cfg, d| cfg.gear_3_max = cfg.gear_3_max.saturating_add_signed(d),
+                                        cx,
+                                    ))
+                                    .child(self.render_gear_stepper_row(
+                                        "ar_min",
+                                        "Seuil Gaz Arrière (Min)",
+                                        self.cfg.gaz_arriere_min,
+                                        COLOR_TEXT_MAIN,
+                                        |cfg, d| cfg.gaz_arriere_min = cfg.gaz_arriere_min.saturating_add_signed(d),
+                                        cx,
+                                    ))
+                                    .child(self.render_gear_stepper_row(
+                                        "ar_max",
+                                        "Plafond Marche Arrière (R)",
+                                        self.cfg.gear_reverse_max,
+                                        COLOR_RED,
+                                        |cfg, d| cfg.gear_reverse_max = cfg.gear_reverse_max.saturating_add_signed(d),
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .pt_1()
+                                            .child(
+                                                div()
+                                                    .id("btn_gears_reset_default")
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(rgb(COLOR_SURFACE_ELEVATED))
+                                                    .border_1()
+                                                    .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(COLOR_TEXT_MAIN))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.reset_gear_speed_limits();
+                                                        cx.notify();
+                                                    }))
+                                                    .child("↺ Valeurs par défaut (1065 / 1100-1150-1220 / 905-800)"),
+                                            ),
+                                    ),
+                            ))
                             .child(self.render_controller_monitor(cx))
                             .child(
                                 div()
@@ -1894,6 +2014,7 @@ impl SteamFrameGpuiApp {
                                 "Affichage Casque VR (OpenXR)",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .child(self.render_selectable_pill(
                                         "pill_vr_on",
@@ -1919,6 +2040,7 @@ impl SteamFrameGpuiApp {
                                 "Mode de Projection VR",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .child(self.render_selectable_pill(
                                         "pill_proj_dome",
@@ -2004,6 +2126,7 @@ impl SteamFrameGpuiApp {
                                 "État Télémétrie & OSD",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .child(self.render_selectable_pill(
                                         "pill_telem_on",
@@ -2047,6 +2170,7 @@ impl SteamFrameGpuiApp {
                                 "Format Conteneur",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .child(self.render_selectable_pill(
                                         "pill_dvr_mkv",
@@ -2082,6 +2206,7 @@ impl SteamFrameGpuiApp {
                                 "Mode Enregistrement",
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .child(self.render_selectable_pill(
                                         "pill_dvr_copy",
@@ -2167,8 +2292,9 @@ impl SteamFrameGpuiApp {
         div()
             .flex()
             .flex_col()
-            .min_w(px(380.0))
+            .min_w(px(300.0))
             .flex_1()
+            .overflow_hidden()
             .bg(rgb(COLOR_SURFACE_ELEVATED))
             .border_1()
             .border_color(rgb(COLOR_BORDER_SUBTLE))
@@ -2242,6 +2368,7 @@ impl SteamFrameGpuiApp {
 
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
@@ -2263,6 +2390,107 @@ impl SteamFrameGpuiApp {
                     .child(step_btn("0", "0°", 0.0, true))
                     .child(step_btn("p1", "+1°", 1.0, false))
                     .child(step_btn("p10", "+10°", 10.0, false)),
+            )
+    }
+
+    fn apply_gear_speed_limits(&mut self) {
+        let sanitized = GearSpeedLimits {
+            forward_min: self.cfg.gaz_avant_min,
+            forward_max: [
+                self.cfg.gear_1_max,
+                self.cfg.gear_2_max,
+                self.cfg.gear_3_max,
+            ],
+            reverse_min: self.cfg.gaz_arriere_min,
+            reverse_max: self.cfg.gear_reverse_max,
+        }
+        .sanitized();
+        self.cfg.gaz_avant_min = sanitized.forward_min;
+        self.cfg.gear_1_max = sanitized.forward_max[0];
+        self.cfg.gear_2_max = sanitized.forward_max[1];
+        self.cfg.gear_3_max = sanitized.forward_max[2];
+        self.cfg.gaz_arriere_min = sanitized.reverse_min;
+        self.cfg.gear_reverse_max = sanitized.reverse_max;
+        self.controls.set_gear_speed_limits(sanitized);
+    }
+
+    fn reset_gear_speed_limits(&mut self) {
+        let def = GearSpeedLimits::default();
+        self.cfg.gaz_avant_min = def.forward_min;
+        self.cfg.gear_1_max = def.forward_max[0];
+        self.cfg.gear_2_max = def.forward_max[1];
+        self.cfg.gear_3_max = def.forward_max[2];
+        self.cfg.gaz_arriere_min = def.reverse_min;
+        self.cfg.gear_reverse_max = def.reverse_max;
+        self.controls.set_gear_speed_limits(def);
+    }
+
+    fn render_gear_stepper_row(
+        &self,
+        id_prefix: &'static str,
+        label: &'static str,
+        value: u16,
+        accent_color: u32,
+        mutator: fn(&mut AppConfig, i16),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let step_btn = |suffix: &'static str, txt: &'static str, delta: i16| {
+            let btn_id = gpui::SharedString::from(format!("btn_gear_{}_{}", id_prefix, suffix));
+            div()
+                .id(btn_id)
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(rgb(COLOR_SURFACE_ELEVATED))
+                .border_1()
+                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    mutator(&mut this.cfg, delta);
+                    this.apply_gear_speed_limits();
+                    cx.notify();
+                }))
+                .child(txt)
+        };
+
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(COLOR_TEXT_MAIN))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(step_btn("m10", "−10", -10))
+                    .child(step_btn("m5", "−5", -5))
+                    .child(
+                        div()
+                            .w(px(56.0))
+                            .py_0p5()
+                            .rounded_md()
+                            .bg(rgb(COLOR_SURFACE_CARD))
+                            .border_1()
+                            .border_color(rgb(accent_color))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(accent_color))
+                            .flex()
+                            .justify_center()
+                            .child(format!("{}", value)),
+                    )
+                    .child(step_btn("p5", "+5", 5))
+                    .child(step_btn("p10", "+10", 10)),
             )
     }
 
@@ -2373,6 +2601,8 @@ impl SteamFrameGpuiApp {
             .flex()
             .flex_col()
             .size_full()
+            .min_h_0()
+            .min_w_0()
             .id("telemetry_view_scroll")
             .overflow_y_scroll()
             .bg(rgb(COLOR_SURFACE_CARD))
@@ -2775,6 +3005,8 @@ impl SteamFrameGpuiApp {
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_h_0()
+                    .min_w_0()
                     .id("logs_scroll_tab")
                     .overflow_y_scroll()
                     .px_2()

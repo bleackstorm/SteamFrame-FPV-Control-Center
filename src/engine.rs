@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::controller::{
-    ControlSource, SteamControllerConfig, SteamControllerState, SteamControllerWorker,
+    ControlSource, GearSpeedLimits, SteamControllerConfig, SteamControllerState,
+    SteamControllerWorker,
 };
 use crate::dome_projection::{DomeWarpLut, ProjectionMode};
 use crate::dvr::{DvrContainer, DvrMode, DvrRecorder};
@@ -66,7 +67,7 @@ pub struct RuntimeMonitor {
     pub latest_telemetry: TelemetryState,
     pub latest_g29: G29State,
     pub latest_controller: SteamControllerState,
-    pub preview_rgba: Vec<u8>,
+    pub preview_rgba: Arc<Vec<u8>>,
     pub preview_width: u32,
     pub preview_height: u32,
     pub preview_frame_seq: u64,
@@ -98,7 +99,7 @@ impl Default for RuntimeMonitor {
             latest_telemetry: TelemetryState::default(),
             latest_g29: G29State::default(),
             latest_controller: SteamControllerState::default(),
-            preview_rgba: Vec::new(),
+            preview_rgba: Arc::new(Vec::new()),
             preview_width: 0,
             preview_height: 0,
             preview_frame_seq: 0,
@@ -120,6 +121,7 @@ pub struct EngineControlHandle {
     control_source_flag: Arc<AtomicU8>,
     controller_vibration_pct: Arc<AtomicU8>,
     controller_rumble_test: Arc<AtomicBool>,
+    gear_speed_limits: Arc<Mutex<GearSpeedLimits>>,
     monitor_ref: Arc<Mutex<RuntimeMonitor>>,
     optical_params: Arc<Mutex<LiveOpticalParams>>,
     dvr_toggle_cmd: Arc<Mutex<Option<bool>>>,
@@ -216,24 +218,23 @@ impl EngineControlHandle {
         if current == target {
             return Ok(());
         }
-        {
-            let mon = self.monitor_ref.lock();
-            let armed_now = match current {
-                ControlSource::G29 => mon.latest_g29.is_live() && mon.latest_g29.armed,
-                ControlSource::SteamController => mon.latest_controller.armed,
-            };
-            if armed_now {
-                let msg = format!(
-                    "Bascule vers {} refusée : désarmez d'abord le véhicule !",
-                    target.label()
-                );
-                log::warn!("[Contrôleur] {}", msg);
-                return Err(msg);
-            }
+        // Verrou unique englobant vérification + bascule pour éviter toute race TOCTOU sur l'armement.
+        let mut mon = self.monitor_ref.lock();
+        let armed_now = match current {
+            ControlSource::G29 => mon.latest_g29.is_live() && mon.latest_g29.armed,
+            ControlSource::SteamController => mon.latest_controller.armed,
+        };
+        if armed_now {
+            let msg = format!(
+                "Bascule vers {} refusée : désarmez d'abord le véhicule !",
+                target.label()
+            );
+            log::warn!("[Contrôleur] {}", msg);
+            return Err(msg);
         }
         self.control_source_flag
             .store(target.as_u8(), Ordering::Release);
-        self.monitor_ref.lock().active_control_source = target;
+        mon.active_control_source = target;
         log::info!(
             "[Action Utilisateur] Source de conduite basculée sur : {}",
             target.label()
@@ -266,6 +267,24 @@ impl EngineControlHandle {
         self.controller_rumble_test.store(true, Ordering::Release);
         log::info!("[Action Utilisateur] Test haptique Steam Controller déclenché.");
     }
+
+    /// Met à jour à chaud les seuils/plafonds CRSF des vitesses (G29 + Steam Controller).
+    pub fn set_gear_speed_limits(&self, limits: GearSpeedLimits) {
+        let sanitized = limits.sanitized();
+        let mut guard = self.gear_speed_limits.lock();
+        if *guard != sanitized {
+            *guard = sanitized;
+            log::info!(
+                "[Action Utilisateur] Vitesses CRSF réglées : AV_MIN={} | 1ère={} | 2ème={} | 3ème={} | AR_MIN={} | AR_MAX={}",
+                sanitized.forward_min,
+                sanitized.forward_max[0],
+                sanitized.forward_max[1],
+                sanitized.forward_max[2],
+                sanitized.reverse_min,
+                sanitized.reverse_max
+            );
+        }
+    }
 }
 
 pub struct FpvEngineController {
@@ -282,6 +301,7 @@ pub struct FpvEngineController {
     control_source_flag: Arc<AtomicU8>,
     controller_vibration_pct: Arc<AtomicU8>,
     controller_rumble_test: Arc<AtomicBool>,
+    gear_speed_limits: Arc<Mutex<GearSpeedLimits>>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -315,6 +335,7 @@ impl FpvEngineController {
             control_source_flag: Arc::new(AtomicU8::new(ControlSource::G29.as_u8())),
             controller_vibration_pct: Arc::new(AtomicU8::new(100)),
             controller_rumble_test: Arc::new(AtomicBool::new(false)),
+            gear_speed_limits: Arc::new(Mutex::new(GearSpeedLimits::default())),
             worker_handle: None,
         }
     }
@@ -327,6 +348,7 @@ impl FpvEngineController {
             control_source_flag: Arc::clone(&self.control_source_flag),
             controller_vibration_pct: Arc::clone(&self.controller_vibration_pct),
             controller_rumble_test: Arc::clone(&self.controller_rumble_test),
+            gear_speed_limits: Arc::clone(&self.gear_speed_limits),
             monitor_ref: Arc::clone(&self.monitor),
             optical_params: Arc::clone(&self.optical_params),
             dvr_toggle_cmd: Arc::clone(&self.dvr_toggle_cmd),
@@ -391,6 +413,13 @@ impl FpvEngineController {
         self.controller_vibration_pct
             .store(cfg.controller_vibration.min(100), Ordering::Relaxed);
         self.controller_rumble_test.store(false, Ordering::Relaxed);
+        *self.gear_speed_limits.lock() = GearSpeedLimits {
+            forward_min: cfg.gaz_avant_min,
+            forward_max: [cfg.gear_1_max, cfg.gear_2_max, cfg.gear_3_max],
+            reverse_min: cfg.gaz_arriere_min,
+            reverse_max: cfg.gear_reverse_max,
+        }
+        .sanitized();
 
         *self.optical_params.lock() = LiveOpticalParams {
             camera_fov_deg: cfg.camera_fov_deg,
@@ -448,6 +477,7 @@ impl FpvEngineController {
         let control_source_clone = Arc::clone(&self.control_source_flag);
         let controller_vib_clone = Arc::clone(&self.controller_vibration_pct);
         let controller_test_clone = Arc::clone(&self.controller_rumble_test);
+        let gear_limits_clone = Arc::clone(&self.gear_speed_limits);
 
         let handle = thread::Builder::new()
             .name("fpv-engine-worker".into())
@@ -469,6 +499,7 @@ impl FpvEngineController {
                     control_source_clone,
                     controller_vib_clone,
                     controller_test_clone,
+                    gear_limits_clone,
                 );
             })
             .expect("Impossible de créer le thread fpv-engine-worker");
@@ -520,10 +551,20 @@ fn sync_telemetry_receiver(
         if !telem_slot.should_retry() {
             return;
         }
+        let mut allowed_peers = Vec::new();
+        if let Ok(ip) = cfg.radxa_vrx_ip.trim().parse::<std::net::IpAddr>() {
+            allowed_peers.push(ip);
+        }
+        if let Ok(ip) = cfg.nomad_ip.trim().parse::<std::net::IpAddr>() {
+            if !allowed_peers.contains(&ip) {
+                allowed_peers.push(ip);
+            }
+        }
         match TelemetryReceiver::start_with_state(
             &cfg.usb_bind_ip,
             cfg.telemetry_udp_port,
             Arc::clone(shared_telem_state),
+            allowed_peers,
         ) {
             Ok(rx) => {
                 monitor.lock().telemetry_status = SubsystemStatus::Running(format!(
@@ -799,6 +840,7 @@ fn run_engine_worker(
     control_source_flag: Arc<AtomicU8>,
     controller_vibration_pct: Arc<AtomicU8>,
     controller_rumble_test: Arc<AtomicBool>,
+    gear_speed_limits: Arc<Mutex<GearSpeedLimits>>,
 ) {
     let mut active_dvr: Option<Arc<DvrRecorder>> = None;
     log::info!(
@@ -852,11 +894,18 @@ fn run_engine_worker(
 
     // 3b. Démarrage optionnel Passerelle Unifiée UDP G29 + Télémétrie CRSF
     let g29_rx_opt = if cfg.g29_enabled {
+        let allowed_g29_peers: Vec<std::net::IpAddr> = cfg
+            .radxa_vrx_ip
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .into_iter()
+            .collect();
         match G29BridgeReceiver::start(
             &cfg.usb_bind_ip,
             cfg.g29_udp_port,
             control_for_g29,
             Some(Arc::clone(&shared_telem_state)),
+            allowed_g29_peers,
         ) {
             Ok(rx) => {
                 sync_g29_status(&cfg, Some(&rx), &monitor);
@@ -892,6 +941,7 @@ fn run_engine_worker(
         Arc::clone(&control_source_flag),
         Arc::clone(&controller_vibration_pct),
         Arc::clone(&controller_rumble_test),
+        Arc::clone(&gear_speed_limits),
         control_for_ctrl,
         g29_rx_opt.as_ref().map(|rx| rx.state()),
         Some(Arc::clone(&shared_telem_state)),
@@ -1395,6 +1445,7 @@ fn try_run_openxr_session(
 
             if standby_tick % 2 == 0 || last_frame_id % 2 == 0 {
                 sync_video_status(cfg, video_rx_opt, monitor);
+                let preview_arc = Arc::new(composited_rgba.clone());
                 let mut mon = monitor.lock();
                 if fps_timer.elapsed() >= Duration::from_secs(1) {
                     if has_video_stream {
@@ -1421,7 +1472,7 @@ fn try_run_openxr_session(
                 mon.latest_telemetry = telem_snapshot;
                 mon.preview_width = cfg.video_width;
                 mon.preview_height = cfg.video_height;
-                mon.preview_rgba.clone_from(&composited_rgba);
+                mon.preview_rgba = preview_arc;
                 mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
             }
 
@@ -1721,6 +1772,7 @@ fn run_desktop_fallback_loop(
         }
 
         sync_video_status(cfg, video_rx_opt, monitor);
+        let preview_arc = Arc::new(composited_rgba.clone());
         {
             let mut mon = monitor.lock();
             if fps_timer.elapsed() >= Duration::from_secs(1) {
@@ -1748,7 +1800,7 @@ fn run_desktop_fallback_loop(
             mon.latest_telemetry = telem_snapshot;
             mon.preview_width = cfg.video_width;
             mon.preview_height = cfg.video_height;
-            mon.preview_rgba.clone_from(&composited_rgba);
+            mon.preview_rgba = preview_arc;
             mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
         }
 

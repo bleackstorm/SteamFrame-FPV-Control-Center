@@ -149,13 +149,19 @@ pub struct TelemetryReceiver {
 impl TelemetryReceiver {
     #[allow(dead_code)]
     pub fn start(bind_ip: &str, port: u16) -> Result<Self> {
-        Self::start_with_state(bind_ip, port, Arc::new(Mutex::new(TelemetryState::default())))
+        Self::start_with_state(
+            bind_ip,
+            port,
+            Arc::new(Mutex::new(TelemetryState::default())),
+            Vec::new(),
+        )
     }
 
     pub fn start_with_state(
         bind_ip: &str,
         port: u16,
         state: Arc<Mutex<TelemetryState>>,
+        allowed_peers: Vec<std::net::IpAddr>,
     ) -> Result<Self> {
         let addr = format!("{}:{}", bind_ip, port);
         let socket = UdpSocket::bind(&addr).map_err(|e| {
@@ -168,8 +174,9 @@ impl TelemetryReceiver {
         })?;
         socket.set_read_timeout(Some(Duration::from_millis(100)))?;
         log::info!(
-            "[Télémétrie OSD] Récepteur MAVLink / CRSF en écoute sur UDP {}",
-            addr
+            "[Télémétrie OSD] Récepteur MAVLink / CRSF en écoute sur UDP {} (pairs autorisés: {:?})",
+            addr,
+            allowed_peers
         );
 
         let state_clone = Arc::clone(&state);
@@ -180,8 +187,22 @@ impl TelemetryReceiver {
             .name("telemetry-udp-rx".into())
             .spawn(move || {
                 let mut buf = [0u8; 1024];
+                let mut last_reject_log = Instant::now() - Duration::from_secs(10);
                 while !stop_clone.load(Ordering::Acquire) {
-                    if let Ok((len, _src)) = socket.recv_from(&mut buf) {
+                    if let Ok((len, src)) = socket.recv_from(&mut buf) {
+                        if !src.ip().is_loopback()
+                            && !allowed_peers.is_empty()
+                            && !allowed_peers.contains(&src.ip())
+                        {
+                            if last_reject_log.elapsed() >= Duration::from_secs(5) {
+                                log::warn!(
+                                    "[Télémétrie OSD] Paquet UDP rejeté depuis IP non autorisée : {}",
+                                    src
+                                );
+                                last_reject_log = Instant::now();
+                            }
+                            continue;
+                        }
                         Self::parse_datagram(&buf[..len], &state_clone);
                     }
                 }

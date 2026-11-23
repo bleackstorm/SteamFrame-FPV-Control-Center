@@ -116,7 +116,7 @@ const uint16_t GAZ_AVANT_MAX_PAR_VITESSE[3] = {
 #define PENTE_RESSORT_G29     7      // Raideur autour du centre : 1 a 7
 #define ETAPES_INIT_FFB_TOTAL 2      // Nombre d'etapes d'init FFB initiales (0=Range, 1=Spring)
 #define VIBRATION_DEFAUT      50     // Intensite par defaut des vibrations (0 a 100%)
-#define MAGIC_NUMBER_CONFIG   0x4A   // Identifiant de validite en EEPROM (mis a jour pour 50% vibrations)
+#define MAGIC_NUMBER_CONFIG   0x4B   // Identifiant de validite en EEPROM (mis a jour pour vitesses CRSF)
 
 Adafruit_NeoPixel rgb_led(NUM_PIXELS, PIN_LED_RGB, NEO_GRB + NEO_KHZ800);
 Adafruit_USBH_Host USBHost;
@@ -137,6 +137,10 @@ struct __attribute__((packed)) ConfigG29 {
   uint16_t angleSouhaiteTotal;  // Plage totale en degrés : 40 à 900
   float    expoVolant;          // Expo volant : 0.0f à 0.8f
   uint8_t  intensiteVibration;  // Intensité globale des vibrations : 0 à 100%
+  uint16_t gazAvantMin;         // Seuil de démarrage marche avant (défaut 1065)
+  uint16_t gazAvantMax[3];      // Plafonds 1ère, 2ème, 3ème vitesse
+  uint16_t gazArriereMin;       // Seuil de démarrage marche arrière (défaut 905)
+  uint16_t gazArriereMax;       // Plafond marche arrière (défaut 800)
   uint8_t  magicNumber;         // Identifiant de validité en EEPROM (MAGIC_NUMBER_CONFIG)
 };
 
@@ -238,17 +242,31 @@ volatile uint8_t  extEmbrayagePct = 0;
 volatile int8_t   extVolantPct = 0;
 volatile uint32_t dernierPaquetRC_ms = 0;
 
+static inline uint16_t crsfChannelLoad(uint8_t idx) {
+  return __atomic_load_n(&crsf_channels[idx], __ATOMIC_RELAXED);
+}
+
+static inline void crsfChannelStore(uint8_t idx, uint16_t val) {
+  __atomic_store_n(&crsf_channels[idx], val, __ATOMIC_RELAXED);
+}
+
 static inline bool estActuellementArme() {
-  return (sourceActive == SRC_EXT) ? extArme : estArme;
+  uint8_t src = __atomic_load_n(&sourceActive, __ATOMIC_ACQUIRE);
+  return (src == SRC_EXT)
+           ? __atomic_load_n(&extArme, __ATOMIC_ACQUIRE)
+           : __atomic_load_n(&estArme, __ATOMIC_ACQUIRE);
 }
 
 static inline int8_t rapportActuel() {
-  return (sourceActive == SRC_EXT) ? extRapport : rapportEngage;
+  uint8_t src = __atomic_load_n(&sourceActive, __ATOMIC_ACQUIRE);
+  return (src == SRC_EXT)
+           ? __atomic_load_n(&extRapport, __ATOMIC_ACQUIRE)
+           : __atomic_load_n(&rapportEngage, __ATOMIC_ACQUIRE);
 }
 
 static inline void assignerCanalCRSF(uint8_t numeroCh, uint16_t valeur11bits) {
   if (numeroCh >= 1 && numeroCh <= 16 && numeroCh != CANAL_ARM) {
-    crsf_channels[numeroCh - 1] = valeur11bits;
+    crsfChannelStore(numeroCh - 1, valeur11bits);
   }
 }
 
@@ -262,9 +280,9 @@ void reinitialiserCanauxCRSF() {
     if (htActif && (i == (CANAL_HT_PAN - 1) || i == (CANAL_HT_TILT - 1) || i == (CANAL_HT_ROLL - 1))) {
       continue;
     }
-    crsf_channels[i] = CRSF_VAL_MID;
+    crsfChannelStore((uint8_t)i, CRSF_VAL_MID);
   }
-  crsf_channels[CANAL_ARM - 1] = CRSF_VAL_MIN;   // Toujours désarmé par défaut
+  crsfChannelStore(CANAL_ARM - 1, CRSF_VAL_MIN);   // Toujours désarmé par défaut
 }
 
 void reinitialiserConfigurationDefaut() {
@@ -277,13 +295,22 @@ void reinitialiserConfigurationDefaut() {
   configSysteme.angleSouhaiteTotal = ANGLE_DEFAUT_TOTAL;
   configSysteme.expoVolant         = EXPO_DEFAUT;
   configSysteme.intensiteVibration = VIBRATION_DEFAUT;
+  configSysteme.gazAvantMin        = GAZ_AVANT_MIN;
+  configSysteme.gazAvantMax[0]     = GAZ_AVANT_MAX_PAR_VITESSE[0];
+  configSysteme.gazAvantMax[1]     = GAZ_AVANT_MAX_PAR_VITESSE[1];
+  configSysteme.gazAvantMax[2]     = GAZ_AVANT_MAX_PAR_VITESSE[2];
+  configSysteme.gazArriereMin      = GAZ_ARRIERE_MIN;
+  configSysteme.gazArriereMax      = GAZ_ARRIERE_MAX;
   configSysteme.magicNumber        = MAGIC_NUMBER_CONFIG;
   recalculerParametresVolant();
 }
 
 void sauvegarderConfiguration() {
   ConfigG29 cfgActuelle;
+  // Geler brièvement le Cœur 1 pour garantir un instantané cohérent de configSysteme.
+  rp2040.idleOtherCore();
   memcpy(&cfgActuelle, (const void*)&configSysteme, sizeof(ConfigG29));
+  rp2040.resumeOtherCore();
 
   ConfigG29 cfgStockee;
   EEPROM.get(0, cfgStockee);
@@ -313,7 +340,14 @@ void afficherConfiguration() {
   Serial.printf("Source active  : %s [$SRC,G29 | $SRC,EXT]\n",
                 (sourceActive == SRC_EXT) ? "EXT (Steam Controller)" : "G29 (Volant)");
   Serial.printf("Vibrations (T) : %d%% [Boutons +/- ou T=0..100] (0 = desactive)\n", configSysteme.intensiteVibration);
-  Serial.println("Commandes : V=ch, A=ch, F=ch, E=ch, D=val, P=val, X=val, T=val, $SRC,G29|EXT, $RC,..., $HT,..., S(save), R(reset), B(bootsel), ?");
+  Serial.printf("Vitesses CRSF  : AV_MIN=%u | 1=%u | 2=%u | 3=%u | AR_MIN=%u | AR_MAX=%u\n",
+                configSysteme.gazAvantMin,
+                configSysteme.gazAvantMax[0],
+                configSysteme.gazAvantMax[1],
+                configSysteme.gazAvantMax[2],
+                configSysteme.gazArriereMin,
+                configSysteme.gazArriereMax);
+  Serial.println("Commandes : V=ch, A=ch, F=ch, E=ch, D=val, P=val, X=val, T=val, $SRC,G29|EXT, $GEARS,..., $RC,..., $HT,..., S(save), R(reset), B(bootsel), ?");
 }
 
 void chargerConfiguration() {
@@ -345,10 +379,17 @@ void chargerConfiguration() {
 
   bool vibValide = (configSysteme.intensiteVibration <= 100);
 
-  if (configSysteme.magicNumber != MAGIC_NUMBER_CONFIG || conflitArm || !canauxValides || !canauxDistincts || !expoValide || !angleValide || !vibValide) {
+  bool vitessesValides = (configSysteme.gazAvantMin >= CRSF_VAL_MID && configSysteme.gazAvantMin <= CRSF_VAL_MAX) &&
+                         (configSysteme.gazAvantMax[0] >= configSysteme.gazAvantMin && configSysteme.gazAvantMax[0] <= CRSF_VAL_MAX) &&
+                         (configSysteme.gazAvantMax[1] >= configSysteme.gazAvantMin && configSysteme.gazAvantMax[1] <= CRSF_VAL_MAX) &&
+                         (configSysteme.gazAvantMax[2] >= configSysteme.gazAvantMin && configSysteme.gazAvantMax[2] <= CRSF_VAL_MAX) &&
+                         (configSysteme.gazArriereMin >= CRSF_VAL_MIN && configSysteme.gazArriereMin <= CRSF_VAL_MID) &&
+                         (configSysteme.gazArriereMax >= CRSF_VAL_MIN && configSysteme.gazArriereMax <= configSysteme.gazArriereMin);
+
+  if (configSysteme.magicNumber != MAGIC_NUMBER_CONFIG || conflitArm || !canauxValides || !canauxDistincts || !expoValide || !angleValide || !vibValide || !vitessesValides) {
     if (conflitArm) Serial.println("!! Un axe etait mappe sur le canal ARM : configuration reinitialisee !!");
     else if (!canauxValides || !canauxDistincts) Serial.println("!! Conflit ou canal invalide en EEPROM : configuration reinitialisee !!");
-    else if (!expoValide || !angleValide || !vibValide) Serial.println("!! Valeur invalide en EEPROM : configuration reinitialisee !!");
+    else if (!expoValide || !angleValide || !vibValide || !vitessesValides) Serial.println("!! Valeur invalide en EEPROM : configuration reinitialisee !!");
     else Serial.println(">> Initialisation configuration d'usine par defaut...");
     reinitialiserConfigurationDefaut();
     sauvegarderConfiguration();
@@ -529,13 +570,32 @@ void traiterLigneSerie(char* commande) {
     return;
   }
 
+  // Validation CRC-8 DVB-S2 (*XX) obligatoire sur toutes les trames $... (anti-corruption UART)
+  if (commande[0] == '$') {
+    char* star = strrchr(commande, '*');
+    if (!star || strlen(star + 1) != 2) {
+      return;
+    }
+    char* endPtr = nullptr;
+    unsigned long crcRecu = strtoul(star + 1, &endPtr, 16);
+    if (endPtr != star + 3) {
+      return;
+    }
+    size_t bodyLen = (size_t)(star - commande);
+    uint8_t crcCalc = calculerCrc8Crsf((const uint8_t*)commande, bodyLen);
+    if ((uint8_t)crcRecu != crcCalc) {
+      return;
+    }
+    *star = '\0';
+  }
+
   // Injection Head-Tracking depuis SteamFrame FPV : $HT,<pan>,<tilt>,<roll> (172..1811)
   if (strncmp(commande, "$HT,", 4) == 0) {
     int pan = CRSF_VAL_MID, tilt = CRSF_VAL_MID, roll = CRSF_VAL_MID;
     if (sscanf(commande + 4, "%d,%d,%d", &pan, &tilt, &roll) == 3) {
-      crsf_channels[CANAL_HT_PAN - 1]  = (uint16_t)constrain(pan,  CRSF_VAL_MIN, CRSF_VAL_MAX);
-      crsf_channels[CANAL_HT_TILT - 1] = (uint16_t)constrain(tilt, CRSF_VAL_MIN, CRSF_VAL_MAX);
-      crsf_channels[CANAL_HT_ROLL - 1] = (uint16_t)constrain(roll, CRSF_VAL_MIN, CRSF_VAL_MAX);
+      crsfChannelStore(CANAL_HT_PAN - 1,  (uint16_t)constrain(pan,  CRSF_VAL_MIN, CRSF_VAL_MAX));
+      crsfChannelStore(CANAL_HT_TILT - 1, (uint16_t)constrain(tilt, CRSF_VAL_MIN, CRSF_VAL_MAX));
+      crsfChannelStore(CANAL_HT_ROLL - 1, (uint16_t)constrain(roll, CRSF_VAL_MIN, CRSF_VAL_MAX));
       dernierPaquetHT_ms = millis();
       htActif = true;
     }
@@ -585,6 +645,41 @@ void traiterLigneSerie(char* commande) {
     return;
   }
 
+  // Synchronisation des plages de vitesses CRSF depuis SteamFrame FPV :
+  // $GEARS,<fwd_min>,<g1_max>,<g2_max>,<g3_max>,<rev_min>,<rev_max>
+  if (strncmp(commande, "$GEARS,", 7) == 0) {
+    int fMin = 0, g1 = 0, g2 = 0, g3 = 0, rMin = 0, rMax = 0;
+    if (sscanf(commande + 7, "%d,%d,%d,%d,%d,%d", &fMin, &g1, &g2, &g3, &rMin, &rMax) == 6) {
+      uint16_t vFMin = (uint16_t)constrain(fMin, CRSF_VAL_MID, CRSF_VAL_MAX);
+      uint16_t vG1   = (uint16_t)constrain(g1,   (int)vFMin,   CRSF_VAL_MAX);
+      uint16_t vG2   = (uint16_t)constrain(g2,   (int)vFMin,   CRSF_VAL_MAX);
+      uint16_t vG3   = (uint16_t)constrain(g3,   (int)vFMin,   CRSF_VAL_MAX);
+      uint16_t vRMin = (uint16_t)constrain(rMin, CRSF_VAL_MIN, CRSF_VAL_MID);
+      uint16_t vRMax = (uint16_t)constrain(rMax, CRSF_VAL_MIN, (int)vRMin);
+
+      bool modifie = (configSysteme.gazAvantMin != vFMin) ||
+                     (configSysteme.gazAvantMax[0] != vG1) ||
+                     (configSysteme.gazAvantMax[1] != vG2) ||
+                     (configSysteme.gazAvantMax[2] != vG3) ||
+                     (configSysteme.gazArriereMin != vRMin) ||
+                     (configSysteme.gazArriereMax != vRMax);
+
+      configSysteme.gazAvantMin    = vFMin;
+      configSysteme.gazAvantMax[0] = vG1;
+      configSysteme.gazAvantMax[1] = vG2;
+      configSysteme.gazAvantMax[2] = vG3;
+      configSysteme.gazArriereMin  = vRMin;
+      configSysteme.gazArriereMax  = vRMax;
+
+      if (modifie) {
+        sauvegarderConfiguration();
+        Serial.printf(">> [VITESSES] AV_MIN=%u | 1=%u | 2=%u | 3=%u | AR_MIN=%u | AR_MAX=%u\n",
+                      vFMin, vG1, vG2, vG3, vRMin, vRMax);
+      }
+    }
+    return;
+  }
+
   // Injection conduite externe (Steam Controller via SteamFrame FPV) :
   // $RC,<steer>,<accel>,<brake>,<clutch>,<arm>,<gear>
   if (strncmp(commande, "$RC,", 4) == 0) {
@@ -631,11 +726,11 @@ void traiterLigneSerie(char* commande) {
       }
 
       uint8_t accelPct = 0;
-      if (extArme && extRapport >= 1 && extRapport <= 3 && vAccel >= GAZ_AVANT_MIN) {
-        uint16_t maxV = GAZ_AVANT_MAX_PAR_VITESSE[extRapport - 1];
-        accelPct = (uint8_t)constrain(map(vAccel, GAZ_AVANT_MIN, maxV, 0, 100), 0, 100);
-      } else if (extArme && extRapport == -1 && vAccel <= GAZ_ARRIERE_MIN) {
-        accelPct = (uint8_t)constrain(map(vAccel, GAZ_ARRIERE_MIN, GAZ_ARRIERE_MAX, 0, 100), 0, 100);
+      if (extArme && extRapport >= 1 && extRapport <= 3 && vAccel >= configSysteme.gazAvantMin) {
+        uint16_t maxV = configSysteme.gazAvantMax[extRapport - 1];
+        accelPct = (uint8_t)constrain(map(vAccel, configSysteme.gazAvantMin, maxV, 0, 100), 0, 100);
+      } else if (extArme && extRapport == -1 && vAccel <= configSysteme.gazArriereMin) {
+        accelPct = (uint8_t)constrain(map(vAccel, configSysteme.gazArriereMin, configSysteme.gazArriereMax, 0, 100), 0, 100);
       }
       uint8_t brakePct = (vBrake > CRSF_VAL_MID)
                            ? (uint8_t)constrain(map(vBrake, CRSF_VAL_MID, CRSF_VAL_MAX, 0, 100), 0, 100)
@@ -656,7 +751,7 @@ void traiterLigneSerie(char* commande) {
       assignerCanalCRSF(configSysteme.accel,     vAccel);
       assignerCanalCRSF(configSysteme.frein,     vBrake);
       assignerCanalCRSF(configSysteme.embrayage, vClutch);
-      crsf_channels[CANAL_ARM - 1] = extArme ? CRSF_VAL_MAX : CRSF_VAL_MIN;
+      crsfChannelStore(CANAL_ARM - 1, extArme ? CRSF_VAL_MAX : CRSF_VAL_MIN);
 
       dernierPaquetRC_ms = millis();
       if (!extRcActif) {
@@ -750,7 +845,7 @@ void __not_in_flash_func(envoyer_paquet_crsf)(bool neutre) {
   uint16_t ch[16];
 
   for (int i = 0; i < 16; i++) {
-    ch[i] = neutre ? CRSF_VAL_MID : crsf_channels[i];
+    ch[i] = neutre ? CRSF_VAL_MID : crsfChannelLoad((uint8_t)i);
   }
   if (neutre) ch[CANAL_ARM - 1] = CRSF_VAL_MIN;   // Failsafe : toujours désarmé
   
@@ -1052,10 +1147,10 @@ void gererSortieCockpit() {
     int steer = (sourceActive == SRC_EXT)
                   ? (int)extVolantPct
                   : (int)constrain(((float)dernierVolantCentre / (float)dMax) * 100.0f, -100.0f, 100.0f);
-    uint16_t ch1 = failsafeActif ? CRSF_VAL_MID : crsf_channels[configSysteme.volant - 1];
-    uint16_t ch2 = failsafeActif ? CRSF_VAL_MID : crsf_channels[configSysteme.accel - 1];
-    uint16_t ch3 = failsafeActif ? CRSF_VAL_MID : crsf_channels[configSysteme.frein - 1];
-    uint16_t ch4 = failsafeActif ? CRSF_VAL_MID : crsf_channels[configSysteme.embrayage - 1];
+    uint16_t ch1 = failsafeActif ? CRSF_VAL_MID : crsfChannelLoad(configSysteme.volant - 1);
+    uint16_t ch2 = failsafeActif ? CRSF_VAL_MID : crsfChannelLoad(configSysteme.accel - 1);
+    uint16_t ch3 = failsafeActif ? CRSF_VAL_MID : crsfChannelLoad(configSysteme.frein - 1);
+    uint16_t ch4 = failsafeActif ? CRSF_VAL_MID : crsfChannelLoad(configSysteme.embrayage - 1);
     const char* srcStr = (sourceActive == SRC_EXT) ? "EXT" : "G29";
     char bufEtat[176];
     snprintf(bufEtat, sizeof(bufEtat),
@@ -1081,9 +1176,9 @@ void gererSortieCockpit() {
 void gererTimeoutHeadTracking() {
   if (htActif && (millis() - dernierPaquetHT_ms > TIMEOUT_HT_MS)) {
     htActif = false;
-    crsf_channels[CANAL_HT_PAN - 1]  = CRSF_VAL_MID;
-    crsf_channels[CANAL_HT_TILT - 1] = CRSF_VAL_MID;
-    crsf_channels[CANAL_HT_ROLL - 1] = CRSF_VAL_MID;
+    crsfChannelStore(CANAL_HT_PAN - 1,  CRSF_VAL_MID);
+    crsfChannelStore(CANAL_HT_TILT - 1, CRSF_VAL_MID);
+    crsfChannelStore(CANAL_HT_ROLL - 1, CRSF_VAL_MID);
   }
 }
 
@@ -1875,10 +1970,10 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     uint16_t vAccel = CRSF_VAL_MID;
     if (estArme && accelRaw > DEADZONE_PEDALE) {   // Désarmé : gaz coupés quoi qu'il arrive
       if (rapportEngage == -1) {
-        vAccel = constrain(map(accelRaw, DEADZONE_PEDALE, 65535, GAZ_ARRIERE_MIN, GAZ_ARRIERE_MAX), CRSF_VAL_MIN, CRSF_VAL_MAX);
+        vAccel = constrain(map(accelRaw, DEADZONE_PEDALE, 65535, configSysteme.gazArriereMin, configSysteme.gazArriereMax), CRSF_VAL_MIN, CRSF_VAL_MAX);
       } else if (rapportEngage >= 1 && rapportEngage <= 3) {
-        uint16_t maxVitesse = GAZ_AVANT_MAX_PAR_VITESSE[rapportEngage - 1];
-        vAccel = constrain(map(accelRaw, DEADZONE_PEDALE, 65535, GAZ_AVANT_MIN, maxVitesse), CRSF_VAL_MIN, CRSF_VAL_MAX);
+        uint16_t maxVitesse = configSysteme.gazAvantMax[rapportEngage - 1];
+        vAccel = constrain(map(accelRaw, DEADZONE_PEDALE, 65535, configSysteme.gazAvantMin, maxVitesse), CRSF_VAL_MIN, CRSF_VAL_MAX);
       }
     }
 
@@ -1894,7 +1989,7 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     assignerCanalCRSF(configSysteme.accel,     vAccel);
     assignerCanalCRSF(configSysteme.frein,     vFrein);
     assignerCanalCRSF(configSysteme.embrayage, vEmbrayage);
-    crsf_channels[CANAL_ARM - 1] = estArme ? CRSF_VAL_MAX : CRSF_VAL_MIN;
+    crsfChannelStore(CANAL_ARM - 1, __atomic_load_n(&estArme, __ATOMIC_ACQUIRE) ? CRSF_VAL_MAX : CRSF_VAL_MIN);
 
     // Horodatage APRÈS l'écriture des canaux : à la sortie d'un failsafe, le cœur 0
     // ne peut pas renvoyer d'anciennes valeurs (d'avant la coupure) pendant un paquet.
