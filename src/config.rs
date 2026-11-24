@@ -184,6 +184,10 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false)]
     pub no_gui: bool,
 
+    /// Mode VR natif direct sans fenêtre 2D GPUI (idéal pour le Mode Gaming SteamOS sur Steam Frame)
+    #[arg(long, default_value_t = false)]
+    pub vr_only: bool,
+
     /// Chemin du fichier journal d'erreurs et de diagnostic
     #[arg(long, default_value = "steamframe_fpv.log")]
     pub log_file: String,

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=SteamFrame FPV (Mode VR)
+GenericName=Cockpit VR Natif Steam Frame
+Comment=Lancement direct en immersion OpenXR avec Menu Minimaliste VR (Mode Gaming SteamOS)
+Exec=/home/deck/projects/steamframe_fpv/launch_vr.sh
+Path=/home/deck/projects/steamframe_fpv
+Icon=/home/deck/projects/steamframe_fpv/assets/icon.png
+Terminal=false
+Categories=Game;Video;AudioVideo;
+StartupNotify=false
+StartupWMClass=steamframe-fpv-vr

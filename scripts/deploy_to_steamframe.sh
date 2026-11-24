@@ -23,7 +23,7 @@ echo "[2/5] Préparation du paquet de déploiement..."
 echo "[3/5] Transfert des fichiers du projet sur le Steam Frame..."
 ssh "${TARGET_HOST}" "mkdir -p ~/projects/steamframe_fpv"
 scp dist/steamframe-fpv-deploy.tar.gz "${TARGET_HOST}:~/projects/steamframe_fpv/"
-ssh "${TARGET_HOST}" "cd ~/projects/steamframe_fpv && tar -xzf steamframe-fpv-deploy.tar.gz && chmod +x scripts/*.sh launch.sh"
+ssh "${TARGET_HOST}" "cd ~/projects/steamframe_fpv && tar -xzf steamframe-fpv-deploy.tar.gz && chmod +x scripts/*.sh launch.sh launch_vr.sh"
 
 echo "[4/5] Installation de la règle udev USB RNDIS (auto-attribution 192.168.1.10/24)..."
 scp scripts/99-radxa-vrx-rndis.rules "${TARGET_HOST}:/tmp/"

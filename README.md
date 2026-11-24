@@ -38,7 +38,10 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
    - **`⚙️ Réglages`** : Configuration VRX/UVC, presets réseau Nomad, édition IP/Port, **Mock Manuel Pan/Tilt/Roll** (envoi unitaire ou continu 50 Hz), projection VR & optique temps réel, vitesses CRSF et DVR.
    - **`📊 Télémétrie`** : Jauges CRSF Pan/Tilt/Roll et métriques de vol/lien radio.
    - **`📜 Logs`** : Console filtrable (`Tous`, `Warn / Erreurs`, `Erreurs seules`) synchronisée sans verrou avec `steamframe_fpv.log`.
-2. **Menu Rapide VR dans le casque (OpenXR)** : Ouverture via `Options`/`L3` (G29) ou `View`/`Select` (Steam Controller), navigable au `D-Pad` sans quitter l'immersion VR (Source, Tare HT, Suivi tête, OSD, Projection, Distance écran, `k1`, FOV, DVR, 3e vitesse, Vibrations).
+2. **Menu Minimaliste VR dans le casque (OpenXR / Mode Gaming `--vr-only`)** :
+   - Lancez `./launch_vr.sh` (ou ajoutez `steamframe-fpv-vr.desktop` en jeu non-Steam en Mode Gaming) pour démarrer directement en immersion OpenXR sans fenêtre 2D.
+   - Ouverture via `Options`/`L3` (G29), `View`/`Select` (Steam Controller) ou `Menu`/`Y` (contrôleurs VR OpenXR natifs).
+   - Menu principal compact (`Source`, `Tare HT`, `Projection`, `Distance`, `OSD`, `DVR`, `Avancé >`, `Quitter l'App` avec double confirmation) + sous-menu Avancé (`Suivi tête`, `k1`, `FOV`, `Plafond 3e vitesse`, `Vibrations SC`, `Canal Radxa 5.8 GHz`).
 3. **Mode Ligne de Commande (`--no-gui`)** : Exécution sans fenêtre graphique pour bancs de test ou usage embarqué.
 
 ---
@@ -95,6 +98,7 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, compi
 
 | Option | Défaut | Description |
 | --- | --- | --- |
+| `--vr-only` | `false` | Mode VR natif direct sans fenêtre 2D GPUI (Mode Gaming SteamOS) |
 | `--no-gui` | `false` | Lance uniquement le moteur sans IHM |
 | `--headless` | `false` | Désactive OpenXR (mode Bureau / test) |
 | `--usb-video-mode` | `rndis` | Acquisition vidéo : `rndis` ou `uvc` |
