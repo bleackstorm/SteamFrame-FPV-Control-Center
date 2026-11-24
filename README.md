@@ -33,12 +33,12 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
 
 ## Interfaces Graphiques & Mode CLI
 
-1. **GPUI (`--gui-engine gpui`, par défaut)** (`src/gui_gpui.rs`) : Interface GPU-accélérée organisée en 4 onglets :
+1. **GPUI (Interface unique GPU-accélérée)** (`src/gui_gpui.rs`) : Interface GPU-accélérée organisée en 4 onglets :
    - **`📹 Cockpit`** : Retour vidéo plein écran + bandeau HUD flottant activable/désactivable.
-   - **`⚙️ Réglages`** : Configuration VRX/UVC, presets réseau Nomad, édition IP/Port, **Mock Manuel Pan/Tilt/Roll** (envoi unitaire ou continu 50 Hz), projection VR et DVR.
+   - **`⚙️ Réglages`** : Configuration VRX/UVC, presets réseau Nomad, édition IP/Port, **Mock Manuel Pan/Tilt/Roll** (envoi unitaire ou continu 50 Hz), projection VR & optique temps réel, vitesses CRSF et DVR.
    - **`📊 Télémétrie`** : Jauges CRSF Pan/Tilt/Roll et métriques de vol/lien radio.
    - **`📜 Logs`** : Console filtrable (`Tous`, `Warn / Erreurs`, `Erreurs seules`) synchronisée sans verrou avec `steamframe_fpv.log`.
-2. **egui (`--gui-engine egui`)** (`src/gui.rs`) : Interface de contrôle classique complète (sliders optiques temps réel, simulation manuelle, sélecteurs UVC/RNDIS, journal diagnostic).
+2. **Menu Rapide VR dans le casque (OpenXR)** : Ouverture via `Options`/`L3` (G29) ou `View`/`Select` (Steam Controller), navigable au `D-Pad` sans quitter l'immersion VR (Source, Tare HT, Suivi tête, OSD, Projection, Distance écran, `k1`, FOV, DVR, 3e vitesse, Vibrations).
 3. **Mode Ligne de Commande (`--no-gui`)** : Exécution sans fenêtre graphique pour bancs de test ou usage embarqué.
 
 ---
@@ -95,7 +95,6 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, compi
 
 | Option | Défaut | Description |
 | --- | --- | --- |
-| `--gui-engine` | `gpui` | Moteur IHM : `gpui` ou `egui` |
 | `--no-gui` | `false` | Lance uniquement le moteur sans IHM |
 | `--headless` | `false` | Désactive OpenXR (mode Bureau / test) |
 | `--usb-video-mode` | `rndis` | Acquisition vidéo : `rndis` ou `uvc` |
