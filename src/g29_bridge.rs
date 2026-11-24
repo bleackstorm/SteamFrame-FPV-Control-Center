@@ -654,16 +654,39 @@ mod tests {
         G29BridgeReceiver::process_line("$G29_EVT,BTN=OPTIONS", &state, Some(&ctrl), None);
         assert!(ctrl.is_vr_menu_open());
 
-        // Descendre 4 fois (0 -> 4 : PROJECTION VR) puis flèche droite (DOME 140 -> CYL 140)
-        for _ in 0..4 {
+        // Descendre 2 fois (0 -> 2 : PROJECTION VR) puis flèche droite (DOME 140 -> CYL 140)
+        for _ in 0..2 {
             G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
         }
         G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_RIGHT", &state, Some(&ctrl), None);
         let data = ctrl.vr_menu_render_data().unwrap();
-        assert_eq!(data.selected_idx, 4);
+        assert_eq!(data.page, crate::telemetry_osd::VrMenuPage::Main);
+        assert_eq!(data.selected_idx, 2);
         assert_eq!(data.projection_label, "CYL 140");
 
+        // Entrer dans le sous-menu Avancé (index 6) puis revenir au menu principal avec Circle
+        for _ in 0..4 {
+            G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
+        }
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
+        assert_eq!(
+            ctrl.vr_menu_render_data().unwrap().page,
+            crate::telemetry_osd::VrMenuPage::Advanced
+        );
         G29BridgeReceiver::process_line("$G29_EVT,BTN=CIRCLE", &state, Some(&ctrl), None);
+        assert!(ctrl.is_vr_menu_open());
+        assert_eq!(
+            ctrl.vr_menu_render_data().unwrap().page,
+            crate::telemetry_osd::VrMenuPage::Main
+        );
+
+        // Double confirmation sur Quitter l'App (index 7)
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
+        assert!(!ctrl.is_exit_requested());
+        assert!(ctrl.vr_menu_render_data().unwrap().quit_confirm_pending);
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
+        assert!(ctrl.is_exit_requested());
         assert!(!ctrl.is_vr_menu_open());
     }
 }

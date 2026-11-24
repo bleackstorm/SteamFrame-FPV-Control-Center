@@ -3803,11 +3803,20 @@ pub fn run_gpui_app(cfg: AppConfig, log_buffer: Arc<Mutex<LogBuffer>>) -> Result
                             let should_continue = cx
                                 .update(|window, cx| {
                                     if let Some(view) = weak_view.upgrade() {
+                                        let mut exit_now = false;
                                         view.update(cx, |this, cx| {
+                                            if this.controls.is_exit_requested() {
+                                                exit_now = true;
+                                                return;
+                                            }
                                             if this.sync_from_engine(window) {
                                                 cx.notify();
                                             }
                                         });
+                                        if exit_now {
+                                            window.remove_window();
+                                            return false;
+                                        }
                                         true
                                     } else {
                                         false
