@@ -7,7 +7,9 @@ use crate::dome_projection::{DomeWarpLut, ProjectionMode};
 use crate::dvr::{DvrContainer, DvrMode, DvrRecorder};
 use crate::g29_bridge::{G29BridgeReceiver, G29State};
 use crate::nomad_elrs::{HeadPoseSample, NomadHeadTracker, NomadProtocol};
-use crate::telemetry_osd::{OsdOverlay, TelemetryReceiver, TelemetryState};
+use crate::telemetry_osd::{
+    OsdOverlay, TelemetryReceiver, TelemetryState, VrMenuRenderData, VR_MENU_ITEM_COUNT,
+};
 use crate::video_usb::{UsbVideoReceiver, VideoLinkState};
 use crate::vulkan_xr::VulkanXrContext;
 use anyhow::{Context, Result};
@@ -44,6 +46,26 @@ pub struct DvrConfig {
     pub dir: String,
     pub container: DvrContainer,
     pub mode: DvrMode,
+}
+
+#[derive(Debug, Clone, Default)]
+struct VrMenuState {
+    open: bool,
+    selected_idx: usize,
+    feedback: Option<(&'static str, bool, Instant)>,
+}
+
+impl VrMenuState {
+    fn set_feedback(&mut self, msg: &'static str, is_err: bool) {
+        self.feedback = Some((msg, is_err, Instant::now() + Duration::from_millis(2000)));
+    }
+
+    fn active_feedback(&self) -> Option<(&'static str, bool)> {
+        match self.feedback {
+            Some((msg, is_err, until)) if Instant::now() < until => Some((msg, is_err)),
+            _ => None,
+        }
+    }
 }
 
 pub struct RuntimeMonitor {
@@ -128,6 +150,8 @@ pub struct EngineControlHandle {
     dvr_config: Arc<Mutex<DvrConfig>>,
     dvr_recording_flag: Arc<AtomicBool>,
     head_trim_deg: Arc<Mutex<(f32, f32)>>,
+    preview_active_flag: Arc<AtomicBool>,
+    vr_menu_state: Arc<Mutex<VrMenuState>>,
 }
 
 impl EngineControlHandle {
@@ -285,6 +309,183 @@ impl EngineControlHandle {
             );
         }
     }
+
+    /// Indique au moteur si l'aperçu vidéo GPUI (onglet Cockpit) consomme les frames.
+    pub fn set_preview_active(&self, active: bool) {
+        self.preview_active_flag.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_preview_active(&self) -> bool {
+        self.preview_active_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn is_vr_menu_open(&self) -> bool {
+        self.vr_menu_state.lock().open
+    }
+
+    pub fn toggle_vr_menu(&self) -> bool {
+        let mut st = self.vr_menu_state.lock();
+        st.open = !st.open;
+        if st.open {
+            st.feedback = None;
+        }
+        let open = st.open;
+        drop(st);
+        log::info!(
+            "[Menu VR] {}",
+            if open { "Ouvert dans le casque" } else { "Fermé" }
+        );
+        open
+    }
+
+    pub fn close_vr_menu(&self) {
+        let mut st = self.vr_menu_state.lock();
+        if st.open {
+            st.open = false;
+            log::info!("[Menu VR] Fermé");
+        }
+    }
+
+    pub fn vr_menu_move(&self, delta: isize) {
+        let mut st = self.vr_menu_state.lock();
+        if !st.open {
+            return;
+        }
+        let count = VR_MENU_ITEM_COUNT as isize;
+        let next = ((st.selected_idx as isize + delta).rem_euclid(count)) as usize;
+        st.selected_idx = next;
+    }
+
+    pub fn vr_menu_activate(&self) {
+        self.vr_menu_adjust(1);
+    }
+
+    pub fn vr_menu_adjust(&self, delta: i32) {
+        let idx = {
+            let st = self.vr_menu_state.lock();
+            if !st.open {
+                return;
+            }
+            st.selected_idx % VR_MENU_ITEM_COUNT
+        };
+        let step: i32 = if delta >= 0 { 1 } else { -1 };
+
+        match idx {
+            // 0: Source pilotage (G29 <-> Steam Controller)
+            0 => {
+                let target = match self.active_control_source() {
+                    ControlSource::G29 => ControlSource::SteamController,
+                    ControlSource::SteamController => ControlSource::G29,
+                };
+                match self.set_control_source(target) {
+                    Ok(()) => self.vr_menu_state.lock().set_feedback("SOURCE CHANGEE", false),
+                    Err(_) => self.vr_menu_state.lock().set_feedback("DESARMER D'ABORD!", true),
+                }
+            }
+            // 1: Centrer Vue HT (Tare)
+            1 => {
+                self.request_recenter();
+                self.vr_menu_state.lock().set_feedback("TARE HT OK", false);
+            }
+            // 2: Suivi Tête ON/OFF
+            2 => {
+                let next = !self.head_tracking_enabled_flag.load(Ordering::Acquire);
+                self.set_head_tracking_enabled(next);
+                self.vr_menu_state
+                    .lock()
+                    .set_feedback(if next { "SUIVI HT: ON" } else { "SUIVI HT: OFF" }, false);
+            }
+            // 3: OSD Télémétrie ON/OFF
+            3 => {
+                let next = self.toggle_telemetry();
+                self.vr_menu_state
+                    .lock()
+                    .set_feedback(if next { "OSD: ON" } else { "OSD: OFF" }, false);
+            }
+            // 4: Mode Projection VR
+            4 => {
+                let mut opt = self.optical_params.lock();
+                opt.projection_mode = match (opt.projection_mode, step > 0) {
+                    (ProjectionMode::Dome140, true) | (ProjectionMode::FlatQuad, false) => {
+                        ProjectionMode::Cylinder140
+                    }
+                    (ProjectionMode::Cylinder140, true) | (ProjectionMode::Dome140, false) => {
+                        ProjectionMode::FlatQuad
+                    }
+                    _ => ProjectionMode::Dome140,
+                };
+                let lbl = opt.projection_mode.label();
+                drop(opt);
+                log::info!("[Menu VR] Mode de projection VR : {}", lbl);
+                self.vr_menu_state.lock().set_feedback("PROJECTION MAJ", false);
+            }
+            // 5: Distance Écran Virtuel (0.8..=4.0 m)
+            5 => {
+                let mut opt = self.optical_params.lock();
+                opt.screen_distance_m =
+                    ((opt.screen_distance_m + step as f32 * 0.2) * 10.0).round() / 10.0;
+                opt.screen_distance_m = opt.screen_distance_m.clamp(0.8, 4.0);
+            }
+            // 6: Correction optique k1 (-0.50..=0.50)
+            6 => {
+                let mut opt = self.optical_params.lock();
+                opt.lens_k1 = ((opt.lens_k1 + step as f32 * 0.02) * 100.0).round() / 100.0;
+                opt.lens_k1 = opt.lens_k1.clamp(-0.50, 0.50);
+            }
+            // 7: FOV Caméra (70..=180 deg)
+            7 => {
+                let mut opt = self.optical_params.lock();
+                opt.camera_fov_deg = (opt.camera_fov_deg + step as f32 * 5.0).clamp(70.0, 180.0);
+            }
+            // 8: Enregistreur DVR
+            8 => {
+                let rec = self.toggle_dvr();
+                self.vr_menu_state
+                    .lock()
+                    .set_feedback(if rec { "DVR DEMARRE" } else { "DVR ARRETE" }, false);
+            }
+            // 9: Plafond 3ème vitesse CRSF
+            9 => {
+                let mut limits = *self.gear_speed_limits.lock();
+                limits.forward_max[2] =
+                    limits.forward_max[2].saturating_add_signed((step * 10) as i16);
+                self.set_gear_speed_limits(limits);
+            }
+            // 10: Vibrations Steam Controller (0..=100%)
+            _ => {
+                let cur = self.controller_vibration_pct.load(Ordering::Acquire) as i32;
+                let next = (cur + step * 10).clamp(0, 100) as u8;
+                self.set_controller_vibration_pct(next);
+            }
+        }
+    }
+
+    pub fn vr_menu_render_data(&self) -> Option<VrMenuRenderData> {
+        let st = self.vr_menu_state.lock();
+        if !st.open {
+            return None;
+        }
+        let selected_idx = st.selected_idx;
+        let feedback_msg = st.active_feedback();
+        drop(st);
+
+        let opt = self.optical_params.lock().clone();
+        let limits = *self.gear_speed_limits.lock();
+        Some(VrMenuRenderData {
+            selected_idx,
+            control_source: self.active_control_source(),
+            head_tracking_on: self.head_tracking_enabled_flag.load(Ordering::Relaxed),
+            telemetry_osd_on: self.telemetry_enabled_flag.load(Ordering::Relaxed),
+            projection_label: opt.projection_mode.label(),
+            screen_distance_m: opt.screen_distance_m,
+            lens_k1: opt.lens_k1,
+            camera_fov_deg: opt.camera_fov_deg,
+            dvr_recording: self.dvr_recording_flag.load(Ordering::Relaxed),
+            gear_3_max: limits.forward_max[2],
+            vibration_pct: self.controller_vibration_pct.load(Ordering::Relaxed).min(100),
+            feedback_msg,
+        })
+    }
 }
 
 pub struct FpvEngineController {
@@ -302,6 +503,8 @@ pub struct FpvEngineController {
     controller_vibration_pct: Arc<AtomicU8>,
     controller_rumble_test: Arc<AtomicBool>,
     gear_speed_limits: Arc<Mutex<GearSpeedLimits>>,
+    preview_active_flag: Arc<AtomicBool>,
+    vr_menu_state: Arc<Mutex<VrMenuState>>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -336,6 +539,8 @@ impl FpvEngineController {
             controller_vibration_pct: Arc::new(AtomicU8::new(100)),
             controller_rumble_test: Arc::new(AtomicBool::new(false)),
             gear_speed_limits: Arc::new(Mutex::new(GearSpeedLimits::default())),
+            preview_active_flag: Arc::new(AtomicBool::new(true)),
+            vr_menu_state: Arc::new(Mutex::new(VrMenuState::default())),
             worker_handle: None,
         }
     }
@@ -355,6 +560,8 @@ impl FpvEngineController {
             dvr_config: Arc::clone(&self.dvr_config),
             dvr_recording_flag: Arc::clone(&self.dvr_recording_flag),
             head_trim_deg: Arc::clone(&self.head_trim_deg),
+            preview_active_flag: Arc::clone(&self.preview_active_flag),
+            vr_menu_state: Arc::clone(&self.vr_menu_state),
         }
     }
 
@@ -464,6 +671,7 @@ impl FpvEngineController {
 
         let control_for_g29 = self.control_handle();
         let control_for_ctrl = self.control_handle();
+        let control_for_loop = self.control_handle();
         let monitor_clone = Arc::clone(&self.monitor);
         let optical_clone = Arc::clone(&self.optical_params);
         let dvr_cmd_clone = Arc::clone(&self.dvr_toggle_cmd);
@@ -492,6 +700,7 @@ impl FpvEngineController {
                     head_trim_clone,
                     control_for_g29,
                     control_for_ctrl,
+                    control_for_loop,
                     stop_clone,
                     recenter_clone,
                     telem_flag_clone,
@@ -727,11 +936,21 @@ fn handle_dvr_lifecycle(
                 if let Some(rx) = video_rx {
                     rx.set_dvr_sink(None);
                 }
-                recorder.stop();
-                log::info!("[DVR] Enregistrement finalisé avec succès : {:?}", recorder.file_path());
-                let mut mon = monitor.lock();
-                mon.dvr_recording = false;
-                mon.dvr_status = SubsystemStatus::Stopped;
+                {
+                    let mut mon = monitor.lock();
+                    mon.dvr_recording = false;
+                    mon.dvr_status = SubsystemStatus::Stopped;
+                }
+                // Détacher la finalisation EOS (jusqu'à 1.5s) pour ne jamais figer la boucle OpenXR VR.
+                let _ = thread::Builder::new()
+                    .name("dvr-finalize".into())
+                    .spawn(move || {
+                        recorder.stop();
+                        log::info!(
+                            "[DVR] Enregistrement finalisé avec succès : {:?}",
+                            recorder.file_path()
+                        );
+                    });
             }
         }
     }
@@ -833,6 +1052,7 @@ fn run_engine_worker(
     head_trim_deg: Arc<Mutex<(f32, f32)>>,
     control_for_g29: EngineControlHandle,
     control_for_ctrl: EngineControlHandle,
+    control_for_loop: EngineControlHandle,
     stop_flag: Arc<AtomicBool>,
     recenter_flag: Arc<AtomicBool>,
     telem_enabled_flag: Arc<AtomicBool>,
@@ -969,6 +1189,7 @@ fn run_engine_worker(
             &dvr_rec_flag,
             &head_trim_deg,
             &mut active_dvr,
+            &control_for_loop,
             &stop_flag,
             &recenter_flag,
             &telem_enabled_flag,
@@ -1016,6 +1237,7 @@ fn run_engine_worker(
             &dvr_rec_flag,
             &head_trim_deg,
             &mut active_dvr,
+            &control_for_loop,
             &stop_flag,
             &recenter_flag,
             &telem_enabled_flag,
@@ -1041,6 +1263,140 @@ fn run_engine_worker(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn compose_and_publish_frame<'a>(
+    cfg: &AppConfig,
+    monitor: &Arc<Mutex<RuntimeMonitor>>,
+    control: &EngineControlHandle,
+    active_dvr: &Option<Arc<DvrRecorder>>,
+    video_rx_opt: Option<&UsbVideoReceiver>,
+    telem_rx_opt: &RetrySlot<TelemetryReceiver>,
+    shared_telem_state: &Arc<Mutex<TelemetryState>>,
+    g29_rx_opt: Option<&G29BridgeReceiver>,
+    ctrl_worker_opt: Option<&SteamControllerWorker>,
+    control_source_flag: &Arc<AtomicU8>,
+    dvr_rec_flag: &Arc<AtomicBool>,
+    telem_on: bool,
+    active_proj_label: &'static str,
+    current_pose: HeadPoseSample,
+    has_new_raw_frame: bool,
+    has_video_stream: bool,
+    last_frame_id: u64,
+    fps_counter: &mut u32,
+    fps_timer: &mut Instant,
+    last_preview_push: &mut Instant,
+    warped_rgba: &'a [u8],
+    composited_rgba: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    dvr_rec_flag.store(active_dvr.is_some(), Ordering::Release);
+    let g29_snapshot = sync_g29_status(cfg, g29_rx_opt, monitor);
+    let hud_ctrl_snapshot = sync_controller_status(
+        control_source_flag,
+        ctrl_worker_opt,
+        &g29_snapshot,
+        monitor,
+    );
+
+    let mut telem_snapshot = telem_rx_opt
+        .inner
+        .as_ref()
+        .map(|t| t.state().lock().clone())
+        .unwrap_or_default();
+    if telem_snapshot.packets_received == 0 {
+        let g29_telem = shared_telem_state.lock();
+        if g29_telem.packets_received > 0 {
+            telem_snapshot = g29_telem.clone();
+        }
+    }
+
+    let (dvr_rec, dvr_secs) = {
+        let mon = monitor.lock();
+        (mon.dvr_recording, mon.dvr_elapsed_secs)
+    };
+
+    let vr_menu_data = control.vr_menu_render_data();
+    let frame_slice: &[u8] = if telem_on || vr_menu_data.is_some() {
+        // Copier la trame vidéo dé-distordue propre avant incrustation OSD/Menu VR : zéro bavure à 90/120 Hz.
+        composited_rgba.copy_from_slice(warped_rgba);
+        if telem_on {
+            OsdOverlay::render(
+                composited_rgba,
+                cfg.video_width,
+                cfg.video_height,
+                &telem_snapshot,
+                &hud_ctrl_snapshot,
+                current_pose.pan_deg,
+                current_pose.tilt_deg,
+                current_pose.roll_deg,
+                cfg.max_pan_deg,
+                cfg.max_tilt_deg,
+                active_proj_label,
+                dvr_rec,
+                dvr_secs,
+            );
+        }
+        if let Some(ref menu) = vr_menu_data {
+            OsdOverlay::render_vr_menu(composited_rgba, cfg.video_width, cfg.video_height, menu);
+        }
+        composited_rgba.as_slice()
+    } else {
+        warped_rgba
+    };
+
+    if let Some(ref dvr) = *active_dvr {
+        if dvr.mode() == DvrMode::CompositedOsd && has_new_raw_frame {
+            dvr.push_slice(frame_slice);
+        }
+    }
+
+    let push_preview = control.is_preview_active()
+        && (has_new_raw_frame
+            || vr_menu_data.is_some()
+            || last_preview_push.elapsed() >= Duration::from_millis(33));
+
+    if push_preview || fps_timer.elapsed() >= Duration::from_secs(1) {
+        sync_video_status(cfg, video_rx_opt, monitor);
+        let preview_arc = if push_preview {
+            *last_preview_push = Instant::now();
+            Some(Arc::new(frame_slice.to_vec()))
+        } else {
+            None
+        };
+        let mut mon = monitor.lock();
+        if fps_timer.elapsed() >= Duration::from_secs(1) {
+            if has_video_stream {
+                mon.video_fps = *fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
+            } else {
+                mon.video_fps = 0.0;
+            }
+            *fps_counter = 0;
+            *fps_timer = Instant::now();
+        }
+        if current_pose.last_send_ok {
+            mon.nomad_wifi_status = SubsystemStatus::Running(format!(
+                "ON - Cible {}:{} ({} paquets)",
+                cfg.nomad_ip, cfg.nomad_port, current_pose.packets_sent
+            ));
+        } else if current_pose.send_errors > 0 {
+            mon.nomad_wifi_status = SubsystemStatus::Error(format!(
+                "Erreur d'envoi UDP vers {}:{} ({} échecs)",
+                cfg.nomad_ip, cfg.nomad_port, current_pose.send_errors
+            ));
+        }
+        mon.video_frames_total = last_frame_id;
+        mon.latest_head_pose = current_pose;
+        mon.latest_telemetry = telem_snapshot;
+        if let Some(arc) = preview_arc {
+            mon.preview_width = cfg.video_width;
+            mon.preview_height = cfg.video_height;
+            mon.preview_rgba = arc;
+            mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
+        }
+    }
+
+    frame_slice
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_run_openxr_session(
     cfg: &AppConfig,
     monitor: &Arc<Mutex<RuntimeMonitor>>,
@@ -1050,6 +1406,7 @@ fn try_run_openxr_session(
     dvr_rec_flag: &Arc<AtomicBool>,
     head_trim_deg: &Arc<Mutex<(f32, f32)>>,
     active_dvr: &mut Option<Arc<DvrRecorder>>,
+    control: &EngineControlHandle,
     stop_flag: &Arc<AtomicBool>,
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
@@ -1146,7 +1503,9 @@ fn try_run_openxr_session(
     );
     let mut raw_frame_buf: Vec<u8> =
         Vec::with_capacity((cfg.video_width * cfg.video_height * 4) as usize);
+    let mut warped_rgba = vec![0u8; (cfg.video_width * cfg.video_height * 4) as usize];
     let mut composited_rgba = vec![0u8; (cfg.video_width * cfg.video_height * 4) as usize];
+    let mut last_preview_push = Instant::now() - Duration::from_secs(1);
 
     let session = vk_xr
         .session
@@ -1370,17 +1729,17 @@ fn try_run_openxr_session(
             }
 
             if has_new_raw_frame {
-                dome_lut.apply(&raw_frame_buf, &mut composited_rgba);
+                dome_lut.apply(&raw_frame_buf, &mut warped_rgba);
             } else if !has_video_stream {
                 standby_tick = standby_tick.wrapping_add(1);
                 UsbVideoReceiver::render_standby_pattern(
                     cfg.video_width,
                     cfg.video_height,
                     standby_tick,
-                    &mut composited_rgba,
+                    &mut warped_rgba,
                 );
                 OsdOverlay::draw_text(
-                    &mut composited_rgba,
+                    &mut warped_rgba,
                     cfg.video_width,
                     cfg.video_height,
                     (cfg.video_width as i32 / 2) - 230,
@@ -1391,90 +1750,32 @@ fn try_run_openxr_session(
                 );
             }
 
-            dvr_rec_flag.store(active_dvr.is_some(), Ordering::Release);
-            let g29_snapshot = sync_g29_status(cfg, g29_rx_opt, monitor);
-            let hud_ctrl_snapshot = sync_controller_status(
-                control_source_flag,
-                ctrl_worker_opt,
-                &g29_snapshot,
+            let upload_slice = compose_and_publish_frame(
+                cfg,
                 monitor,
+                control,
+                active_dvr,
+                video_rx_opt,
+                telem_rx_opt,
+                shared_telem_state,
+                g29_rx_opt,
+                ctrl_worker_opt,
+                control_source_flag,
+                dvr_rec_flag,
+                telem_on,
+                active_proj.label(),
+                current_pose,
+                has_new_raw_frame,
+                has_video_stream,
+                last_frame_id,
+                &mut fps_counter,
+                &mut fps_timer,
+                &mut last_preview_push,
+                &warped_rgba,
+                &mut composited_rgba,
             );
 
-            let mut telem_snapshot = telem_rx_opt
-                .inner
-                .as_ref()
-                .map(|t| t.state().lock().clone())
-                .unwrap_or_default();
-            if telem_snapshot.packets_received == 0 {
-                let g29_telem = shared_telem_state.lock();
-                if g29_telem.packets_received > 0 {
-                    telem_snapshot = g29_telem.clone();
-                }
-            }
-
-            let (dvr_rec, dvr_secs) = {
-                let mon = monitor.lock();
-                (mon.dvr_recording, mon.dvr_elapsed_secs)
-            };
-
-            if telem_on {
-                OsdOverlay::render(
-                    &mut composited_rgba,
-                    cfg.video_width,
-                    cfg.video_height,
-                    &telem_snapshot,
-                    &hud_ctrl_snapshot,
-                    current_pose.pan_deg,
-                    current_pose.tilt_deg,
-                    current_pose.roll_deg,
-                    cfg.max_pan_deg,
-                    cfg.max_tilt_deg,
-                    active_proj.label(),
-                    dvr_rec,
-                    dvr_secs,
-                );
-            }
-
-            if let Some(ref dvr) = *active_dvr {
-                if dvr.mode() == DvrMode::CompositedOsd && has_new_raw_frame {
-                    dvr.push_slice(&composited_rgba);
-                }
-            }
-
-            vk_xr.upload_rgba_to_swapchain(&composited_rgba)?;
-
-            if standby_tick % 2 == 0 || last_frame_id % 2 == 0 {
-                sync_video_status(cfg, video_rx_opt, monitor);
-                let preview_arc = Arc::new(composited_rgba.clone());
-                let mut mon = monitor.lock();
-                if fps_timer.elapsed() >= Duration::from_secs(1) {
-                    if has_video_stream {
-                        mon.video_fps = fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
-                    } else {
-                        mon.video_fps = 0.0;
-                    }
-                    fps_counter = 0;
-                    fps_timer = Instant::now();
-                }
-                if current_pose.last_send_ok {
-                    mon.nomad_wifi_status = SubsystemStatus::Running(format!(
-                        "ON - Cible {}:{} ({} paquets)",
-                        cfg.nomad_ip, cfg.nomad_port, current_pose.packets_sent
-                    ));
-                } else if current_pose.send_errors > 0 {
-                    mon.nomad_wifi_status = SubsystemStatus::Error(format!(
-                        "Erreur d'envoi UDP vers {}:{} ({} échecs)",
-                        cfg.nomad_ip, cfg.nomad_port, current_pose.send_errors
-                    ));
-                }
-                mon.video_frames_total = last_frame_id;
-                mon.latest_head_pose = current_pose;
-                mon.latest_telemetry = telem_snapshot;
-                mon.preview_width = cfg.video_width;
-                mon.preview_height = cfg.video_height;
-                mon.preview_rgba = preview_arc;
-                mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
-            }
+            vk_xr.upload_rgba_to_swapchain(upload_slice)?;
 
             let swapchain_ref = vk_xr
                 .swapchain
@@ -1589,6 +1890,7 @@ fn run_desktop_fallback_loop(
     dvr_rec_flag: &Arc<AtomicBool>,
     head_trim_deg: &Arc<Mutex<(f32, f32)>>,
     active_dvr: &mut Option<Arc<DvrRecorder>>,
+    control: &EngineControlHandle,
     stop_flag: &Arc<AtomicBool>,
     recenter_flag: &Arc<AtomicBool>,
     telem_enabled_flag: &Arc<AtomicBool>,
@@ -1610,7 +1912,9 @@ fn run_desktop_fallback_loop(
     );
     let mut raw_frame_buf: Vec<u8> =
         Vec::with_capacity((cfg.video_width * cfg.video_height * 4) as usize);
+    let mut warped_rgba = vec![0u8; (cfg.video_width * cfg.video_height * 4) as usize];
     let mut composited_rgba = vec![0u8; (cfg.video_width * cfg.video_height * 4) as usize];
+    let mut last_preview_push = Instant::now() - Duration::from_secs(1);
     let mut standby_tick: u32 = 0;
     let mut last_frame_id: u64 = 0;
     let mut fps_counter: u32 = 0;
@@ -1700,17 +2004,17 @@ fn run_desktop_fallback_loop(
         }
 
         if has_new_raw_frame {
-            dome_lut.apply(&raw_frame_buf, &mut composited_rgba);
+            dome_lut.apply(&raw_frame_buf, &mut warped_rgba);
         } else if !has_video_stream {
             standby_tick = standby_tick.wrapping_add(1);
             UsbVideoReceiver::render_standby_pattern(
                 cfg.video_width,
                 cfg.video_height,
                 standby_tick,
-                &mut composited_rgba,
+                &mut warped_rgba,
             );
             OsdOverlay::draw_text(
-                &mut composited_rgba,
+                &mut warped_rgba,
                 cfg.video_width,
                 cfg.video_height,
                 (cfg.video_width as i32 / 2) - 230,
@@ -1721,88 +2025,30 @@ fn run_desktop_fallback_loop(
             );
         }
 
-        dvr_rec_flag.store(active_dvr.is_some(), Ordering::Release);
-        let g29_snapshot = sync_g29_status(cfg, g29_rx_opt, monitor);
-        let hud_ctrl_snapshot = sync_controller_status(
-            control_source_flag,
-            ctrl_worker_opt,
-            &g29_snapshot,
+        let _ = compose_and_publish_frame(
+            cfg,
             monitor,
+            control,
+            active_dvr,
+            video_rx_opt,
+            telem_rx_opt,
+            shared_telem_state,
+            g29_rx_opt,
+            ctrl_worker_opt,
+            control_source_flag,
+            dvr_rec_flag,
+            telem_on,
+            active_proj.label(),
+            current_pose,
+            has_new_raw_frame,
+            has_video_stream,
+            last_frame_id,
+            &mut fps_counter,
+            &mut fps_timer,
+            &mut last_preview_push,
+            &warped_rgba,
+            &mut composited_rgba,
         );
-
-        let mut telem_snapshot = telem_rx_opt
-            .inner
-            .as_ref()
-            .map(|t| t.state().lock().clone())
-            .unwrap_or_default();
-        if telem_snapshot.packets_received == 0 {
-            let g29_telem = shared_telem_state.lock();
-            if g29_telem.packets_received > 0 {
-                telem_snapshot = g29_telem.clone();
-            }
-        }
-
-        let (dvr_rec, dvr_secs) = {
-            let mon = monitor.lock();
-            (mon.dvr_recording, mon.dvr_elapsed_secs)
-        };
-
-        if telem_on {
-            OsdOverlay::render(
-                &mut composited_rgba,
-                cfg.video_width,
-                cfg.video_height,
-                &telem_snapshot,
-                &hud_ctrl_snapshot,
-                current_pose.pan_deg,
-                current_pose.tilt_deg,
-                current_pose.roll_deg,
-                cfg.max_pan_deg,
-                cfg.max_tilt_deg,
-                active_proj.label(),
-                dvr_rec,
-                dvr_secs,
-            );
-        }
-
-        if let Some(ref dvr) = *active_dvr {
-            if dvr.mode() == DvrMode::CompositedOsd && has_new_raw_frame {
-                dvr.push_slice(&composited_rgba);
-            }
-        }
-
-        sync_video_status(cfg, video_rx_opt, monitor);
-        let preview_arc = Arc::new(composited_rgba.clone());
-        {
-            let mut mon = monitor.lock();
-            if fps_timer.elapsed() >= Duration::from_secs(1) {
-                if has_video_stream {
-                    mon.video_fps = fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
-                } else {
-                    mon.video_fps = 0.0;
-                }
-                fps_counter = 0;
-                fps_timer = Instant::now();
-            }
-            if current_pose.last_send_ok {
-                mon.nomad_wifi_status = SubsystemStatus::Running(format!(
-                    "ON - Cible {}:{} ({} paquets)",
-                    cfg.nomad_ip, cfg.nomad_port, current_pose.packets_sent
-                ));
-            } else if current_pose.send_errors > 0 {
-                mon.nomad_wifi_status = SubsystemStatus::Error(format!(
-                    "Erreur d'envoi UDP vers {}:{} ({} échecs)",
-                    cfg.nomad_ip, cfg.nomad_port, current_pose.send_errors
-                ));
-            }
-            mon.video_frames_total = last_frame_id;
-            mon.latest_head_pose = current_pose;
-            mon.latest_telemetry = telem_snapshot;
-            mon.preview_width = cfg.video_width;
-            mon.preview_height = cfg.video_height;
-            mon.preview_rgba = preview_arc;
-            mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
-        }
 
         let elapsed = loop_start.elapsed();
         let target_dt = Duration::from_millis(16);

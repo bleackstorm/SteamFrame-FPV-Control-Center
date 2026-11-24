@@ -101,13 +101,26 @@ impl DomeWarpLut {
             return;
         }
 
+        // SAFETY: `align_to` / `align_to_mut` découpent proprement les tranches d'octets en préfixe, tranche alignée `u32` et suffixe.
         let (src_head, src_u32, src_tail) = unsafe { input_rgba[..expected_bytes].align_to::<u32>() };
         let (dst_head, dst_u32, dst_tail) = unsafe { output_rgba[..expected_bytes].align_to_mut::<u32>() };
 
-        if src_head.is_empty() && src_tail.is_empty() && dst_head.is_empty() && dst_tail.is_empty() {
-            // Chemin ultra-rapide 32-bit (1 instruction CPU de copie par pixel RGBA)
-            for (dst, &src_idx) in dst_u32.iter_mut().zip(self.src_pixel_offsets.iter()) {
-                *dst = src_u32[src_idx as usize];
+        if src_head.is_empty()
+            && src_tail.is_empty()
+            && dst_head.is_empty()
+            && dst_tail.is_empty()
+            && src_u32.len() >= total_pixels
+            && dst_u32.len() >= total_pixels
+        {
+            // Chemin ultra-rapide 32-bit sans bounds-check par pixel :
+            // `DomeWarpLut::new` garantit que tout offset de `src_pixel_offsets` est < `width * height == total_pixels <= src_u32.len()`.
+            for (dst, &src_idx) in dst_u32[..total_pixels]
+                .iter_mut()
+                .zip(self.src_pixel_offsets.iter())
+            {
+                debug_assert!((src_idx as usize) < src_u32.len());
+                // SAFETY: `src_idx < total_pixels <= src_u32.len()` est invariant par construction de `DomeWarpLut::new`.
+                *dst = unsafe { *src_u32.get_unchecked(src_idx as usize) };
             }
         } else {
             // Repli sécurisé si les tampons ne sont pas alignés sur 32-bit

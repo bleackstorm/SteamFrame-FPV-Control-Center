@@ -4,7 +4,6 @@ mod dome_projection;
 mod dvr;
 mod engine;
 mod g29_bridge;
-mod gui;
 mod gui_gpui;
 mod logger;
 mod nomad_elrs;
@@ -16,57 +15,52 @@ use anyhow::Result;
 use clap::Parser;
 use config::AppConfig;
 use engine::FpvEngineController;
-use gui::SteamFrameGuiApp;
 use logger::GuiLogger;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_termination_signal(_sig: std::ffi::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+fn install_signal_handlers() {
+    extern "C" {
+        fn signal(sig: std::ffi::c_int, handler: extern "C" fn(std::ffi::c_int)) -> usize;
+    }
+    const SIGINT: std::ffi::c_int = 2;
+    const SIGTERM: std::ffi::c_int = 15;
+    // SAFETY: `on_termination_signal` est async-signal-safe (uniquement un store atomique sur une statique).
+    unsafe {
+        signal(SIGINT, on_termination_signal);
+        signal(SIGTERM, on_termination_signal);
+    }
+}
 
 fn main() -> Result<()> {
     let cfg = AppConfig::parse();
     let log_buffer = GuiLogger::init(&cfg.log_file);
 
     log::info!(
-        "=== Démarrage de SteamFrame FPV v{} (Moteur IHM : {}, Fichier journal : {}) ===",
+        "=== Démarrage de SteamFrame FPV v{} (IHM : GPUI, Fichier journal : {}) ===",
         env!("CARGO_PKG_VERSION"),
-        cfg.gui_engine,
         cfg.log_file
     );
 
     if cfg.no_gui {
-        log::info!("Mode ligne de commande (--no-gui) activé.");
+        install_signal_handlers();
+        log::info!("Mode ligne de commande (--no-gui) activé. Ctrl+C ou SIGTERM pour un arrêt sécurisé.");
         let mut engine = FpvEngineController::new(cfg.telemetry_enabled, cfg.head_tracking_enabled);
         engine.start(cfg);
 
-        let running = Arc::new(AtomicBool::new(true));
-        while running.load(Ordering::Relaxed) && engine.is_running() {
-            std::thread::sleep(Duration::from_millis(200));
+        while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) && engine.is_running() {
+            std::thread::sleep(Duration::from_millis(100));
         }
+        log::info!("[CLI] Signal d'arrêt reçu, fermeture sécurisée du moteur FPV...");
+        engine.stop();
         return Ok(());
     }
 
-    if cfg.gui_engine.eq_ignore_ascii_case("gpui") {
-        log::info!("Démarrage de l'interface moderne GPU-accélérée (GPUI)...");
-        return gui_gpui::run_gpui_app(cfg, log_buffer);
-    }
-
-    let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title(format!(
-                "SteamFrame FPV v{} - Eachine Sphere Link & RadioMaster Nomad",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .with_inner_size([1220.0, 820.0])
-            .with_min_inner_size([920.0, 620.0]),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "SteamFrame FPV",
-        native_options,
-        Box::new(move |cc| Ok(Box::new(SteamFrameGuiApp::new(cc, cfg, log_buffer)))),
-    )
-    .map_err(|e| anyhow::anyhow!("Erreur interface graphique eframe : {}", e))?;
-
-    Ok(())
+    gui_gpui::run_gpui_app(cfg, log_buffer)
 }
