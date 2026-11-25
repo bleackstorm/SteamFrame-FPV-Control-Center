@@ -140,10 +140,6 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false)]
     pub head_tracking_enabled: bool,
 
-    /// Moteur d'interface graphique : "gpui" (GPU-accéléré moderne Tailwind) ou "egui" (classique)
-    #[arg(long, default_value = "gpui")]
-    pub gui_engine: String,
-
     /// Adresse IP du pont unifié G29/Radxa (192.168.1.1) ou du Backpack Wi-Fi Nomad (10.0.0.1)
     #[arg(long, default_value = "192.168.1.1")]
     pub nomad_ip: String,
@@ -187,6 +183,10 @@ pub struct AppConfig {
     /// Désactiver l'interface graphique de monitoring (lancer directement en ligne de commande)
     #[arg(long, default_value_t = false)]
     pub no_gui: bool,
+
+    /// Mode VR natif direct sans fenêtre 2D GPUI (idéal pour le Mode Gaming SteamOS sur Steam Frame)
+    #[arg(long, default_value_t = false)]
+    pub vr_only: bool,
 
     /// Chemin du fichier journal d'erreurs et de diagnostic
     #[arg(long, default_value = "steamframe_fpv.log")]

@@ -189,17 +189,17 @@ impl Drop for UsbVideoReceiver {
     }
 }
 
-/// Construit la description textuelle du pipeline GStreamer selon le mode choisi.
+/// Construit la description textuelle du pipeline GStreamer sans interpoler de chaînes externes non sûres
+/// (`device`, `address` et `port` sont injectés par `set_property` après création).
 fn pipeline_description(p: &PipelineParams) -> String {
     let (w, h) = (p.target_width, p.target_height);
     if p.usb_video_mode.eq_ignore_ascii_case("uvc") {
         return format!(
-            "v4l2src device={dev} do-timestamp=true ! \
+            "v4l2src name=uvc_src do-timestamp=true ! \
              decodebin ! \
              videoconvert ! videoscale ! \
              video/x-raw,format=RGBA,width={w},height={h} ! \
-             appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=false",
-            dev = p.uvc_device
+             appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=false"
         );
     }
 
@@ -224,18 +224,16 @@ fn pipeline_description(p: &PipelineParams) -> String {
     };
 
     format!(
-        "udpsrc address={ip} port={port} buffer-size=4194304 retrieve-sender-address=false ! \
+        "udpsrc name=udp_src buffer-size=4194304 retrieve-sender-address=false ! \
          {depay_and_parse} ! \
          {decoder} ! \
          videoscale ! videoconvert ! \
          video/x-raw,format=RGBA,width={w},height={h} ! \
-         appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=false",
-        ip = p.bind_ip,
-        port = p.port
+         appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=false"
     )
 }
 
-/// Construit le pipeline, branche l'appsink sur `latest_frame` et le passe en PLAYING.
+/// Construit le pipeline, configure les propriétés sources de façon sécurisée, branche l'appsink et passe en PLAYING.
 fn build_pipeline(
     params: &PipelineParams,
     latest_frame: &Arc<Mutex<Option<VideoFrame>>>,
@@ -250,6 +248,24 @@ fn build_pipeline(
     let pipeline = element
         .dynamic_cast::<gst::Pipeline>()
         .map_err(|_| anyhow::anyhow!("L'élément GStreamer n'est pas un Pipeline"))?;
+
+    if params.usb_video_mode.eq_ignore_ascii_case("uvc") {
+        let uvc_src = pipeline
+            .by_name("uvc_src")
+            .context("Élément 'uvc_src' introuvable dans le pipeline")?;
+        uvc_src.set_property("device", params.uvc_device.trim());
+    } else {
+        let parsed_ip: std::net::IpAddr = params
+            .bind_ip
+            .trim()
+            .parse()
+            .with_context(|| format!("Adresse IP d'écoute vidéo invalide : '{}'", params.bind_ip))?;
+        let udp_src = pipeline
+            .by_name("udp_src")
+            .context("Élément 'udp_src' introuvable dans le pipeline")?;
+        udp_src.set_property("address", parsed_ip.to_string());
+        udp_src.set_property("port", params.port as i32);
+    }
 
     let appsink = pipeline
         .by_name("fpv_sink")
@@ -548,7 +564,8 @@ mod tests {
     #[test]
     fn test_pipeline_description_raw_h264() {
         let d = pipeline_description(&params("rndis", "h264", "raw"));
-        assert!(d.starts_with("udpsrc address=0.0.0.0 port=5600"));
+        assert!(d.starts_with("udpsrc name=udp_src"));
+        assert!(!d.contains("0.0.0.0"));
         assert!(d.contains("h264parse"));
         assert!(d.contains("avdec_h264"));
         assert!(!d.contains("rtph264depay"));
@@ -565,8 +582,11 @@ mod tests {
 
     #[test]
     fn test_pipeline_description_uvc() {
-        let d = pipeline_description(&params("UVC", "h264", "raw"));
-        assert!(d.starts_with("v4l2src device=/dev/video0"));
+        let mut p = params("UVC", "h264", "raw");
+        p.uvc_device = "/dev/video0 ! filesink location=/tmp/pwn".into();
+        let d = pipeline_description(&p);
+        assert!(d.starts_with("v4l2src name=uvc_src"));
+        assert!(!d.contains("filesink"));
         assert!(!d.contains("udpsrc"));
     }
 }
