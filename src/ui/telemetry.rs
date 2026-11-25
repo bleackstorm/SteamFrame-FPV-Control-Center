@@ -67,11 +67,23 @@ impl SteamFrameGpuiApp {
         };
 
         let gps_summary = if self.latest_telem.gps_fix_valid {
+            let home_suffix = self
+                .latest_telem
+                .home_vector()
+                .map(|(dist_m, rel_deg)| {
+                    if dist_m >= 1000.0 {
+                        format!(" • HOME {:.2}km ({:+.0}°)", dist_m / 1000.0, rel_deg)
+                    } else {
+                        format!(" • HOME {:.0}m ({:+.0}°)", dist_m, rel_deg)
+                    }
+                })
+                .unwrap_or_default();
             format!(
-                "{} sats ({:.4}, {:.4})",
+                "{} sats ({:.4}, {:.4}){}",
                 self.latest_telem.gps_sats,
                 self.latest_telem.gps_lat_deg,
-                self.latest_telem.gps_lon_deg
+                self.latest_telem.gps_lon_deg,
+                home_suffix
             )
         } else if self.latest_telem.gps_sats > 0 {
             format!("{} sats (pas de fix)", self.latest_telem.gps_sats)
@@ -269,7 +281,22 @@ impl SteamFrameGpuiApp {
                             .child(self.render_stat_row("Statut Réseau :", &nomad_status_str))
                             .child(self.render_stat_row("Cible UDP :", &format!("{}:{}", self.cfg.nomad_ip, self.cfg.nomad_port)))
                             .child(self.render_stat_row("Protocole :", &self.cfg.ht_protocol.to_uppercase()))
-                            .child(self.render_stat_row("Décodeur Vidéo :", &self.video_decoder_name))
+                            .child(self.render_stat_row(
+                                "Décodeur Vidéo :",
+                                &if self.dmabuf_active {
+                                    format!("{} (DMA-BUF)", self.video_decoder_name)
+                                } else {
+                                    self.video_decoder_name.clone()
+                                },
+                            ))
+                            .child(self.render_stat_row(
+                                "Replay 30s RAM :",
+                                &if !self.replay_status_text.is_empty() {
+                                    self.replay_status_text.clone()
+                                } else {
+                                    format!("{:.1} Mo", self.replay_buffered_bytes as f64 / (1024.0 * 1024.0))
+                                },
+                            ))
                             .child(self.render_stat_row("Dernière émission :", if self.latest_pose.last_send_ok { "Succès (OK)" } else { "En attente" })),
                     ),
             )

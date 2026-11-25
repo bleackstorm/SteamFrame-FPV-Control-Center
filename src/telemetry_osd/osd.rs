@@ -1,553 +1,8 @@
+use super::state::TelemetryState;
+use super::StackStr;
 use crate::controller::ControlSource;
 use crate::g29_bridge::G29State;
-use anyhow::Result;
-use parking_lot::Mutex;
 use std::fmt::Write as FmtWrite;
-use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
-
-/// Tampon de formatage rapide sur la pile pour éliminer toute allocation sur le tas dans l'OSD
-struct StackStr<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackStr<N> {
-    #[inline]
-    fn new() -> Self {
-        Self { buf: [0u8; N], len: 0 }
-    }
-
-    #[inline]
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl<const N: usize> std::fmt::Write for StackStr<N> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let avail = N.saturating_sub(self.len);
-        let mut to_copy = s.len().min(avail);
-        while to_copy > 0 && !s.is_char_boundary(to_copy) {
-            to_copy -= 1;
-        }
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-        self.len += to_copy;
-        Ok(())
-    }
-}
-
-/// État télémétrique temps réel fusionnant MAVLink (OpenIPC / FC) et CRSF (ELRS Nomad)
-#[derive(Debug, Clone)]
-pub struct TelemetryState {
-    pub battery_voltage_v: f32,
-    pub battery_current_a: f32,
-    pub battery_remaining_pct: i8,
-    /// Nombre de cellules LiPo auto-détecté (2..=6) dès réception d'une tension valide >= 6.0 V
-    pub battery_cells_detected: u8,
-    pub drone_roll_rad: f32,
-    pub drone_pitch_rad: f32,
-    pub drone_heading_deg: f32,
-    pub altitude_m: f32,
-    pub groundspeed_ms: f32,
-    pub climb_ms: f32,
-    pub throttle_pct: u16,
-    pub link_quality_pct: u8,
-    pub rssi_dbm: i8,
-    /// Données GPS CRSF (0x02) & Mode de vol CRSF (0x21)
-    pub gps_lat_deg: f64,
-    pub gps_lon_deg: f64,
-    pub gps_sats: u8,
-    pub gps_alt_m: f32,
-    pub gps_fix_valid: bool,
-    pub flight_mode: String,
-    pub packets_received: u64,
-    pub last_update: Option<Instant>,
-    /// Rugosité terrain dérivée de l'attitude Pitch/Roll (0..255) pour le retour haptique
-    pub terrain_roughness: u8,
-    pub prev_pitch_rad: Option<f32>,
-    pub prev_roll_rad: Option<f32>,
-    pub last_attitude_update: Option<Instant>,
-}
-
-impl Default for TelemetryState {
-    fn default() -> Self {
-        Self {
-            battery_voltage_v: 0.0,
-            battery_current_a: 0.0,
-            battery_remaining_pct: -1,
-            battery_cells_detected: 0,
-            drone_roll_rad: 0.0,
-            drone_pitch_rad: 0.0,
-            drone_heading_deg: 0.0,
-            altitude_m: 0.0,
-            groundspeed_ms: 0.0,
-            climb_ms: 0.0,
-            throttle_pct: 0,
-            link_quality_pct: 0,
-            rssi_dbm: -127,
-            gps_lat_deg: 0.0,
-            gps_lon_deg: 0.0,
-            gps_sats: 0,
-            gps_alt_m: 0.0,
-            gps_fix_valid: false,
-            flight_mode: String::new(),
-            packets_received: 0,
-            last_update: None,
-            terrain_roughness: 0,
-            prev_pitch_rad: None,
-            prev_roll_rad: None,
-            last_attitude_update: None,
-        }
-    }
-}
-
-impl TelemetryState {
-    /// Indique si la télémétrie a reçu au moins une trame valide au cours des 2,5 dernières secondes.
-    pub fn is_live(&self) -> bool {
-        self.packets_received > 0
-            && self
-                .last_update
-                .is_some_and(|t| t.elapsed() <= Duration::from_millis(2500))
-    }
-
-    /// Auto-détecte le nombre de cellules LiPo (2S..6S) sur la tension initiale du pack.
-    pub fn update_battery_voltage(&mut self, voltage_v: f32) {
-        if !voltage_v.is_finite() || voltage_v < 0.0 {
-            return;
-        }
-        self.battery_voltage_v = voltage_v;
-        if self.battery_cells_detected == 0 && (6.0..=26.5).contains(&voltage_v) {
-            let est = (voltage_v / 4.35).ceil().clamp(2.0, 6.0) as u8;
-            self.battery_cells_detected = est;
-        }
-    }
-
-    /// Nombre de cellules effectif (config manuelle prioritaire si >= 2, sinon auto-détecté).
-    pub fn effective_cells(&self, configured_cells: u8) -> u8 {
-        if (2..=6).contains(&configured_cells) {
-            configured_cells
-        } else if (2..=6).contains(&self.battery_cells_detected) {
-            self.battery_cells_detected
-        } else if self.battery_voltage_v >= 6.0 && self.battery_voltage_v <= 26.5 {
-            (self.battery_voltage_v / 4.35).ceil().clamp(2.0, 6.0) as u8
-        } else {
-            0
-        }
-    }
-
-    pub fn cell_voltage_v(&self, configured_cells: u8) -> Option<f32> {
-        let cells = self.effective_cells(configured_cells);
-        if cells >= 2 && self.battery_voltage_v > 0.5 {
-            Some(self.battery_voltage_v / cells as f32)
-        } else {
-            None
-        }
-    }
-
-    pub fn is_battery_critical(&self, configured_cells: u8, crit_cell_v: f32) -> bool {
-        self.is_live()
-            && self
-                .cell_voltage_v(configured_cells)
-                .is_some_and(|cv| cv < crit_cell_v)
-    }
-
-    pub fn is_link_critical(&self) -> bool {
-        self.is_live() && self.link_quality_pct < 50
-    }
-
-    /// Calcule la rugosité du terrain (0..255) à partir de la dérivée Pitch/Roll,
-    /// alignée sur l'algorithme du firmware RP2350 (seuil mort 0.006 rad ≈ 0.35°, saturation 0.045 rad).
-    pub fn update_attitude_roughness(&mut self, pitch_rad: f32, roll_rad: f32) {
-        const DEADBAND_RAD: f32 = 0.006;
-        const SATURATION_RAD: f32 = 0.045;
-
-        let now = Instant::now();
-        if let (Some(prev_p), Some(prev_r)) = (self.prev_pitch_rad, self.prev_roll_rad) {
-            let delta = (pitch_rad - prev_p).abs() + (roll_rad - prev_r).abs();
-            let instant = if delta <= DEADBAND_RAD {
-                0u8
-            } else {
-                let norm = ((delta - DEADBAND_RAD) / (SATURATION_RAD - DEADBAND_RAD)).clamp(0.0, 1.0);
-                (norm * 255.0).round() as u8
-            };
-            // Attaque instantanée sur choc, décroissance douce entre trames
-            self.terrain_roughness = if instant >= self.terrain_roughness {
-                instant
-            } else {
-                ((self.terrain_roughness as u16 * 3 + instant as u16) / 4) as u8
-            };
-        } else {
-            self.terrain_roughness = 0;
-        }
-        self.prev_pitch_rad = Some(pitch_rad);
-        self.prev_roll_rad = Some(roll_rad);
-        self.last_attitude_update = Some(now);
-    }
-
-    /// Retourne la rugosité terrain active avec décroissance linéaire entre 200 ms et 500 ms sans nouvelle attitude.
-    pub fn effective_terrain_roughness(&self) -> u8 {
-        if self.terrain_roughness == 0 {
-            return 0;
-        }
-        let Some(last) = self.last_attitude_update else {
-            return 0;
-        };
-        let elapsed_ms = Instant::now().saturating_duration_since(last).as_millis() as u64;
-        if elapsed_ms <= 200 {
-            self.terrain_roughness
-        } else if elapsed_ms >= 500 {
-            0
-        } else {
-            ((self.terrain_roughness as u64 * (500 - elapsed_ms)) / 300) as u8
-        }
-    }
-}
-
-/// Récepteur UDP non-bloquant décodant les trames MAVLink v1/v2 (OpenIPC) et CRSF (ELRS)
-pub struct TelemetryReceiver {
-    state: Arc<Mutex<TelemetryState>>,
-    stop_flag: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-impl TelemetryReceiver {
-    #[allow(dead_code)]
-    pub fn start(bind_ip: &str, port: u16) -> Result<Self> {
-        Self::start_with_state(
-            bind_ip,
-            port,
-            Arc::new(Mutex::new(TelemetryState::default())),
-            Vec::new(),
-        )
-    }
-
-    pub fn start_with_state(
-        bind_ip: &str,
-        port: u16,
-        state: Arc<Mutex<TelemetryState>>,
-        allowed_peers: Vec<std::net::IpAddr>,
-    ) -> Result<Self> {
-        let addr = format!("{}:{}", bind_ip, port);
-        let socket = UdpSocket::bind(&addr).map_err(|e| {
-            log::error!(
-                "[Télémétrie OSD] Impossible d'écouter sur UDP {} (port déjà utilisé ou IP invalide) : {}",
-                addr,
-                e
-            );
-            e
-        })?;
-        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-        log::info!(
-            "[Télémétrie OSD] Récepteur MAVLink / CRSF en écoute sur UDP {} (pairs autorisés: {:?})",
-            addr,
-            allowed_peers
-        );
-
-        let state_clone = Arc::clone(&state);
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_flag);
-
-        let worker = thread::Builder::new()
-            .name("telemetry-udp-rx".into())
-            .spawn(move || {
-                let mut buf = [0u8; 1024];
-                let mut last_reject_log: Option<Instant> = None;
-                while !stop_clone.load(Ordering::Acquire) {
-                    if let Ok((len, src)) = socket.recv_from(&mut buf) {
-                        if !src.ip().is_loopback()
-                            && !allowed_peers.is_empty()
-                            && !allowed_peers.contains(&src.ip())
-                        {
-                            if last_reject_log
-                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-                            {
-                                log::warn!(
-                                    "[Télémétrie OSD] Paquet UDP rejeté depuis IP non autorisée : {}",
-                                    src
-                                );
-                                last_reject_log = Some(Instant::now());
-                            }
-                            continue;
-                        }
-                        Self::parse_datagram(&buf[..len], &state_clone);
-                    }
-                }
-                log::info!("[Télémétrie OSD] Thread d'écoute UDP arrêté.");
-            })?;
-
-        Ok(Self {
-            state,
-            stop_flag,
-            worker: Some(worker),
-        })
-    }
-
-    pub fn state(&self) -> Arc<Mutex<TelemetryState>> {
-        Arc::clone(&self.state)
-    }
-
-    fn mavlink_crc_extra(msg_id: u32) -> Option<u8> {
-        match msg_id {
-            0 => Some(50),
-            1 => Some(124),
-            30 => Some(39),
-            74 => Some(20),
-            109 => Some(185),
-            _ => None,
-        }
-    }
-
-    pub fn parse_datagram(data: &[u8], state: &Arc<Mutex<TelemetryState>>) {
-        let mut i = 0;
-        while i < data.len() {
-            match data[i] {
-                0xFE if i + 8 <= data.len() => {
-                    let payload_len = data[i + 1] as usize;
-                    let total_len = 6 + payload_len + 2;
-                    if i + total_len <= data.len() {
-                        let msg_id = data[i + 5] as u32;
-                        if let Some(extra) = Self::mavlink_crc_extra(msg_id) {
-                            let crc_calc = crate::nomad_elrs::NomadHeadTracker::mavlink_crc16(
-                                &data[i + 1..i + 6 + payload_len],
-                                extra,
-                            );
-                            let crc_pkt = u16::from_le_bytes([
-                                data[i + 6 + payload_len],
-                                data[i + 7 + payload_len],
-                            ]);
-                            if crc_calc == crc_pkt {
-                                let payload = &data[i + 6..i + 6 + payload_len];
-                                Self::handle_mavlink_payload(msg_id, payload, state);
-                                i += total_len;
-                                continue;
-                            }
-                        } else if i + total_len == data.len()
-                            || matches!(data[i + total_len], 0xFE | 0xFD | 0xC8 | 0xEA | 0xEE)
-                        {
-                            // Sauter la trame MAVLink v1 non gérée sans scanner son payload pour des faux positifs CRSF
-                            i += total_len;
-                            continue;
-                        }
-                    }
-                }
-                0xFD if i + 12 <= data.len() => {
-                    let payload_len = data[i + 1] as usize;
-                    let incompat_flags = data[i + 2];
-                    let sig_len = if (incompat_flags & 0x01) != 0 { 13 } else { 0 };
-                    let total_len = 10 + payload_len + 2 + sig_len;
-                    if i + total_len <= data.len() {
-                        let msg_id = (data[i + 7] as u32)
-                            | ((data[i + 8] as u32) << 8)
-                            | ((data[i + 9] as u32) << 16);
-                        if let Some(extra) = Self::mavlink_crc_extra(msg_id) {
-                            let crc_calc = crate::nomad_elrs::NomadHeadTracker::mavlink_crc16(
-                                &data[i + 1..i + 10 + payload_len],
-                                extra,
-                            );
-                            let crc_pkt = u16::from_le_bytes([
-                                data[i + 10 + payload_len],
-                                data[i + 11 + payload_len],
-                            ]);
-                            if crc_calc == crc_pkt {
-                                let payload = &data[i + 10..i + 10 + payload_len];
-                                Self::handle_mavlink_payload(msg_id, payload, state);
-                                i += total_len;
-                                continue;
-                            }
-                        } else if i + total_len == data.len()
-                            || matches!(data[i + total_len], 0xFE | 0xFD | 0xC8 | 0xEA | 0xEE)
-                        {
-                            // Sauter la trame MAVLink v2 non gérée sans scanner son payload pour des faux positifs CRSF
-                            i += total_len;
-                            continue;
-                        }
-                    }
-                }
-                0xC8 | 0xEA | 0xEE if i + 4 <= data.len() => {
-                    let frame_len = data[i + 1] as usize;
-                    if (2..=62).contains(&frame_len) && i + 2 + frame_len <= data.len() {
-                        let crc_idx = i + 2 + frame_len - 1;
-                        let expected_crc = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(
-                            &data[i + 2..crc_idx],
-                        );
-                        if data[crc_idx] == expected_crc {
-                            let frame_type = data[i + 2];
-                            let payload = &data[i + 3..crc_idx];
-                            Self::handle_crsf_payload(frame_type, payload, state);
-                            i += 2 + frame_len;
-                            continue;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-    }
-
-    fn handle_mavlink_payload(msg_id: u32, payload: &[u8], state: &Arc<Mutex<TelemetryState>>) {
-        // MAVLink v2 tronque les octets nuls de fin : zero-padding dans un buffer fixe avant décodage.
-        let mut padded = [0u8; 255];
-        let copy_len = payload.len().min(padded.len());
-        padded[..copy_len].copy_from_slice(&payload[..copy_len]);
-
-        let mut st = state.lock();
-        st.packets_received = st.packets_received.wrapping_add(1);
-        st.last_update = Some(Instant::now());
-
-        match msg_id {
-            1 => {
-                let voltage_mv = u16::from_le_bytes([padded[14], padded[15]]);
-                let current_ca = i16::from_le_bytes([padded[16], padded[17]]);
-                let remaining = padded[30] as i8;
-                if voltage_mv != u16::MAX {
-                    st.update_battery_voltage(voltage_mv as f32 / 1000.0);
-                }
-                if current_ca != -1 {
-                    st.battery_current_a = current_ca as f32 / 100.0;
-                }
-                st.battery_remaining_pct = remaining;
-            }
-            30 => {
-                let roll = f32::from_le_bytes([padded[4], padded[5], padded[6], padded[7]]);
-                let pitch = f32::from_le_bytes([padded[8], padded[9], padded[10], padded[11]]);
-                let yaw_rad = f32::from_le_bytes([padded[12], padded[13], padded[14], padded[15]]);
-                if roll.is_finite() && pitch.is_finite() {
-                    let safe_roll = roll.clamp(-std::f32::consts::PI, std::f32::consts::PI);
-                    let safe_pitch = pitch.clamp(-std::f32::consts::PI, std::f32::consts::PI);
-                    st.drone_roll_rad = safe_roll;
-                    st.drone_pitch_rad = safe_pitch;
-                    st.update_attitude_roughness(safe_pitch, safe_roll);
-                }
-                if yaw_rad.is_finite() {
-                    st.drone_heading_deg = yaw_rad.to_degrees().rem_euclid(360.0);
-                }
-            }
-            74 => {
-                let gs = f32::from_le_bytes([padded[4], padded[5], padded[6], padded[7]]);
-                let alt = f32::from_le_bytes([padded[8], padded[9], padded[10], padded[11]]);
-                let climb = f32::from_le_bytes([padded[12], padded[13], padded[14], padded[15]]);
-                let heading = i16::from_le_bytes([padded[16], padded[17]]);
-                st.throttle_pct = u16::from_le_bytes([padded[18], padded[19]]);
-                if gs.is_finite() {
-                    st.groundspeed_ms = gs;
-                }
-                if alt.is_finite() {
-                    st.altitude_m = alt;
-                }
-                if climb.is_finite() {
-                    st.climb_ms = climb;
-                }
-                if (0..=360).contains(&heading) {
-                    st.drone_heading_deg = heading as f32;
-                }
-            }
-            109 => {
-                // MAVLink RADIO_STATUS: 255 = valeur inconnue
-                let rssi = padded[4];
-                if rssi != u8::MAX {
-                    st.link_quality_pct = rssi.min(100);
-                }
-                let remrssi = padded[5];
-                if remrssi != u8::MAX {
-                    // Échelle SiK/MAVLink standard (0..254 -> approx dBm) ou magnitude négative
-                    st.rssi_dbm = if remrssi == 0 {
-                        -127
-                    } else {
-                        -((remrssi / 2).min(127) as i8)
-                    };
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_crsf_payload(frame_type: u8, payload: &[u8], state: &Arc<Mutex<TelemetryState>>) {
-        let mut st = state.lock();
-        st.packets_received = st.packets_received.wrapping_add(1);
-        st.last_update = Some(Instant::now());
-
-        match frame_type {
-            0x02 if payload.len() >= 15 => {
-                // CRSF GPS : lat/lon (i32 * 1e-7), groundspeed (u16 * 0.1 km/h), heading (u16 * 0.01 deg),
-                // altitude (u16 - 1000 m), satellites (u8)
-                let lat_raw = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                let lon_raw = i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                let gs_10kmh = u16::from_be_bytes([payload[8], payload[9]]);
-                let hdg_100 = u16::from_be_bytes([payload[10], payload[11]]);
-                let alt_off = u16::from_be_bytes([payload[12], payload[13]]);
-                let sats = payload[14];
-
-                st.gps_lat_deg = lat_raw as f64 / 1e7;
-                st.gps_lon_deg = lon_raw as f64 / 1e7;
-                st.gps_sats = sats;
-                st.gps_alt_m = alt_off as f32 - 1000.0;
-                st.gps_fix_valid = sats >= 4 && (lat_raw != 0 || lon_raw != 0);
-                st.groundspeed_ms = (gs_10kmh as f32 * 0.1) / 3.6;
-                st.altitude_m = st.gps_alt_m;
-                if hdg_100 <= 36000 {
-                    st.drone_heading_deg = hdg_100 as f32 / 100.0;
-                }
-            }
-            0x08 if payload.len() >= 8 => {
-                let mv_div_100 = u16::from_be_bytes([payload[0], payload[1]]);
-                let ma_div_100 = u16::from_be_bytes([payload[2], payload[3]]);
-                st.update_battery_voltage(mv_div_100 as f32 / 10.0);
-                st.battery_current_a = ma_div_100 as f32 / 10.0;
-                st.battery_remaining_pct = payload[7] as i8;
-            }
-            0x14 if payload.len() >= 10 => {
-                // CRSF LINK_STATISTICS : payload[0]=RSSI1 (u8 magnitude), payload[1]=RSSI2,
-                // payload[2]=LQ (0..100), payload[4]=active_antenna (0 ou 1).
-                // Évite le panic overflow `i8::MIN.abs()` lorsque RSSI == 128 dBm (0x80).
-                let active_ant = payload[4];
-                let raw_rssi = if active_ant == 1 && payload[1] > 0 {
-                    payload[1]
-                } else {
-                    payload[0]
-                };
-                st.rssi_dbm = -(raw_rssi.min(127) as i8);
-                st.link_quality_pct = payload[2].min(100);
-            }
-            0x1E if payload.len() >= 6 => {
-                let pitch_10000 = i16::from_be_bytes([payload[0], payload[1]]);
-                let roll_10000 = i16::from_be_bytes([payload[2], payload[3]]);
-                let yaw_10000 = i16::from_be_bytes([payload[4], payload[5]]);
-                st.drone_pitch_rad = pitch_10000 as f32 / 10000.0;
-                st.drone_roll_rad = roll_10000 as f32 / 10000.0;
-                st.drone_heading_deg = (yaw_10000 as f32 / 10000.0).to_degrees().rem_euclid(360.0);
-                let pitch = st.drone_pitch_rad;
-                let roll = st.drone_roll_rad;
-                st.update_attitude_roughness(pitch, roll);
-            }
-            0x21 if !payload.is_empty() => {
-                // CRSF FLIGHT_MODE : chaîne ASCII terminée par '\0'
-                let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
-                if let Ok(mode_str) = std::str::from_utf8(&payload[..end]) {
-                    let trimmed = mode_str.trim();
-                    if !trimmed.is_empty() && trimmed.len() <= 24 {
-                        st.flight_mode = trimmed.to_string();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Drop for TelemetryReceiver {
-    fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
 
 /// Pages du Menu Minimaliste VR intégré à l'OSD OpenXR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -771,7 +226,7 @@ impl OsdOverlay {
         }
         Self::draw_text(rgba, width, height, 32, 28, bat_buf.as_str(), scale, bat_color);
 
-        // Ligne GPS / Mode de vol CRSF (si activée et disponible)
+        // Ligne GPS / Mode de vol CRSF + Flèche Home & distance (si activée et disponible)
         if extra.show_gps && (!telem.flight_mode.is_empty() || telem.gps_sats > 0) {
             let mut gps_buf = StackStr::<64>::new();
             if !telem.flight_mode.is_empty() && telem.gps_sats > 0 {
@@ -783,6 +238,29 @@ impl OsdOverlay {
             }
             let gps_y = 28 + (9 * scale as i32);
             Self::draw_text(rgba, width, height, 32, gps_y, gps_buf.as_str(), scale, [190, 225, 255, 245]);
+
+            if let Some((dist_m, rel_deg)) = telem.home_vector() {
+                let home_y = gps_y + (9 * scale as i32);
+                let arrow_cx = 32 + 6 * scale as i32;
+                let arrow_cy = home_y + 4 * scale as i32;
+                Self::draw_home_arrow(rgba, width, height, arrow_cx, arrow_cy, rel_deg, scale);
+                let mut home_buf = StackStr::<32>::new();
+                if dist_m >= 1000.0 {
+                    let _ = write!(home_buf, "HOME {:4.2}KM", dist_m / 1000.0);
+                } else {
+                    let _ = write!(home_buf, "HOME {:4.0}M", dist_m);
+                }
+                Self::draw_text(
+                    rgba,
+                    width,
+                    height,
+                    arrow_cx + 10 * scale as i32,
+                    home_y,
+                    home_buf.as_str(),
+                    scale,
+                    [120, 255, 190, 250],
+                );
+            }
         }
 
         let lq_color = if !telem.is_live() || telem.link_quality_pct < 50 {
@@ -1361,6 +839,39 @@ impl OsdOverlay {
         Self::draw_text(rgba, width, height, pedal_x, gear_y, pedal_buf.as_str(), scale, [230, 235, 245, 255]);
     }
 
+    /// Dessine une flèche vectorielle directionnelle vers le point Home (0° = haut, +90° = droite).
+    fn draw_home_arrow(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        cx: i32,
+        cy: i32,
+        rel_deg: f32,
+        scale: u32,
+    ) {
+        let r = (5 * scale as i32) as f32;
+        let rad = rel_deg.to_radians();
+        let sin_a = rad.sin();
+        let cos_a = rad.cos();
+        // Pointe de flèche (0° = vers le haut -> dx=sin, dy=-cos)
+        let tip_x = cx + (sin_a * r).round() as i32;
+        let tip_y = cy - (cos_a * r).round() as i32;
+        let tail_x = cx - (sin_a * r * 0.8).round() as i32;
+        let tail_y = cy + (cos_a * r * 0.8).round() as i32;
+        // Deux ailettes à ±140°
+        let wing_l = (rel_deg - 140.0).to_radians();
+        let wing_r = (rel_deg + 140.0).to_radians();
+        let lx = cx + (wing_l.sin() * r * 0.75).round() as i32;
+        let ly = cy - (wing_l.cos() * r * 0.75).round() as i32;
+        let rx = cx + (wing_r.sin() * r * 0.75).round() as i32;
+        let ry = cy - (wing_r.cos() * r * 0.75).round() as i32;
+
+        let col = [100, 255, 180, 255];
+        Self::draw_line(rgba, width, height, tail_x, tail_y, tip_x, tip_y, col);
+        Self::draw_line(rgba, width, height, tip_x, tip_y, lx, ly, col);
+        Self::draw_line(rgba, width, height, tip_x, tip_y, rx, ry, col);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_gimbal_radar(
         rgba: &mut [u8],
@@ -1631,219 +1142,3 @@ impl OsdOverlay {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_stack_str_utf8_boundary_truncation() {
-        let mut s = StackStr::<3>::new();
-        let _ = write!(s, "12°");
-        assert_eq!(s.as_str(), "12");
-
-        let mut s4 = StackStr::<4>::new();
-        let _ = write!(s4, "12°");
-        assert_eq!(s4.as_str(), "12°");
-    }
-
-    #[test]
-    fn test_render_vr_menu_bounds_and_output() {
-        let mut rgba = vec![100u8; 1280 * 720 * 4];
-        let mut menu = VrMenuRenderData {
-            page: VrMenuPage::Main,
-            selected_idx: 0,
-            control_source: ControlSource::SteamController,
-            head_tracking_on: true,
-            telemetry_osd_on: true,
-            projection_label: "DOME 140",
-            screen_distance_m: 1.6,
-            lens_k1: -0.14,
-            camera_fov_deg: 140.0,
-            dvr_recording: false,
-            gear_3_max: 1220,
-            vibration_pct: 100,
-            wifi_channel: 161,
-            quit_confirm_pending: false,
-            feedback_msg: Some(("TARE HT OK", false)),
-        };
-        OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
-        let center_idx = ((720 / 2) * 1280 + (1280 / 2)) * 4;
-        assert_ne!(&rgba[center_idx..center_idx + 3], &[100, 100, 100]);
-
-        menu.page = VrMenuPage::Advanced;
-        menu.selected_idx = 6;
-        OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
-        OsdOverlay::render_vr_standby_bar(
-            &mut rgba,
-            1280,
-            720,
-            false,
-            ControlSource::G29,
-            false,
-        );
-    }
-
-    #[test]
-    fn test_parse_datagram_crsf_crc_validation() {
-        let state = Arc::new(Mutex::new(TelemetryState::default()));
-
-        // Trame CRSF Battery Sensor (0x08) : 16.8V (168 = 0x00A8), 12.5A (125 = 0x007D), remaining = 75%
-        let mut frame = [0u8; 12];
-        frame[0] = 0xC8;
-        frame[1] = 10; // type(1) + payload(8) + crc(1)
-        frame[2] = 0x08;
-        frame[3..5].copy_from_slice(&168u16.to_be_bytes());
-        frame[5..7].copy_from_slice(&125u16.to_be_bytes());
-        frame[10] = 75;
-        frame[11] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&frame[2..11]);
-
-        // Trame au CRC corrompu : doit être ignorée
-        let mut bad_frame = frame;
-        bad_frame[11] ^= 0xFF;
-        TelemetryReceiver::parse_datagram(&bad_frame, &state);
-        assert_eq!(state.lock().packets_received, 0);
-
-        // Trame valide : doit être acceptée et décodée
-        TelemetryReceiver::parse_datagram(&frame, &state);
-        let st = state.lock();
-        assert_eq!(st.packets_received, 1);
-        assert!((st.battery_voltage_v - 16.8).abs() < 0.01);
-        assert!((st.battery_current_a - 12.5).abs() < 0.01);
-        assert_eq!(st.battery_remaining_pct, 75);
-    }
-
-    #[test]
-    fn test_crsf_attitude_terrain_roughness() {
-        let state = Arc::new(Mutex::new(TelemetryState::default()));
-
-        let make_att_frame = |pitch_10000: i16, roll_10000: i16| -> [u8; 10] {
-            let mut f = [0u8; 10];
-            f[0] = 0xEA;
-            f[1] = 8; // type(1) + payload(6) + crc(1)
-            f[2] = 0x1E;
-            f[3..5].copy_from_slice(&pitch_10000.to_be_bytes());
-            f[5..7].copy_from_slice(&roll_10000.to_be_bytes());
-            f[7..9].copy_from_slice(&0i16.to_be_bytes());
-            f[9] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&f[2..9]);
-            f
-        };
-
-        // Première trame : initialise la référence -> rugosité 0
-        TelemetryReceiver::parse_datagram(&make_att_frame(0, 0), &state);
-        assert_eq!(state.lock().effective_terrain_roughness(), 0);
-
-        // Micro-bruit sous le seuil de 60 (0.006 rad) -> filtré à 0
-        TelemetryReceiver::parse_datagram(&make_att_frame(20, 20), &state);
-        assert_eq!(state.lock().effective_terrain_roughness(), 0);
-
-        // Grosse secousse (> 450 -> saturation à 255)
-        TelemetryReceiver::parse_datagram(&make_att_frame(300, 300), &state);
-        assert_eq!(state.lock().effective_terrain_roughness(), 255);
-    }
-
-    #[test]
-    fn test_crsf_link_stats_rssi_128_no_overflow_and_defaults() {
-        let state = Arc::new(Mutex::new(TelemetryState::default()));
-        {
-            let st = state.lock();
-            assert!(!st.is_live());
-            assert_eq!(st.link_quality_pct, 0);
-            assert_eq!(st.rssi_dbm, -127);
-        }
-
-        // Trame CRSF LINK_STATISTICS (0x14) avec RSSI1 = 128 (0x80, i8::MIN!) et LQ = 98
-        let mut frame = [0u8; 14];
-        frame[0] = 0xC8;
-        frame[1] = 12; // type(1) + payload(10) + crc(1)
-        frame[2] = 0x14;
-        frame[3] = 0x80; // 128 dBm
-        frame[4] = 95;
-        frame[5] = 98; // LQ
-        frame[7] = 0; // active antenna = 0
-        frame[13] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&frame[2..13]);
-
-        TelemetryReceiver::parse_datagram(&frame, &state);
-        let st = state.lock();
-        assert!(st.is_live());
-        assert_eq!(st.rssi_dbm, -127);
-        assert_eq!(st.link_quality_pct, 98);
-    }
-
-    #[test]
-    fn test_mavlink_v2_zero_truncated_sys_status() {
-        let state = Arc::new(Mutex::new(TelemetryState::default()));
-        // MAVLink v2 SYS_STATUS (msgid 1) tronqué à 18 octets (battery_remaining = 0 tronqué)
-        let mut payload = [0u8; 18];
-        payload[14..16].copy_from_slice(&15200u16.to_le_bytes()); // 15.2 V
-        payload[16..18].copy_from_slice(&450i16.to_le_bytes()); // 4.5 A
-
-        let mut pkt = vec![
-            0xFD,
-            payload.len() as u8,
-            0, // incompat_flags
-            0, // compat_flags
-            1, // seq
-            1, // sysid
-            1, // compid
-            1, // msgid = 1 (SYS_STATUS)
-            0,
-            0,
-        ];
-        pkt.extend_from_slice(&payload);
-        let crc = crate::nomad_elrs::NomadHeadTracker::mavlink_crc16(&pkt[1..], 124);
-        pkt.extend_from_slice(&crc.to_le_bytes());
-
-        TelemetryReceiver::parse_datagram(&pkt, &state);
-        let st = state.lock();
-        assert_eq!(st.packets_received, 1);
-        assert!((st.battery_voltage_v - 15.2).abs() < 0.01);
-        assert!((st.battery_current_a - 4.5).abs() < 0.01);
-        assert_eq!(st.battery_remaining_pct, 0);
-        // Auto-détection 4S sur 15.2 V (3.80 V/cell)
-        assert_eq!(st.effective_cells(0), 4);
-        assert!((st.cell_voltage_v(0).unwrap() - 3.8).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_crsf_gps_and_flight_mode_and_lipo_autodetect() {
-        let state = Arc::new(Mutex::new(TelemetryState::default()));
-
-        // CRSF GPS (0x02) : lat=48.8566, lon=2.3522, speed=36.0 km/h (360), hdg=90.0° (9000), alt=1150 (150m), sats=11
-        let mut gps = [0u8; 19];
-        gps[0] = 0xC8;
-        gps[1] = 17; // type(1) + payload(15) + crc(1)
-        gps[2] = 0x02;
-        gps[3..7].copy_from_slice(&488_566_000i32.to_be_bytes());
-        gps[7..11].copy_from_slice(&23_522_000i32.to_be_bytes());
-        gps[11..13].copy_from_slice(&360u16.to_be_bytes());
-        gps[13..15].copy_from_slice(&9000u16.to_be_bytes());
-        gps[15..17].copy_from_slice(&1150u16.to_be_bytes());
-        gps[17] = 11;
-        gps[18] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&gps[2..18]);
-        TelemetryReceiver::parse_datagram(&gps, &state);
-
-        // CRSF FLIGHT_MODE (0x21) : "ACRO\0"
-        let mut fm = [0u8; 9];
-        fm[0] = 0xC8;
-        fm[1] = 7; // type(1) + payload(5) + crc(1)
-        fm[2] = 0x21;
-        fm[3..8].copy_from_slice(b"ACRO\0");
-        fm[8] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&fm[2..8]);
-        TelemetryReceiver::parse_datagram(&fm, &state);
-
-        let mut st = state.lock();
-        assert!(st.gps_fix_valid);
-        assert_eq!(st.gps_sats, 11);
-        assert!((st.gps_lat_deg - 48.8566).abs() < 1e-4);
-        assert!((st.groundspeed_ms - 10.0).abs() < 0.05);
-        assert!((st.altitude_m - 150.0).abs() < 0.1);
-        assert_eq!(st.flight_mode, "ACRO");
-
-        // LiPo 3S critique (9.6 V -> 3.20 V/cell < 3.30)
-        st.battery_cells_detected = 0;
-        st.update_battery_voltage(12.2);
-        assert_eq!(st.effective_cells(0), 3);
-        st.update_battery_voltage(9.6);
-        assert!(st.is_battery_critical(0, 3.3));
-    }
-}
