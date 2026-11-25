@@ -12,7 +12,6 @@ mod video_usb;
 mod vulkan_xr;
 
 use anyhow::Result;
-use clap::Parser;
 use config::AppConfig;
 use engine::FpvEngineController;
 use logger::GuiLogger;
@@ -20,6 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
 
 extern "C" fn on_termination_signal(_sig: std::ffi::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::Release);
@@ -39,7 +42,8 @@ fn install_signal_handlers() {
 }
 
 fn main() -> Result<()> {
-    let mut cfg = AppConfig::parse();
+    install_signal_handlers();
+    let mut cfg = AppConfig::parse_with_saved();
     let log_buffer = GuiLogger::init(&cfg.log_file);
 
     let mode_label = if cfg.vr_only {
@@ -57,7 +61,6 @@ fn main() -> Result<()> {
     );
 
     if cfg.no_gui || cfg.vr_only {
-        install_signal_handlers();
         if cfg.vr_only {
             cfg.headless = false;
             log::info!("Mode VR natif direct (--vr-only) activé : session OpenXR plein casque sans fenêtre 2D.");
@@ -69,7 +72,7 @@ fn main() -> Result<()> {
         control.set_preview_active(false);
         engine.start(cfg);
 
-        while !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+        while !is_shutdown_requested()
             && !control.is_exit_requested()
             && engine.is_running()
         {
@@ -77,8 +80,11 @@ fn main() -> Result<()> {
         }
         log::info!("[FPV] Arrêt demandé, fermeture sécurisée du moteur FPV...");
         engine.stop();
+        GuiLogger::flush_blocking();
         return Ok(());
     }
 
-    gui_gpui::run_gpui_app(cfg, log_buffer)
+    let res = gui_gpui::run_gpui_app(cfg, log_buffer);
+    GuiLogger::flush_blocking();
+    res
 }

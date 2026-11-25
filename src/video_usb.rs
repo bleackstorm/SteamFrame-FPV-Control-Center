@@ -205,6 +205,11 @@ fn pipeline_description(p: &PipelineParams) -> String {
 
     let is_h264 = p.codec.eq_ignore_ascii_case("h264");
     let parser = if is_h264 { "h264parse name=nal_parser" } else { "h265parse name=nal_parser" };
+    let stream_caps = if is_h264 {
+        "video/x-h264,stream-format=byte-stream"
+    } else {
+        "video/x-h265,stream-format=byte-stream"
+    };
     let codec_name = if is_h264 { "H264" } else { "H265" };
     let depay = if is_h264 { "rtph264depay" } else { "rtph265depay" };
     let decoder = if is_h264 {
@@ -217,10 +222,10 @@ fn pipeline_description(p: &PipelineParams) -> String {
         format!(
             "application/x-rtp,media=video,clock-rate=90000,encoding-name={codec_name},payload=96 ! \
              rtpjitterbuffer latency=0 drop-on-latency=true ! \
-             {depay} ! {parser} config-interval=-1"
+             {depay} ! {parser} config-interval=-1 ! {stream_caps}"
         )
     } else {
-        format!("{parser} config-interval=-1")
+        format!("{parser} config-interval=-1 ! {stream_caps}")
     };
 
     format!(
@@ -278,11 +283,23 @@ fn build_pipeline(
             let dvr_slot = Arc::clone(dvr_sink);
             src_pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
                 if let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data {
-                    let guard = dvr_slot.lock();
-                    if let Some(ref dvr) = *guard {
-                        if dvr.mode() == crate::dvr::DvrMode::StreamCopy {
-                            dvr.push_buffer(buffer.clone());
+                    // Cloner l'Arc hors du verrou pour ne jamais bloquer set_dvr_sink
+                    let active_dvr = {
+                        let guard = dvr_slot.lock();
+                        guard
+                            .as_ref()
+                            .filter(|d| d.mode() == crate::dvr::DvrMode::StreamCopy)
+                            .cloned()
+                    };
+                    if let Some(dvr) = active_dvr {
+                        // Copie shallow du GstBuffer + remise à NONE des PTS/DTS pour que
+                        // `appsrc do-timestamp=true` horodate proprement depuis le début du DVR.
+                        let mut clean_buf = buffer.copy();
+                        if let Some(buf_mut) = clean_buf.get_mut() {
+                            buf_mut.set_pts(gst::ClockTime::NONE);
+                            buf_mut.set_dts(gst::ClockTime::NONE);
                         }
+                        dvr.push_buffer(clean_buf);
                     }
                 }
                 gst::PadProbeReturn::Ok
@@ -460,7 +477,7 @@ fn supervisor_loop(
                     }
                     MessageView::Warning(warn) => {
                         // Anti-spam : au plus un avertissement toutes les WARN_LOG_INTERVAL
-                        let due = last_warn_log.map_or(true, |t| t.elapsed() >= WARN_LOG_INTERVAL);
+                        let due = last_warn_log.is_none_or(|t| t.elapsed() >= WARN_LOG_INTERVAL);
                         if due {
                             if suppressed_warnings > 0 {
                                 log::warn!(

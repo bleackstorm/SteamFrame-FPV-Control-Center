@@ -102,8 +102,11 @@ const TOAST_DURATION_MS: u64 = 1500;
 const RC_SEND_INTERVAL_MS: u64 = 10; // 100 Hz vers RP2350
 const HAPTICS_INTERVAL_MS: u64 = 40; // 25 Hz (identique au G29)
 const SRC_RESYNC_INTERVAL_MS: u64 = 500;
+const GEARS_RESYNC_INTERVAL_MS: u64 = 2000;
 const DEVICE_RESCAN_INTERVAL_MS: u64 = 1000;
-const IBEX_HIDRAW_TIMEOUT_MS: u64 = 1500;
+const IBEX_HIDRAW_TIMEOUT_MS: u64 = 300;
+const IBEX_STALE_RC_STOP_MS: u64 = 120;
+const CONSECUTIVE_SEND_ERR_DISARM: u32 = 10;
 const IBEX_REPORT_ID: u8 = 0x42;
 const IBEX_REPORT_LEN: usize = 54;
 const IBEX_RUMBLE_REPORT_ID: u8 = 0x80;
@@ -210,6 +213,7 @@ pub struct SteamControllerConfig {
     pub steering_deadzone: f32,
     pub steering_expo: f32,
     pub trigger_deadzone: f32,
+    #[allow(dead_code)]
     pub invert_steering: bool,
 }
 
@@ -370,8 +374,15 @@ pub fn key_code_label(key: u16) -> String {
 
 /// Applique la zone morte, l'expo cubique (identique G29) et convertit en CRSF 11-bit (172..1811).
 pub fn steering_to_crsf(raw_norm: f32, deadzone: f32, expo: f32, invert: bool) -> u16 {
+    if !raw_norm.is_finite() {
+        return CRSF_CHANNEL_MID;
+    }
     let clamped = raw_norm.clamp(-1.0, 1.0);
-    let dz = deadzone.clamp(0.0, 0.45);
+    let dz = if deadzone.is_finite() {
+        deadzone.clamp(0.0, 0.45)
+    } else {
+        0.0
+    };
     let abs_v = clamped.abs();
     let scaled = if abs_v <= dz {
         0.0
@@ -380,7 +391,11 @@ pub fn steering_to_crsf(raw_norm: f32, deadzone: f32, expo: f32, invert: bool) -
         mag.copysign(clamped)
     };
 
-    let e = expo.clamp(0.0, 0.8);
+    let e = if expo.is_finite() {
+        expo.clamp(0.0, 0.8)
+    } else {
+        0.0
+    };
     let curved = scaled * (1.0 - e + e * (scaled * scaled));
     let directed = if invert { -curved } else { curved };
 
@@ -389,6 +404,9 @@ pub fn steering_to_crsf(raw_norm: f32, deadzone: f32, expo: f32, invert: bool) -
     } else {
         CRSF_CHANNEL_MID as f32 - directed * (CRSF_CHANNEL_MAX - CRSF_CHANNEL_MID) as f32
     };
+    if !crsf.is_finite() {
+        return CRSF_CHANNEL_MID;
+    }
     (crsf.round() as u16).clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX)
 }
 
@@ -400,7 +418,14 @@ pub fn throttle_to_crsf(
     gear: i8,
     limits: GearSpeedLimits,
 ) -> (u8, u16) {
-    let dz = deadzone.clamp(0.0, 0.45);
+    if !throttle_norm.is_finite() {
+        return (0, CRSF_CHANNEL_MID);
+    }
+    let dz = if deadzone.is_finite() {
+        deadzone.clamp(0.0, 0.45)
+    } else {
+        0.0
+    };
     let clamped = throttle_norm.clamp(0.0, 1.0);
     let active = if clamped <= dz {
         0.0
@@ -430,7 +455,14 @@ pub fn throttle_to_crsf(
 
 /// Normalise la gâchette frein [0.0..1.0] et convertit en CRSF (992..1811).
 pub fn brake_to_crsf(brake_norm: f32, deadzone: f32) -> (u8, u16) {
-    let dz = deadzone.clamp(0.0, 0.45);
+    if !brake_norm.is_finite() {
+        return (0, CRSF_CHANNEL_MID);
+    }
+    let dz = if deadzone.is_finite() {
+        deadzone.clamp(0.0, 0.45)
+    } else {
+        0.0
+    };
     let clamped = brake_norm.clamp(0.0, 1.0);
     let active = if clamped <= dz {
         0.0
@@ -645,20 +677,20 @@ impl AxisRange {
     }
 
     fn normalized_signed(&self) -> f32 {
-        let span = (self.max - self.min) as f32;
+        let span = self.max as f64 - self.min as f64;
         if span <= 0.0 {
             return 0.0;
         }
-        let mid = (self.max as f32 + self.min as f32) * 0.5;
-        ((self.current as f32 - mid) / (span * 0.5)).clamp(-1.0, 1.0)
+        let mid = (self.max as f64 + self.min as f64) * 0.5;
+        (((self.current as f64 - mid) / (span * 0.5)) as f32).clamp(-1.0, 1.0)
     }
 
     fn normalized_unsigned(&self) -> f32 {
-        let span = (self.max - self.min) as f32;
+        let span = self.max as f64 - self.min as f64;
         if span <= 0.0 {
             return 0.0;
         }
-        ((self.current - self.min) as f32 / span).clamp(0.0, 1.0)
+        (((self.current as f64 - self.min as f64) / span) as f32).clamp(0.0, 1.0)
     }
 }
 
@@ -706,6 +738,19 @@ impl OpenEvdevGamepad {
             ..Default::default()
         });
 
+        // Sécurité evdev : certaines manettes exposent les gâchettes en plage signée (-32767..32767)
+        // avec `absinfo.value == 0` avant le premier appui, ce qui donnerait 50% de gaz/frein au repos.
+        let initial_throttle_val = if throttle_info.minimum < 0 && throttle_info.value == 0 {
+            throttle_info.minimum
+        } else {
+            throttle_info.value
+        };
+        let initial_brake_val = if brake_info.minimum < 0 && brake_info.value == 0 {
+            brake_info.minimum
+        } else {
+            brake_info.value
+        };
+
         Ok(Self {
             file,
             info,
@@ -719,12 +764,12 @@ impl OpenEvdevGamepad {
             throttle_axis: AxisRange::centered(
                 throttle_info.minimum,
                 throttle_info.maximum,
-                throttle_info.value,
+                initial_throttle_val,
             ),
             brake_axis: AxisRange::centered(
                 brake_info.minimum,
                 brake_info.maximum,
-                brake_info.value,
+                initial_brake_val,
             ),
             clutch_pressed: false,
         })
@@ -1388,6 +1433,15 @@ impl OpenGamepad {
             Self::Evdev(e) => e.clutch_pressed,
         }
     }
+
+    fn is_input_stale(&self) -> bool {
+        match self {
+            Self::IbexHidraw(h) => {
+                h.last_report_at.elapsed() > Duration::from_millis(IBEX_STALE_RC_STOP_MS)
+            }
+            Self::Evdev(_) => false,
+        }
+    }
 }
 
 // =========================================================================
@@ -1414,9 +1468,6 @@ impl SteamControllerWorker {
         g29_state_opt: Option<Arc<Mutex<G29State>>>,
         telemetry_state_opt: Option<Arc<Mutex<TelemetryState>>>,
     ) -> Result<Self> {
-        let socket = UdpSocket::bind("0.0.0.0:0")?;
-        socket.set_nonblocking(true)?;
-
         let trimmed_ip = target_ip.trim();
         let host_port = format!("{}:{}", trimmed_ip, target_port);
         let target: SocketAddr = if let Ok(ip) = trimmed_ip.parse::<std::net::IpAddr>() {
@@ -1430,6 +1481,9 @@ impl SteamControllerWorker {
                 .or_else(|| addrs.into_iter().next())
                 .ok_or_else(|| anyhow!("Impossible de résoudre la cible contrôleur {}", host_port))?
         };
+        let bind_addr = if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let socket = UdpSocket::bind(bind_addr)?;
+        socket.set_nonblocking(true)?;
 
         let mut initial_state = SteamControllerState::default();
         initial_state.vibration_pct = vibration_pct.load(Ordering::Acquire).min(100);
@@ -1468,6 +1522,40 @@ impl SteamControllerWorker {
         Arc::clone(&self.state)
     }
 
+    fn send_safe_disarm_burst(socket: &UdpSocket, target: SocketAddr, count: usize) {
+        let safe_frame = encode_rc_frame(
+            CRSF_CHANNEL_MID,
+            CRSF_CHANNEL_MID,
+            CRSF_CHANNEL_MID,
+            CRSF_CHANNEL_MID,
+            false,
+            0,
+        );
+        for i in 0..count {
+            for attempt in 0..3 {
+                match socket.send_to(safe_frame.as_bytes(), target) {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && attempt < 2 => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => {
+                        if i == 0 {
+                            log::warn!(
+                                "[Steam Controller] Échec envoi trame désarmement vers {} : {}",
+                                target,
+                                e
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+            if i + 1 < count {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_loop(
         socket: UdpSocket,
@@ -1484,13 +1572,14 @@ impl SteamControllerWorker {
         stop_flag: Arc<AtomicBool>,
     ) {
         let mut gamepad: Option<OpenGamepad> = None;
-        let mut last_scan = Instant::now() - Duration::from_secs(10);
-        let mut last_src_sync = Instant::now() - Duration::from_secs(10);
+        let mut last_scan: Option<Instant> = None;
+        let mut last_src_sync: Option<Instant> = None;
         let mut last_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
         let mut pressed_keys: Vec<u16> = Vec::with_capacity(16);
         let mut haptics = SteamHapticsSynthesizer::new();
-        let mut last_haptics_tick = Instant::now() - Duration::from_millis(HAPTICS_INTERVAL_MS);
+        let mut last_haptics_tick: Option<Instant> = None;
         let mut rumble_is_zero = true;
+        let mut consecutive_send_errors: u32 = 0;
 
         // Garde RAII garantissant l'envoi d'une trame neutre désarmée même en cas de panic! du worker.
         struct DisarmOnDrop<'a> {
@@ -1503,15 +1592,7 @@ impl SteamControllerWorker {
                 if ControlSource::from_u8(self.active_source.load(Ordering::Acquire))
                     == ControlSource::SteamController
                 {
-                    let safe_frame = encode_rc_frame(
-                        CRSF_CHANNEL_MID,
-                        CRSF_CHANNEL_MID,
-                        CRSF_CHANNEL_MID,
-                        CRSF_CHANNEL_MID,
-                        false,
-                        0,
-                    );
-                    let _ = self.socket.send_to(safe_frame.as_bytes(), self.target);
+                    SteamControllerWorker::send_safe_disarm_burst(self.socket, self.target, 2);
                 }
             }
         }
@@ -1527,25 +1608,37 @@ impl SteamControllerWorker {
         let mut last_sent_gears = gear_speed_limits.lock().sanitized();
         let init_gears_cmd = encode_gears_command(last_sent_gears);
         let _ = socket.send_to(init_gears_cmd.as_bytes(), target);
+        let mut last_gears_sync = Some(Instant::now());
 
         while !stop_flag.load(Ordering::Acquire) {
             let loop_start = Instant::now();
             let desired_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
             let current_gears = gear_speed_limits.lock().sanitized();
-            if current_gears != last_sent_gears {
+            let is_local_armed = state.lock().armed;
+            let gears_due = last_gears_sync
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(GEARS_RESYNC_INTERVAL_MS));
+            if current_gears != last_sent_gears || (!is_local_armed && gears_due) {
+                let changed = current_gears != last_sent_gears;
                 last_sent_gears = current_gears;
+                last_gears_sync = Some(Instant::now());
                 let gears_cmd = encode_gears_command(current_gears);
                 let _ = socket.send_to(gears_cmd.as_bytes(), target);
-                log::info!(
-                    "[Contrôleur] Vitesses CRSF synchronisées vers {} : {}",
-                    target,
-                    gears_cmd.trim()
-                );
+                if changed {
+                    log::info!(
+                        "[Contrôleur] Vitesses CRSF synchronisées vers {} : {}",
+                        target,
+                        gears_cmd.trim()
+                    );
+                }
             }
             let mut haptics_force_tick = false;
 
             // 1. Changement de source actif (G29 <-> Steam Controller)
             if desired_source != last_source {
+                if last_source == ControlSource::SteamController {
+                    // Garantir un neutre désarmé avant de rendre la main au G29
+                    Self::send_safe_disarm_burst(&socket, target, 2);
+                }
                 last_source = desired_source;
                 haptics.reset();
                 if let Some(ref mut gp) = gamepad {
@@ -1556,8 +1649,10 @@ impl SteamControllerWorker {
                     let mut st = state.lock();
                     st.armed = false;
                     st.gear = 0;
+                    st.steering_norm = 0.0;
                     st.throttle_pct = 0;
                     st.brake_pct = 0;
+                    st.clutch_pct = 0;
                     st.steer_crsf = CRSF_CHANNEL_MID;
                     st.throttle_crsf = CRSF_CHANNEL_MID;
                     st.brake_crsf = CRSF_CHANNEL_MID;
@@ -1568,17 +1663,20 @@ impl SteamControllerWorker {
                 }
                 let cmd = encode_src_command(desired_source);
                 let _ = socket.send_to(cmd.as_bytes(), target);
-                last_src_sync = Instant::now();
+                last_src_sync = Some(Instant::now());
                 log::info!(
                     "[Contrôleur] Bascule source envoyée vers {} : {}",
                     target,
                     cmd.trim()
                 );
-            } else if last_src_sync.elapsed() >= Duration::from_millis(SRC_RESYNC_INTERVAL_MS) {
+            } else if last_src_sync
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(SRC_RESYNC_INTERVAL_MS))
+            {
                 // Resynchroniser si la RP2350 (après reboot ou paquet UDP perdu) n'est pas sur la source attendue
                 let needs_resync = if let Some(ref g29_st) = g29_state_opt {
                     let g = g29_st.lock();
-                    g.is_live() && !g.armed && g.remote_source != desired_source
+                    (!g.is_live() && desired_source == ControlSource::SteamController)
+                        || (g.is_live() && !g.armed && g.remote_source != desired_source)
                 } else {
                     desired_source == ControlSource::SteamController
                 };
@@ -1586,14 +1684,15 @@ impl SteamControllerWorker {
                     let cmd = encode_src_command(desired_source);
                     let _ = socket.send_to(cmd.as_bytes(), target);
                 }
-                last_src_sync = Instant::now();
+                last_src_sync = Some(Instant::now());
             }
 
             // 2. Découverte / reconnexion à chaud du Steam Controller (HIDRAW Ibex natif ou evdev)
             if gamepad.is_none()
-                && last_scan.elapsed() >= Duration::from_millis(DEVICE_RESCAN_INTERVAL_MS)
+                && last_scan
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(DEVICE_RESCAN_INTERVAL_MS))
             {
-                last_scan = Instant::now();
+                last_scan = Some(Instant::now());
                 if let Some(opened) = OpenGamepad::open_best(cfg.device_override.as_deref()) {
                     log::info!("[Steam Controller] Connecté : {}", opened.summary_log());
                     let mut st = state.lock();
@@ -1629,20 +1728,7 @@ impl SteamControllerWorker {
                 // Sécurité critique (< 5 ms) : envoyer immédiatement 3 trames désarmées avant même
                 // l'expiration du watchdog 400 ms sur la RP2350.
                 if desired_source == ControlSource::SteamController {
-                    let safe_frame = encode_rc_frame(
-                        CRSF_CHANNEL_MID,
-                        CRSF_CHANNEL_MID,
-                        CRSF_CHANNEL_MID,
-                        CRSF_CHANNEL_MID,
-                        false,
-                        0,
-                    );
-                    for i in 0..3 {
-                        let _ = socket.send_to(safe_frame.as_bytes(), target);
-                        if i < 2 {
-                            thread::sleep(Duration::from_millis(2));
-                        }
-                    }
+                    Self::send_safe_disarm_burst(&socket, target, 3);
                 }
 
                 let mut st = state.lock();
@@ -1664,16 +1750,19 @@ impl SteamControllerWorker {
 
             // 4. Traitement axes, boîte séquentielle, boutons cockpit & émission $RC à 100 Hz
             if let Some(ref gp) = gamepad {
+                let menu_open = control.is_vr_menu_open();
                 let steer_norm = gp.steer_norm();
-                let throttle_norm = gp.throttle_norm();
+                // Sécurité : couper l'accélérateur lorsque le Menu Rapide VR est ouvert
+                let throttle_norm = if menu_open { 0.0 } else { gp.throttle_norm() };
                 let brake_norm = gp.brake_norm();
                 let clutch_pressed = gp.clutch_pressed();
 
+                let invert_steering = control.invert_steering();
                 let steer_crsf = steering_to_crsf(
                     steer_norm,
                     cfg.steering_deadzone,
                     cfg.steering_expo,
-                    cfg.invert_steering,
+                    invert_steering,
                 );
                 let (brake_pct, brake_crsf) = brake_to_crsf(brake_norm, cfg.trigger_deadzone);
                 let clutch_pct = if clutch_pressed { 100 } else { 0 };
@@ -1685,6 +1774,7 @@ impl SteamControllerWorker {
 
                 if desired_source == ControlSource::SteamController {
                     // Mode actif : armement, boîte séquentielle, raccourcis cockpit et émission $RC 100 Hz
+                    let mut deferred_actions: Vec<DeferredControlAction> = Vec::new();
                     let (armed, gear, throttle_crsf) = {
                         let mut st = state.lock();
                         let (pre_throt_pct, _) = throttle_to_crsf(
@@ -1695,18 +1785,24 @@ impl SteamControllerWorker {
                             current_gears,
                         );
                         let gas_released = pre_throt_pct == 0;
+                        let mut just_armed = false;
 
                         for &key in &pressed_keys {
                             st.last_button = key_code_label(key);
                             st.last_button_at = Some(Instant::now());
-                            if Self::handle_key_press(
+                            let (trig_hap, action) = Self::handle_key_press_locked(
                                 key,
                                 gas_released,
+                                menu_open,
+                                &mut just_armed,
                                 &mut st,
-                                &control,
                                 &mut haptics,
-                            ) {
+                            );
+                            if trig_hap {
                                 haptics_force_tick = true;
+                            }
+                            if let Some(act) = action {
+                                deferred_actions.push(act);
                             }
                         }
                         if clutch_pressed && st.clutch_pct == 0 {
@@ -1733,22 +1829,49 @@ impl SteamControllerWorker {
                         (st.armed, st.gear, throt_crsf)
                     };
 
-                    let frame = encode_rc_frame(
-                        steer_crsf,
-                        throttle_crsf,
-                        brake_crsf,
-                        clutch_crsf,
-                        armed,
-                        gear,
-                    );
-                    match socket.send_to(frame.as_bytes(), target) {
-                        Ok(_) => {
-                            let mut st = state.lock();
-                            st.packets_sent = st.packets_sent.wrapping_add(1);
+                    // Exécuter les actions EngineControlHandle HORS du verrou `state.lock()` (pas de lock imbriqué)
+                    for act in deferred_actions {
+                        if let Some(toast) = Self::execute_control_action(act, &control) {
+                            state.lock().set_toast(toast);
                         }
-                        Err(_) => {
-                            let mut st = state.lock();
-                            st.send_errors = st.send_errors.wrapping_add(1);
+                    }
+
+                    // Sécurité watchdog RP2350 : si aucun rapport HID frais depuis >120 ms, ne plus envoyer $RC
+                    if !gp.is_input_stale() {
+                        let frame = encode_rc_frame(
+                            steer_crsf,
+                            throttle_crsf,
+                            brake_crsf,
+                            clutch_crsf,
+                            armed,
+                            gear,
+                        );
+                        match socket.send_to(frame.as_bytes(), target) {
+                            Ok(_) => {
+                                consecutive_send_errors = 0;
+                                let mut st = state.lock();
+                                st.packets_sent = st.packets_sent.wrapping_add(1);
+                            }
+                            Err(e) => {
+                                consecutive_send_errors = consecutive_send_errors.saturating_add(1);
+                                let mut st = state.lock();
+                                st.send_errors = st.send_errors.wrapping_add(1);
+                                if consecutive_send_errors == CONSECUTIVE_SEND_ERR_DISARM {
+                                    if st.armed {
+                                        st.armed = false;
+                                        st.gear = 0;
+                                        st.throttle_crsf = CRSF_CHANNEL_MID;
+                                        haptics.on_disarm();
+                                        haptics_force_tick = true;
+                                    }
+                                    st.set_toast("HUB OFFLINE / FAILSAFE");
+                                    log::warn!(
+                                        "[Steam Controller] Erreurs UDP persistantes vers {} ({}) : désarmement local !",
+                                        target,
+                                        e
+                                    );
+                                }
+                            }
                         }
                     }
                 } else {
@@ -1787,9 +1910,11 @@ impl SteamControllerWorker {
             }
             let vib_pct = vibration_pct.load(Ordering::Acquire).min(100);
             if haptics_force_tick
-                || last_haptics_tick.elapsed() >= Duration::from_millis(HAPTICS_INTERVAL_MS)
+                || last_haptics_tick
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(HAPTICS_INTERVAL_MS))
             {
-                last_haptics_tick = Instant::now();
+                let now_tick = Instant::now();
+                last_haptics_tick = Some(now_tick);
                 let roughness = telemetry_state_opt
                     .as_ref()
                     .map(|t| t.lock().effective_terrain_roughness())
@@ -1805,7 +1930,7 @@ impl SteamControllerWorker {
                     )
                 };
                 let (left, right) = haptics.compute(
-                    last_haptics_tick,
+                    now_tick,
                     desired_source == ControlSource::SteamController,
                     connected,
                     armed,
@@ -1846,42 +1971,38 @@ impl SteamControllerWorker {
         if ControlSource::from_u8(active_source.load(Ordering::Acquire))
             == ControlSource::SteamController
         {
-            let safe_frame = encode_rc_frame(
-                CRSF_CHANNEL_MID,
-                CRSF_CHANNEL_MID,
-                CRSF_CHANNEL_MID,
-                CRSF_CHANNEL_MID,
-                false,
-                0,
-            );
-            let _ = socket.send_to(safe_frame.as_bytes(), target);
+            Self::send_safe_disarm_burst(&socket, target, 2);
         }
         log::info!("[Steam Controller] Thread contrôleur arrêté.");
     }
 
-    /// Retourne `true` si un événement haptique immédiat (armement, désarmement, passage de rapport) a été déclenché.
-    fn handle_key_press(
+    /// Retourne `(trigger_haptics, Option<DeferredControlAction>)`.
+    fn handle_key_press_locked(
         key: u16,
         gas_released: bool,
+        menu_open: bool,
+        just_armed: &mut bool,
         st: &mut SteamControllerState,
-        control: &EngineControlHandle,
         haptics: &mut SteamHapticsSynthesizer,
-    ) -> bool {
+    ) -> (bool, Option<DeferredControlAction>) {
         match key {
-            // Armement / Désarmement (Start / Menu) — même règle de sécurité que R2 sur G29
+            // Armement / Désarmement (Start / Menu) — désarmement toujours autorisé, armement bloqué si menu VR ouvert
             BTN_START => {
                 if st.armed {
                     st.armed = false;
                     st.set_toast("DESARME");
                     haptics.on_disarm();
                     log::info!("[Steam Controller] Véhicule DÉSARMÉ (Menu/Start).");
-                    return true;
+                    return (true, None);
+                } else if menu_open {
+                    st.set_toast("FERMER MENU VR");
                 } else if st.gear == 0 && gas_released {
                     st.armed = true;
+                    *just_armed = true;
                     st.set_toast("ARME (SC)");
                     haptics.on_arm();
                     log::info!("[Steam Controller] Véhicule ARMÉ (Menu/Start).");
-                    return true;
+                    return (true, None);
                 } else {
                     st.set_toast("ARM REFUSE (N+GAZ 0)");
                     log::warn!(
@@ -1890,89 +2011,131 @@ impl SteamControllerWorker {
                 }
             }
             // Boîte séquentielle : Monter un rapport (RB ou Palette arrière droite R4)
-            BTN_TR | BTN_GRIPR => {
-                if st.gear < 3 && !(st.gear < 0 && !gas_released) {
+            // Bloque N -> 1 sous gaz (st.gear == 0 && !gas_released), autorise toujours R -> N,
+            // et interdit le changement de rapport pendant l'ouverture du menu VR ou dans le même tick que l'armement.
+            BTN_TR | BTN_GRIPR if !menu_open && !*just_armed => {
+                if st.gear < 3 && !(st.gear == 0 && !gas_released) {
                     st.gear += 1;
                     let lbl = st.gear_label();
                     st.set_toast(format!("RAPPORT {}", lbl));
                     if st.armed {
                         haptics.on_shift(1);
-                        return true;
+                        return (true, None);
                     }
+                } else if st.gear == 0 && !gas_released {
+                    st.set_toast("RELACHER GAZ (N->1)");
                 }
             }
             // Boîte séquentielle : Rétrograder (LB ou Palette arrière gauche L4)
-            BTN_TL | BTN_GRIPL => {
-                if st.gear > -1 && !(st.gear <= 0 && !gas_released) {
+            // Bloque N -> R sous gaz (st.gear == 0 && !gas_released), autorise toujours 1 -> N.
+            BTN_TL | BTN_GRIPL if !menu_open && !*just_armed => {
+                if st.gear > -1 && !(st.gear == 0 && !gas_released) {
                     st.gear -= 1;
                     let lbl = st.gear_label();
                     st.set_toast(format!("RAPPORT {}", lbl));
                     if st.armed {
                         haptics.on_shift(-1);
-                        return true;
+                        return (true, None);
                     }
+                } else if st.gear == 0 && !gas_released {
+                    st.set_toast("RELACHER GAZ (N->R)");
                 }
             }
-            // Actions Cockpit & Menu Rapide VR (identiques au mapping G29)
-            BTN_SELECT => {
-                let open = control.toggle_vr_menu();
-                st.set_toast(if open { "MENU VR ON" } else { "MENU VR OFF" });
+            // Actions Cockpit & Menu Rapide VR (exécutées hors du verrou `state.lock()`)
+            BTN_SELECT => return (false, Some(DeferredControlAction::ToggleVrMenu)),
+            BTN_SOUTH if menu_open => return (false, Some(DeferredControlAction::VrMenuActivate)),
+            BTN_EAST if menu_open => return (false, Some(DeferredControlAction::VrMenuClose)),
+            BTN_DPAD_UP if menu_open => return (false, Some(DeferredControlAction::VrMenuMove(-1))),
+            BTN_DPAD_DOWN if menu_open => {
+                return (false, Some(DeferredControlAction::VrMenuMove(1)))
             }
-            BTN_SOUTH if control.is_vr_menu_open() => {
-                control.vr_menu_activate();
+            BTN_DPAD_LEFT if menu_open => {
+                return (false, Some(DeferredControlAction::VrMenuAdjust(-1)))
             }
-            BTN_EAST if control.is_vr_menu_open() => {
-                control.close_vr_menu();
-                st.set_toast("MENU VR OFF");
-            }
-            BTN_DPAD_UP if control.is_vr_menu_open() => {
-                control.vr_menu_move(-1);
-            }
-            BTN_DPAD_DOWN if control.is_vr_menu_open() => {
-                control.vr_menu_move(1);
-            }
-            BTN_DPAD_LEFT if control.is_vr_menu_open() => {
-                control.vr_menu_adjust(-1);
-            }
-            BTN_DPAD_RIGHT if control.is_vr_menu_open() => {
-                control.vr_menu_adjust(1);
+            BTN_DPAD_RIGHT if menu_open => {
+                return (false, Some(DeferredControlAction::VrMenuAdjust(1)))
             }
             BTN_SOUTH | BTN_THUMBR | BTN_MODE => {
-                control.request_recenter();
-                st.set_toast("TARE HT OK");
+                return (false, Some(DeferredControlAction::Recenter))
             }
-            BTN_EAST => {
-                let now_rec = control.toggle_dvr();
-                st.set_toast(if now_rec { "DVR REC" } else { "DVR STOP" });
-            }
-            BTN_NORTH => {
-                let now_on = control.toggle_telemetry();
-                st.set_toast(if now_on { "OSD ON" } else { "OSD OFF" });
-            }
-            BTN_WEST => {
-                let mode_lbl = control.cycle_projection_mode();
-                st.set_toast(format!("PROJ: {}", mode_lbl));
-            }
-            BTN_DPAD_UP => {
-                control.adjust_head_trim(0.0, 1.0);
-                st.set_toast("TILT +1");
-            }
+            BTN_EAST => return (false, Some(DeferredControlAction::ToggleDvr)),
+            BTN_NORTH => return (false, Some(DeferredControlAction::ToggleTelemetry)),
+            BTN_WEST => return (false, Some(DeferredControlAction::CycleProjection)),
+            BTN_DPAD_UP => return (false, Some(DeferredControlAction::Trim(0.0, 1.0, "TILT +1"))),
             BTN_DPAD_DOWN => {
-                control.adjust_head_trim(0.0, -1.0);
-                st.set_toast("TILT -1");
+                return (false, Some(DeferredControlAction::Trim(0.0, -1.0, "TILT -1")))
             }
             BTN_DPAD_LEFT => {
-                control.adjust_head_trim(-1.0, 0.0);
-                st.set_toast("PAN -1");
+                return (false, Some(DeferredControlAction::Trim(-1.0, 0.0, "PAN -1")))
             }
             BTN_DPAD_RIGHT => {
-                control.adjust_head_trim(1.0, 0.0);
-                st.set_toast("PAN +1");
+                return (false, Some(DeferredControlAction::Trim(1.0, 0.0, "PAN +1")))
             }
             _ => {}
         }
-        false
+        (false, None)
     }
+
+    fn execute_control_action(
+        action: DeferredControlAction,
+        control: &EngineControlHandle,
+    ) -> Option<String> {
+        match action {
+            DeferredControlAction::ToggleVrMenu => {
+                let open = control.toggle_vr_menu();
+                Some(if open { "MENU VR ON" } else { "MENU VR OFF" }.to_string())
+            }
+            DeferredControlAction::VrMenuActivate => {
+                control.vr_menu_activate();
+                None
+            }
+            DeferredControlAction::VrMenuClose => {
+                let closed = control.close_vr_menu();
+                Some(if closed { "MENU VR OFF" } else { "RETOUR MENU" }.to_string())
+            }
+            DeferredControlAction::VrMenuMove(delta) => {
+                control.vr_menu_move(delta as isize);
+                None
+            }
+            DeferredControlAction::VrMenuAdjust(delta) => {
+                control.vr_menu_adjust(delta);
+                None
+            }
+            DeferredControlAction::Recenter => {
+                control.request_recenter();
+                Some("TARE HT OK".to_string())
+            }
+            DeferredControlAction::ToggleDvr => {
+                let now_rec = control.toggle_dvr();
+                Some(if now_rec { "DVR REC" } else { "DVR STOP" }.to_string())
+            }
+            DeferredControlAction::ToggleTelemetry => {
+                let now_on = control.toggle_telemetry();
+                Some(if now_on { "OSD ON" } else { "OSD OFF" }.to_string())
+            }
+            DeferredControlAction::CycleProjection => {
+                let mode_lbl = control.cycle_projection_mode();
+                Some(format!("PROJ: {}", mode_lbl))
+            }
+            DeferredControlAction::Trim(pan, tilt, label) => {
+                control.adjust_head_trim(pan, tilt);
+                Some(label.to_string())
+            }
+        }
+    }
+}
+
+enum DeferredControlAction {
+    ToggleVrMenu,
+    VrMenuActivate,
+    VrMenuClose,
+    VrMenuMove(i32),
+    VrMenuAdjust(i32),
+    Recenter,
+    ToggleDvr,
+    ToggleTelemetry,
+    CycleProjection,
+    Trim(f32, f32, &'static str),
 }
 
 impl Drop for SteamControllerWorker {
@@ -2223,5 +2386,112 @@ mod tests {
         // 7. Contribution rugosité terrain sur les deux moteurs (même gaz à 0)
         let (t_l, t_r) = h.compute(t_drv, true, true, true, 1, 0, 0, 220, 80);
         assert!(t_l > 0 && t_r > 0);
+    }
+
+    #[test]
+    fn test_nan_and_infinite_inputs_fail_safe_to_neutral() {
+        let def = GearSpeedLimits::default();
+        assert_eq!(
+            steering_to_crsf(f32::NAN, 0.08, 0.25, false),
+            CRSF_CHANNEL_MID
+        );
+        assert_eq!(
+            steering_to_crsf(f32::INFINITY, 0.08, 0.25, false),
+            CRSF_CHANNEL_MID
+        );
+        assert_eq!(
+            throttle_to_crsf(f32::NAN, 0.05, true, 3, def),
+            (0, CRSF_CHANNEL_MID)
+        );
+        assert_eq!(brake_to_crsf(f32::NAN, 0.05), (0, CRSF_CHANNEL_MID));
+    }
+
+    #[test]
+    fn test_axis_range_full_i32_bounds_no_overflow() {
+        let axis = AxisRange::centered(i32::MIN, i32::MAX, 0);
+        assert!(axis.normalized_signed().abs() < 1e-4);
+        assert!((axis.normalized_unsigned() - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_gear_interlocks_and_vr_menu_safety() {
+        let mut st = SteamControllerState::default();
+        let mut haptics = SteamHapticsSynthesizer::new();
+        let mut just_armed = false;
+
+        // N -> 1 sous gaz : BLOQUÉ
+        st.gear = 0;
+        SteamControllerWorker::handle_key_press_locked(
+            BTN_TR,
+            false,
+            false,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert_eq!(st.gear, 0);
+
+        // R -> N sous gaz : AUTORISÉ (toujours pouvoir revenir au neutre)
+        st.gear = -1;
+        SteamControllerWorker::handle_key_press_locked(
+            BTN_TR,
+            false,
+            false,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert_eq!(st.gear, 0);
+
+        // N -> R sous gaz : BLOQUÉ
+        SteamControllerWorker::handle_key_press_locked(
+            BTN_TL,
+            false,
+            false,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert_eq!(st.gear, 0);
+
+        // Armement + montée de rapport dans le même tick : rapport bloqué
+        SteamControllerWorker::handle_key_press_locked(
+            BTN_START,
+            true,
+            false,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert!(st.armed && just_armed);
+        SteamControllerWorker::handle_key_press_locked(
+            BTN_TR,
+            true,
+            false,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert_eq!(st.gear, 0);
+
+        // Menu VR ouvert : désarmement toujours autorisé, ré-armement bloqué
+        SteamControllerWorker::handle_key_press_locked(
+            BTN_START,
+            true,
+            true,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert!(!st.armed);
+        SteamControllerWorker::handle_key_press_locked(
+            BTN_START,
+            true,
+            true,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert!(!st.armed);
     }
 }
