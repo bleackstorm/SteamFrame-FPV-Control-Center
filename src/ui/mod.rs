@@ -73,6 +73,9 @@ pub struct SteamFrameGpuiApp {
     dvr_file_size_bytes: u64,
     dvr_frames_recorded: u64,
     dvr_filename: String,
+    replay_buffered_bytes: u64,
+    replay_status_text: String,
+    dmabuf_active: bool,
     video_fps: f32,
     video_jitter_ms: f32,
     video_dropped_frames: u64,
@@ -148,6 +151,9 @@ impl SteamFrameGpuiApp {
             dvr_file_size_bytes: 0,
             dvr_frames_recorded: 0,
             dvr_filename: String::new(),
+            replay_buffered_bytes: 0,
+            replay_status_text: String::new(),
+            dmabuf_active: false,
             video_fps: 0.0,
             video_jitter_ms: 0.0,
             video_dropped_frames: 0,
@@ -254,8 +260,15 @@ impl SteamFrameGpuiApp {
                 self.video_decoder_name = mon.video_decoder_name.clone();
                 changed = true;
             }
-            if self.video_frames_total != mon.video_frames_total {
+            if self.video_frames_total != mon.video_frames_total
+                || self.replay_buffered_bytes != mon.replay_buffered_bytes
+                || self.replay_status_text != mon.replay_status_text
+                || self.dmabuf_active != mon.dmabuf_active
+            {
                 self.video_frames_total = mon.video_frames_total;
+                self.replay_buffered_bytes = mon.replay_buffered_bytes;
+                self.replay_status_text = mon.replay_status_text.clone();
+                self.dmabuf_active = mon.dmabuf_active;
                 changed = true;
             }
             let pose_changed = (self.latest_pose.pan_deg - mon.latest_head_pose.pan_deg).abs()

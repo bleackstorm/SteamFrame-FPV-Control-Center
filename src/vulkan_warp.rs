@@ -4,22 +4,64 @@ use naga::back::spv;
 use naga::front::wgsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-/// Paramètres uniformes poussés au compute shader Vulkan via push constants (32 octets).
+/// Réglages d'amélioration d'image temps réel + stabilisation horizon + Stéréo 3D SBS sur GPU.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuImageEnhanceParams {
+    /// Décalage luminosité (`-0.5..=0.5`, défaut `0.0`).
+    pub brightness: f32,
+    /// Multiplicateur contraste (`0.5..=2.0`, défaut `1.0`).
+    pub contrast: f32,
+    /// Correction gamma (`0.5..=2.2`, défaut `1.0`).
+    pub gamma: f32,
+    /// Netteté adaptative CAS-lite (`0.0..=1.0`, défaut `0.0`).
+    pub sharpness: f32,
+    /// Angle de compensation de roulis horizon en radians (0.0 = désactivé).
+    pub horizon_roll_rad: f32,
+    /// Mode Caméra 3D Stéréo Side-by-Side (warp optique & horizon appliqués par moitié G/D).
+    pub stereo_sbs: bool,
+}
+
+impl Default for GpuImageEnhanceParams {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            gamma: 1.0,
+            sharpness: 0.0,
+            horizon_roll_rad: 0.0,
+            stereo_sbs: false,
+        }
+    }
+}
+
+/// Paramètres uniformes poussés au compute shader Vulkan via push constants (64 octets).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct GpuWarpPushConstants {
     pub width: u32,
     pub height: u32,
-    /// Bit 0 : 1 = NV12, 0 = RGBA ; Bit 1 : 1 = swap R/B (BGRA) ; Bit 2 : 1 = warp optique actif
+    /// Bit 0 : NV12 ; Bit 1 : swap R/B ; Bit 2 : warp optique ; Bit 3 : Stereo SBS ; Bit 4 : CAS sharpness
     pub format_flags: u32,
-    pub _pad: u32,
+    /// Stride plan Y (ou RGBA) en octets (0 = compact `width` pour NV12 ou `width*4` pour RGBA)
+    pub src_stride_y: u32,
     pub k1: f32,
     pub k2: f32,
     pub fov_scale: f32,
     pub aspect: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub gamma: f32,
+    pub sharpness: f32,
+    pub horizon_roll_rad: f32,
+    /// Offset en octets du plan UV pour NV12 (0 = `width * height`)
+    pub uv_offset_bytes: u32,
+    /// Stride plan UV en octets pour NV12 (0 = `width`)
+    pub src_stride_uv: u32,
+    pub _pad3: u32,
 }
 
 impl GpuWarpPushConstants {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         width: u32,
         height: u32,
@@ -28,8 +70,30 @@ impl GpuWarpPushConstants {
         k1: f32,
         k2: f32,
         fov_deg: f32,
+        enhance: GpuImageEnhanceParams,
     ) -> Self {
-        let warp_enabled = k1.abs() > 1e-4 || k2.abs() > 1e-4;
+        Self::with_strides(
+            width, height, is_nv12, swap_rb, k1, k2, fov_deg, enhance, 0, 0, 0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_strides(
+        width: u32,
+        height: u32,
+        is_nv12: bool,
+        swap_rb: bool,
+        k1: f32,
+        k2: f32,
+        fov_deg: f32,
+        enhance: GpuImageEnhanceParams,
+        src_stride_y: u32,
+        uv_offset_bytes: u32,
+        src_stride_uv: u32,
+    ) -> Self {
+        let warp_enabled =
+            k1.abs() > 1e-4 || k2.abs() > 1e-4 || enhance.horizon_roll_rad.abs() > 1e-4;
+        let sharp_enabled = enhance.sharpness > 1e-3;
         let mut flags = 0u32;
         if is_nv12 {
             flags |= 1;
@@ -40,8 +104,19 @@ impl GpuWarpPushConstants {
         if warp_enabled {
             flags |= 4;
         }
+        if enhance.stereo_sbs {
+            flags |= 8;
+        }
+        if sharp_enabled {
+            flags |= 16;
+        }
+        let effective_w = if enhance.stereo_sbs {
+            (width / 2).max(1)
+        } else {
+            width.max(1)
+        };
         let aspect = if height > 0 {
-            width as f32 / height as f32
+            effective_w as f32 / height as f32
         } else {
             16.0 / 9.0
         };
@@ -50,11 +125,19 @@ impl GpuWarpPushConstants {
             width,
             height,
             format_flags: flags,
-            _pad: 0,
+            src_stride_y,
             k1,
             k2,
             fov_scale,
             aspect,
+            brightness: enhance.brightness.clamp(-0.5, 0.5),
+            contrast: enhance.contrast.clamp(0.5, 2.0),
+            gamma: enhance.gamma.clamp(0.5, 2.2),
+            sharpness: enhance.sharpness.clamp(0.0, 1.0),
+            horizon_roll_rad: enhance.horizon_roll_rad.clamp(-0.8, 0.8),
+            uv_offset_bytes,
+            src_stride_uv,
+            _pad3: 0,
         }
     }
 
@@ -69,17 +152,30 @@ impl GpuWarpPushConstants {
     }
 }
 
-/// Shader WGSL de conversion NV12/RGBA -> RGBA/BGRA avec dé-distorsion optique bilinéaire sur GPU.
+/// Shader WGSL de conversion NV12/RGBA -> RGBA/BGRA avec :
+/// - Lecture stride-aware compatible buffers staging et DMA-BUF linéaires,
+/// - Dé-distorsion optique radiale bilinéaire (`k1`, `k2`, FOV),
+/// - Compensation de roulis horizon CRSF (rotation 2D),
+/// - Support Stéréo 3D Side-by-Side (warp indépendant par moitié G/D sans fuite de bord),
+/// - Amélioration d'image temps réel (CAS-lite netteté, luminosité, contraste, gamma).
 const NV12_WARP_WGSL: &str = r#"
 struct WarpParams {
     width: u32,
     height: u32,
     format_flags: u32,
-    _pad: u32,
+    src_stride_y: u32,
     k1: f32,
     k2: f32,
     fov_scale: f32,
     aspect: f32,
+    brightness: f32,
+    contrast: f32,
+    gamma: f32,
+    sharpness: f32,
+    horizon_roll_rad: f32,
+    uv_offset_bytes: u32,
+    src_stride_uv: u32,
+    _pad3: u32,
 };
 
 var<push_constant> params: WarpParams;
@@ -97,8 +193,9 @@ fn read_byte(byte_idx: u32) -> f32 {
 }
 
 fn fetch_rgba(x: u32, y: u32) -> vec4<f32> {
-    let idx = y * params.width + x;
-    let w = src_words[idx];
+    let stride = select(params.width * 4u, params.src_stride_y, params.src_stride_y > 0u);
+    let byte_idx = y * stride + x * 4u;
+    let w = src_words[byte_idx >> 2u];
     let r = f32(w & 0xFFu) / 255.0;
     let g = f32((w >> 8u) & 0xFFu) / 255.0;
     let b = f32((w >> 16u) & 0xFFu) / 255.0;
@@ -107,9 +204,13 @@ fn fetch_rgba(x: u32, y: u32) -> vec4<f32> {
 }
 
 fn fetch_nv12(x: u32, y: u32) -> vec4<f32> {
-    let y_idx = y * params.width + x;
+    let stride_y = select(params.width, params.src_stride_y, params.src_stride_y > 0u);
+    let uv_off = select(params.width * params.height, params.uv_offset_bytes, params.uv_offset_bytes > 0u);
+    let stride_uv = select(params.width, params.src_stride_uv, params.src_stride_uv > 0u);
+
+    let y_idx = y * stride_y + x;
     let y_val = read_byte(y_idx);
-    let uv_base = params.width * params.height + (y >> 1u) * params.width + ((x >> 1u) << 1u);
+    let uv_base = uv_off + (y >> 1u) * stride_uv + ((x >> 1u) << 1u);
     let u_val = read_byte(uv_base) - 0.5;
     let v_val = read_byte(uv_base + 1u) - 0.5;
 
@@ -128,6 +229,26 @@ fn sample_pixel(x: u32, y: u32, is_nv12: bool) -> vec4<f32> {
     return fetch_rgba(x, y);
 }
 
+fn sample_clamped_bilinear(src_u: f32, src_v: f32, min_x: u32, max_x: u32, is_nv12: bool) -> vec4<f32> {
+    let u_clamped = clamp(src_u, f32(min_x), f32(max_x));
+    let v_clamped = clamp(src_v, 0.0, f32(params.height - 1u));
+    let x0 = u32(floor(u_clamped));
+    let y0 = u32(floor(v_clamped));
+    let x1 = min(x0 + 1u, max_x);
+    let y1 = min(y0 + 1u, params.height - 1u);
+    let fx = u_clamped - f32(x0);
+    let fy = v_clamped - f32(y0);
+
+    let c00 = sample_pixel(x0, y0, is_nv12);
+    let c10 = sample_pixel(x1, y0, is_nv12);
+    let c01 = sample_pixel(x0, y1, is_nv12);
+    let c11 = sample_pixel(x1, y1, is_nv12);
+
+    let top = mix(c00, c10, fx);
+    let bot = mix(c01, c11, fx);
+    return mix(top, bot, fy);
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.width || gid.y >= params.height) {
@@ -137,16 +258,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_nv12 = (params.format_flags & 1u) != 0u;
     let swap_rb = (params.format_flags & 2u) != 0u;
     let warp_on = (params.format_flags & 4u) != 0u;
+    let is_sbs = (params.format_flags & 8u) != 0u;
+    let sharp_on = (params.format_flags & 16u) != 0u;
+
+    // Domaine horizontal effectif (image entière ou moitié gauche/droite en Stéréo SBS)
+    var min_x: u32 = 0u;
+    var max_x: u32 = params.width - 1u;
+    var region_w: u32 = params.width;
+    if (is_sbs && params.width >= 2u) {
+        let half_w = params.width >> 1u;
+        if (gid.x < half_w) {
+            min_x = 0u;
+            max_x = half_w - 1u;
+            region_w = half_w;
+        } else {
+            min_x = half_w;
+            max_x = params.width - 1u;
+            region_w = params.width - half_w;
+        }
+    }
 
     var color: vec4<f32>;
+    var sample_x: u32 = gid.x;
+    var sample_y: u32 = gid.y;
 
     if (!warp_on) {
         color = sample_pixel(gid.x, gid.y, is_nv12);
     } else {
-        let fw = f32(params.width);
+        let fw = f32(region_w);
         let fh = f32(params.height);
-        let nx = ((f32(gid.x) + 0.5) / fw) * 2.0 - 1.0;
-        let ny = ((f32(gid.y) + 0.5) / fh) * 2.0 - 1.0;
+        let local_x = f32(gid.x - min_x);
+        var nx = ((local_x + 0.5) / fw) * 2.0 - 1.0;
+        var ny = ((f32(gid.y) + 0.5) / fh) * 2.0 - 1.0;
+
+        // Compensation de roulis horizon CRSF (rotation 2D compensée par l'aspect)
+        if (abs(params.horizon_roll_rad) > 0.0001) {
+            let ca = cos(params.horizon_roll_rad);
+            let sa = sin(params.horizon_roll_rad);
+            let ax = nx * params.aspect;
+            let ay = ny;
+            nx = (ax * ca - ay * sa) / max(params.aspect, 0.01);
+            ny = ax * sa + ay * ca;
+        }
 
         let max_a = max(params.aspect, 1.0);
         let rx = nx * (params.aspect / max_a);
@@ -157,24 +310,44 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let poly = clamp(1.0 + params.k1 * r2 + params.k2 * r4, 0.25, 2.5);
         let factor = poly / params.fov_scale;
 
-        let src_u = clamp((nx * factor + 1.0) * 0.5, 0.0, 1.0) * (fw - 1.0);
+        let src_u = f32(min_x) + clamp((nx * factor + 1.0) * 0.5, 0.0, 1.0) * (fw - 1.0);
         let src_v = clamp((ny * factor + 1.0) * 0.5, 0.0, 1.0) * (fh - 1.0);
 
-        let x0 = u32(floor(src_u));
-        let y0 = u32(floor(src_v));
-        let x1 = min(x0 + 1u, params.width - 1u);
-        let y1 = min(y0 + 1u, params.height - 1u);
-        let fx = src_u - f32(x0);
-        let fy = src_v - f32(y0);
+        sample_x = u32(clamp(round(src_u), f32(min_x), f32(max_x)));
+        sample_y = u32(clamp(round(src_v), 0.0, fh - 1.0));
+        color = sample_clamped_bilinear(src_u, src_v, min_x, max_x, is_nv12);
+    }
 
-        let c00 = sample_pixel(x0, y0, is_nv12);
-        let c10 = sample_pixel(x1, y0, is_nv12);
-        let c01 = sample_pixel(x0, y1, is_nv12);
-        let c11 = sample_pixel(x1, y1, is_nv12);
+    // Netteté adaptative CAS-lite (unsharp mask 5-taps avec clamping anti-halo)
+    if (sharp_on) {
+        let xl = select(sample_x - 1u, min_x, sample_x <= min_x);
+        let xr = min(sample_x + 1u, max_x);
+        let yu = select(sample_y - 1u, 0u, sample_y == 0u);
+        let yd = min(sample_y + 1u, params.height - 1u);
 
-        let top = mix(c00, c10, fx);
-        let bot = mix(c01, c11, fx);
-        color = mix(top, bot, fy);
+        let n_l = sample_pixel(xl, sample_y, is_nv12).rgb;
+        let n_r = sample_pixel(xr, sample_y, is_nv12).rgb;
+        let n_u = sample_pixel(sample_x, yu, is_nv12).rgb;
+        let n_d = sample_pixel(sample_x, yd, is_nv12).rgb;
+
+        let blur = (n_l + n_r + n_u + n_d) * 0.25;
+        let lo = min(color.rgb, min(min(n_l, n_r), min(n_u, n_d)));
+        let hi = max(color.rgb, max(max(n_l, n_r), max(n_u, n_d)));
+        let sharp_rgb = color.rgb + (color.rgb - blur) * (params.sharpness * 1.4);
+        // Borne anti-ringing proche du voisinage local
+        let clamped = clamp(sharp_rgb, lo - vec3<f32>(0.08), hi + vec3<f32>(0.08));
+        color = vec4<f32>(clamp(clamped, vec3<f32>(0.0), vec3<f32>(1.0)), color.a);
+    }
+
+    // Luminosité, contraste & correction gamma temps réel
+    if (abs(params.brightness) > 0.001 || abs(params.contrast - 1.0) > 0.001 || abs(params.gamma - 1.0) > 0.001) {
+        var rgb = (color.rgb - vec3<f32>(0.5)) * params.contrast + vec3<f32>(0.5 + params.brightness);
+        rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        if (abs(params.gamma - 1.0) > 0.001) {
+            let inv_g = 1.0 / max(params.gamma, 0.1);
+            rgb = pow(rgb, vec3<f32>(inv_g));
+        }
+        color = vec4<f32>(rgb, color.a);
     }
 
     if (swap_rb) {
@@ -187,8 +360,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 /// Compile le shader WGSL en mots SPIR-V (Vulkan 1.1) via `naga` (0 outil externe requis).
 pub fn compile_warp_shader_spirv() -> Result<Vec<u32>> {
-    let module = wgsl::parse_str(NV12_WARP_WGSL)
-        .map_err(|e| anyhow!("Erreur parsing WGSL shader warp : {}", e.emit_to_string(NV12_WARP_WGSL)))?;
+    let module = wgsl::parse_str(NV12_WARP_WGSL).map_err(|e| {
+        anyhow!(
+            "Erreur parsing WGSL shader warp : {}",
+            e.emit_to_string(NV12_WARP_WGSL)
+        )
+    })?;
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::PUSH_CONSTANT);
     let info = validator
         .validate(&module)
@@ -203,13 +380,16 @@ pub fn compile_warp_shader_spirv() -> Result<Vec<u32>> {
     Ok(words)
 }
 
-/// Pipeline Vulkan Compute autonome : conversion NV12/RGBA + dé-distorsion bilinéaire vers une image `DEVICE_LOCAL`.
+/// Pipeline Vulkan Compute autonome : conversion NV12/RGBA + dé-distorsion bilinéaire +
+/// amélioration d'image (CAS/luminosité/contraste/gamma/horizon/SBS) vers une image `DEVICE_LOCAL`.
+/// Possède 2 descriptor sets permanents (slots staging) + 1 descriptor set dynamique pour DMA-BUF.
 pub struct VulkanWarpPipeline {
     pub descriptor_set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub pipeline: vk::Pipeline,
     pub descriptor_pool: vk::DescriptorPool,
     pub descriptor_sets: [vk::DescriptorSet; 2],
+    pub external_descriptor_set: vk::DescriptorSet,
     pub output_image: vk::Image,
     pub output_memory: vk::DeviceMemory,
     pub output_view: vk::ImageView,
@@ -362,24 +542,29 @@ impl VulkanWarpPipeline {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 2,
+                descriptor_count: 3,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: 2,
+                descriptor_count: 3,
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(2)
+            .max_sets(3)
             .pool_sizes(&pool_sizes);
         let descriptor_pool = unsafe { vk_device.create_descriptor_pool(&pool_info, None)? };
 
-        let set_layouts = [descriptor_set_layout, descriptor_set_layout];
+        let set_layouts = [
+            descriptor_set_layout,
+            descriptor_set_layout,
+            descriptor_set_layout,
+        ];
         let alloc_sets = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
             .set_layouts(&set_layouts);
         let sets_vec = unsafe { vk_device.allocate_descriptor_sets(&alloc_sets)? };
         let descriptor_sets = [sets_vec[0], sets_vec[1]];
+        let external_descriptor_set = sets_vec[2];
 
         for (i, &ds) in descriptor_sets.iter().enumerate() {
             let buf_info = [vk::DescriptorBufferInfo {
@@ -407,8 +592,21 @@ impl VulkanWarpPipeline {
             unsafe { vk_device.update_descriptor_sets(&writes, &[]) };
         }
 
+        // Initialise le binding image de sortie sur le 3e descriptor set (DMA-BUF)
+        let ext_img_desc = [vk::DescriptorImageInfo {
+            sampler: vk::Sampler::null(),
+            image_view: output_view,
+            image_layout: vk::ImageLayout::GENERAL,
+        }];
+        let ext_write = [vk::WriteDescriptorSet::default()
+            .dst_set(external_descriptor_set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&ext_img_desc)];
+        unsafe { vk_device.update_descriptor_sets(&ext_write, &[]) };
+
         log::info!(
-            "[VulkanWarp] Compute shader GPU initialisé ({}x{}, SPIR-V {} mots).",
+            "[VulkanWarp] Compute shader GPU initialisé ({}x{}, SPIR-V {} mots, CAS/Horizon/SBS/DMA-BUF prêts).",
             width,
             height,
             spirv.len()
@@ -420,6 +618,7 @@ impl VulkanWarpPipeline {
             pipeline,
             descriptor_pool,
             descriptor_sets,
+            external_descriptor_set,
             output_image,
             output_memory,
             output_view,
@@ -428,7 +627,30 @@ impl VulkanWarpPipeline {
         })
     }
 
-    /// Enregistre la passe Compute (NV12/RGBA + Warp bilinéaire) puis la copie GPU vers `target_image`.
+    /// Lie un `VkBuffer` externe (import DMA-BUF) sur le 3e descriptor set avant dispatch.
+    ///
+    /// # Safety
+    /// Le buffer doit rester vivant jusqu'à complétion de la fence du command buffer.
+    pub unsafe fn bind_external_buffer(
+        &self,
+        vk_device: &ash::Device,
+        external_buffer: vk::Buffer,
+        size: u64,
+    ) {
+        let buf_info = [vk::DescriptorBufferInfo {
+            buffer: external_buffer,
+            offset: 0,
+            range: size,
+        }];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(self.external_descriptor_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .buffer_info(&buf_info)];
+        vk_device.update_descriptor_sets(&writes, &[]);
+    }
+
+    /// Enregistre la passe Compute (NV12/RGBA + Warp bilinéaire + Enhance) sur le slot staging `slot_idx`.
     ///
     /// # Safety
     /// `cmd` doit être en état recording et `target_image` doit être une image Swapchain valide de taille `width x height`.
@@ -437,6 +659,43 @@ impl VulkanWarpPipeline {
         vk_device: &ash::Device,
         cmd: vk::CommandBuffer,
         slot_idx: usize,
+        target_image: vk::Image,
+        push: &GpuWarpPushConstants,
+    ) {
+        self.record_warp_and_copy_with_ds(
+            vk_device,
+            cmd,
+            self.descriptor_sets[slot_idx % 2],
+            target_image,
+            push,
+        );
+    }
+
+    /// Enregistre la passe Compute à partir d'un descriptor set externe (ex. DMA-BUF zéro-copie).
+    ///
+    /// # Safety
+    /// `cmd` doit être en état recording et `external_descriptor_set` doit pointer vers un buffer valide.
+    pub unsafe fn record_warp_and_copy_external(
+        &self,
+        vk_device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        target_image: vk::Image,
+        push: &GpuWarpPushConstants,
+    ) {
+        self.record_warp_and_copy_with_ds(
+            vk_device,
+            cmd,
+            self.external_descriptor_set,
+            target_image,
+            push,
+        );
+    }
+
+    unsafe fn record_warp_and_copy_with_ds(
+        &self,
+        vk_device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        descriptor_set: vk::DescriptorSet,
         target_image: vk::Image,
         push: &GpuWarpPushConstants,
     ) {
@@ -474,7 +733,7 @@ impl VulkanWarpPipeline {
             vk::PipelineBindPoint::COMPUTE,
             self.pipeline_layout,
             0,
-            &[self.descriptor_sets[slot_idx % 2]],
+            &[descriptor_set],
             &[],
         );
         vk_device.cmd_push_constants(
@@ -587,9 +846,19 @@ mod tests {
     }
 
     #[test]
-    fn test_push_constants_flags() {
-        let pc = GpuWarpPushConstants::new(1280, 720, true, true, -0.14, 0.03, 140.0);
-        assert_eq!(pc.format_flags, 0b111);
-        assert_eq!(pc.as_bytes().len(), 32);
+    fn test_push_constants_flags_and_layout() {
+        let enhance = GpuImageEnhanceParams {
+            brightness: 0.1,
+            contrast: 1.2,
+            gamma: 0.9,
+            sharpness: 0.5,
+            horizon_roll_rad: 0.15,
+            stereo_sbs: true,
+        };
+        let pc = GpuWarpPushConstants::new(1280, 720, true, true, -0.14, 0.03, 140.0, enhance);
+        assert_eq!(pc.format_flags, 0b1_1111);
+        assert_eq!(pc.as_bytes().len(), 64);
+        // En mode Stereo SBS, l'aspect par œil vaut (1280/2)/720
+        assert!((pc.aspect - (640.0 / 720.0)).abs() < 0.001);
     }
 }

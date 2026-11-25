@@ -1,8 +1,10 @@
-use crate::vulkan_warp::{GpuWarpPushConstants, VulkanWarpPipeline};
+use crate::video_usb::DmaBufFrame;
+use crate::vulkan_warp::{GpuImageEnhanceParams, GpuWarpPushConstants, VulkanWarpPipeline};
 use anyhow::{anyhow, Context, Result};
 use ash::vk::{self, Handle};
 use openxr as xr;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+use std::os::fd::IntoRawFd;
 
 /// Un slot de staging double-bufférisé : tampon HOST_VISIBLE + command buffer + fence dédiée.
 /// La fence est créée SIGNALED et attendue au DÉBUT de la frame N+2, permettant un recouvrement CPU/GPU complet.
@@ -116,12 +118,15 @@ impl StagingSlot {
 pub struct VulkanXrContext {
     pub vk_entry: ash::Entry,
     pub vk_instance: ash::Instance,
+    pub phys_device: vk::PhysicalDevice,
     pub vk_device: ash::Device,
     pub queue: vk::Queue,
     pub queue_family_index: u32,
     pub command_pool: vk::CommandPool,
     pub video_slots: [StagingSlot; 2],
     pub video_slot_cursor: usize,
+    pub pending_dmabuf_cleanup: [Option<(vk::Buffer, vk::DeviceMemory)>; 2],
+    pub supports_dmabuf: bool,
     pub osd_slots: [StagingSlot; 2],
     pub osd_slot_cursor: usize,
     pub warp_pipeline: Option<VulkanWarpPipeline>,
@@ -308,8 +313,30 @@ impl VulkanXrContext {
             .queue_family_index(queue_family_index)
             .queue_priorities(&queue_priorities)];
 
-        let device_create_info =
-            vk::DeviceCreateInfo::default().queue_create_infos(&queue_create_info);
+        // Sonde des extensions DMA-BUF (zéro-copie GStreamer -> Vulkan)
+        let dev_exts = unsafe {
+            vk_instance_ref
+                .enumerate_device_extension_properties(phys_device)
+                .unwrap_or_default()
+        };
+        let has_ext = |target: &CStr| {
+            dev_exts.iter().any(|p| {
+                let name = unsafe { CStr::from_ptr(p.extension_name.as_ptr()) };
+                name == target
+            })
+        };
+        let ext_fd = vk::KHR_EXTERNAL_MEMORY_FD_NAME;
+        let ext_dmabuf = vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME;
+        let supports_dmabuf = has_ext(ext_fd) && has_ext(ext_dmabuf);
+        let enabled_dev_exts: Vec<*const i8> = if supports_dmabuf {
+            vec![ext_fd.as_ptr(), ext_dmabuf.as_ptr()]
+        } else {
+            Vec::new()
+        };
+
+        let device_create_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_create_info)
+            .enabled_extension_names(&enabled_dev_exts);
 
         #[allow(clippy::missing_transmute_annotations)]
         let vk_device_raw = unsafe {
@@ -488,23 +515,27 @@ impl VulkanXrContext {
         let osd_slots = [o_iter.next().unwrap(), o_iter.next().unwrap()];
 
         log::info!(
-            "[VulkanXrContext] Session OpenXR Vulkan prête ({}x{}, swap_rb={}, gpu_warp={}, osd_layer={}).",
+            "[VulkanXrContext] Session OpenXR Vulkan prête ({}x{}, swap_rb={}, gpu_warp={}, dmabuf={}, osd_layer={}).",
             width,
             height,
             swap_rb,
             init.warp_pipeline.is_some(),
+            supports_dmabuf,
             init.osd_swapchain.is_some()
         );
 
         Ok(Self {
             vk_entry,
             vk_instance: init.vk_instance.take().unwrap(),
+            phys_device,
             vk_device: init.vk_device.take().unwrap(),
             queue,
             queue_family_index,
             command_pool: init.command_pool.take().unwrap(),
             video_slots,
             video_slot_cursor: 0,
+            pending_dmabuf_cleanup: [None, None],
+            supports_dmabuf,
             osd_slots,
             osd_slot_cursor: 0,
             warp_pipeline: init.warp_pipeline.take(),
@@ -527,12 +558,158 @@ impl VulkanXrContext {
         self.warp_pipeline.is_some()
     }
 
+    pub fn supports_dmabuf(&self) -> bool {
+        self.supports_dmabuf && self.warp_pipeline.is_some()
+    }
+
     pub fn has_osd_layer(&self) -> bool {
         self.osd_swapchain.is_some() && !self.osd_swapchain_images.is_empty()
     }
 
-    /// Upload vidéo asynchrone double-bufférisé avec Compute Shader GPU (NV12/RGBA + Warp bilinéaire).
+    /// Importe un descripteur DMA-BUF linéaire GStreamer directement en `VkBuffer` GPU (0 copie CPU)
+    /// et exécute le Compute Shader (NV12 + warp optique + amélioration image + copie swapchain).
+    pub fn upload_video_dmabuf(
+        &mut self,
+        dmabuf: &DmaBufFrame,
+        k1: f32,
+        k2: f32,
+        fov_deg: f32,
+        enhance: GpuImageEnhanceParams,
+    ) -> Result<()> {
+        if !self.supports_dmabuf() {
+            return Err(anyhow!("Import DMA-BUF Vulkan indisponible sur ce GPU"));
+        }
+        let dup_fd = dmabuf
+            .fd
+            .try_clone()
+            .context("Échec dup() du descripteur DMA-BUF")?;
+
+        let swapchain = self
+            .swapchain
+            .as_mut()
+            .ok_or_else(|| anyhow!("Swapchain OpenXR indisponible"))?;
+        let img_idx = swapchain.acquire_image()?;
+        swapchain.wait_image(xr::Duration::INFINITE)?;
+
+        let target_image = match self.swapchain_images.get(img_idx as usize).copied() {
+            Some(img) => img,
+            None => {
+                let _ = swapchain.release_image();
+                return Err(anyhow!("Index image Swapchain hors limites"));
+            }
+        };
+
+        let slot_idx = self.video_slot_cursor % 2;
+        self.video_slot_cursor = self.video_slot_cursor.wrapping_add(1);
+        let slot = &self.video_slots[slot_idx];
+
+        let vk_res: Result<()> = (|| unsafe {
+            self.vk_device
+                .wait_for_fences(&[slot.fence], true, u64::MAX)?;
+            if let Some((old_buf, old_mem)) = self.pending_dmabuf_cleanup[slot_idx].take() {
+                self.vk_device.destroy_buffer(old_buf, None);
+                self.vk_device.free_memory(old_mem, None);
+            }
+
+            let mut ext_buf_info = vk::ExternalMemoryBufferCreateInfo::default()
+                .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let buf_info = vk::BufferCreateInfo::default()
+                .push_next(&mut ext_buf_info)
+                .size(dmabuf.size as u64)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let ext_buf = self.vk_device.create_buffer(&buf_info, None)?;
+
+            let mem_reqs = self.vk_device.get_buffer_memory_requirements(ext_buf);
+            let mem_props = self
+                .vk_instance
+                .get_physical_device_memory_properties(self.phys_device);
+            let mem_type = (0..mem_props.memory_type_count)
+                .find(|&i| (mem_reqs.memory_type_bits & (1 << i)) != 0)
+                .ok_or_else(|| {
+                    self.vk_device.destroy_buffer(ext_buf, None);
+                    anyhow!("Aucun type mémoire Vulkan compatible DMA-BUF")
+                })?;
+
+            // Vulkan prend la propriété du fd uniquement si allocate_memory réussit
+            let raw_fd = dup_fd.into_raw_fd();
+            let mut import_info = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                .fd(raw_fd);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .push_next(&mut import_info)
+                .allocation_size(mem_reqs.size.max(dmabuf.size as u64))
+                .memory_type_index(mem_type);
+
+            let ext_mem = match self.vk_device.allocate_memory(&alloc_info, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    // Fermer le fd via OwnedFd si allocate_memory a échoué
+                    let _ = <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw_fd);
+                    self.vk_device.destroy_buffer(ext_buf, None);
+                    return Err(e.into());
+                }
+            };
+
+            if let Err(e) = self.vk_device.bind_buffer_memory(ext_buf, ext_mem, 0) {
+                self.vk_device.free_memory(ext_mem, None);
+                self.vk_device.destroy_buffer(ext_buf, None);
+                return Err(e.into());
+            }
+
+            self.vk_device.reset_fences(&[slot.fence])?;
+            self.vk_device
+                .reset_command_buffer(slot.command_buffer, vk::CommandBufferResetFlags::empty())?;
+            let begin_info = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.vk_device
+                .begin_command_buffer(slot.command_buffer, &begin_info)?;
+
+            if let Some(ref wp) = self.warp_pipeline {
+                wp.bind_external_buffer(&self.vk_device, ext_buf, dmabuf.size as u64);
+                let push = GpuWarpPushConstants::with_strides(
+                    self.width,
+                    self.height,
+                    true,
+                    self.swap_rb,
+                    k1,
+                    k2,
+                    fov_deg,
+                    enhance,
+                    dmabuf.y_stride,
+                    dmabuf.uv_offset,
+                    dmabuf.uv_stride,
+                );
+                wp.record_warp_and_copy_external(
+                    &self.vk_device,
+                    slot.command_buffer,
+                    target_image,
+                    &push,
+                );
+            }
+
+            self.vk_device.end_command_buffer(slot.command_buffer)?;
+            let cmd_buffers = [slot.command_buffer];
+            let submit_info = [vk::SubmitInfo::default().command_buffers(&cmd_buffers)];
+            if let Err(e) = self.vk_device.queue_submit(self.queue, &submit_info, slot.fence) {
+                self.vk_device.free_memory(ext_mem, None);
+                self.vk_device.destroy_buffer(ext_buf, None);
+                return Err(e.into());
+            }
+            self.pending_dmabuf_cleanup[slot_idx] = Some((ext_buf, ext_mem));
+            Ok(())
+        })();
+
+        let release_res = swapchain.release_image();
+        vk_res?;
+        release_res?;
+        self.has_uploaded_video = true;
+        Ok(())
+    }
+
+    /// Upload vidéo asynchrone double-bufférisé avec Compute Shader GPU (NV12/RGBA + Warp bilinéaire + Enhance).
     /// N'attend la fence du slot qu'au DÉBUT de la soumission (recouvrement CPU/GPU complet).
+    #[allow(clippy::too_many_arguments)]
     pub fn upload_video_frame(
         &mut self,
         bytes: &[u8],
@@ -540,6 +717,7 @@ impl VulkanXrContext {
         k1: f32,
         k2: f32,
         fov_deg: f32,
+        enhance: GpuImageEnhanceParams,
     ) -> Result<()> {
         let swapchain = self
             .swapchain
@@ -564,8 +742,9 @@ impl VulkanXrContext {
         self.video_slot_cursor = self.video_slot_cursor.wrapping_add(1);
         let slot = &self.video_slots[slot_idx];
 
+        let enhance_active = enhance != GpuImageEnhanceParams::default();
         let use_compute = self.warp_pipeline.is_some()
-            && (is_nv12 || k1.abs() > 1e-4 || k2.abs() > 1e-4 || self.swap_rb);
+            && (is_nv12 || k1.abs() > 1e-4 || k2.abs() > 1e-4 || self.swap_rb || enhance_active);
         let expected_bytes = if is_nv12 {
             (self.width as usize * self.height as usize * 3) / 2
         } else {
@@ -577,6 +756,10 @@ impl VulkanXrContext {
             // Attendre uniquement que CE slot (N-2) ait fini sur le GPU
             self.vk_device
                 .wait_for_fences(&[slot.fence], true, u64::MAX)?;
+            if let Some((old_buf, old_mem)) = self.pending_dmabuf_cleanup[slot_idx].take() {
+                self.vk_device.destroy_buffer(old_buf, None);
+                self.vk_device.free_memory(old_mem, None);
+            }
             self.vk_device.reset_fences(&[slot.fence])?;
 
             if use_compute {
@@ -626,6 +809,7 @@ impl VulkanXrContext {
                         k1,
                         k2,
                         fov_deg,
+                        enhance,
                     );
                     wp.record_warp_and_copy(
                         &self.vk_device,
@@ -664,7 +848,14 @@ impl VulkanXrContext {
     /// Compatibilité directe pour upload RGBA sans warp (ex: mire standby).
     #[allow(dead_code)]
     pub fn upload_rgba_to_swapchain(&mut self, rgba_bytes: &[u8]) -> Result<()> {
-        self.upload_video_frame(rgba_bytes, false, 0.0, 0.0, 140.0)
+        self.upload_video_frame(
+            rgba_bytes,
+            false,
+            0.0,
+            0.0,
+            140.0,
+            GpuImageEnhanceParams::default(),
+        )
     }
 
     /// Upload asynchrone double-bufférisé de la texture transparente OSD / Menu VR vers `osd_swapchain`.
@@ -849,7 +1040,13 @@ impl Drop for VulkanXrContext {
 
             let _ = self.vk_device.device_wait_idle();
 
-            // 3. Libérer le pipeline compute warp GPU et les slots de staging
+            // 3. Libérer les éventuels DMA-BUF en vol, le pipeline compute warp GPU et les slots de staging
+            for pending in &mut self.pending_dmabuf_cleanup {
+                if let Some((buf, mem)) = pending.take() {
+                    self.vk_device.destroy_buffer(buf, None);
+                    self.vk_device.free_memory(mem, None);
+                }
+            }
             if let Some(wp) = self.warp_pipeline.take() {
                 wp.destroy(&self.vk_device);
             }

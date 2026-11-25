@@ -1,4 +1,4 @@
-use crate::dvr::DvrRecorder;
+use crate::dvr::{DvrRecorder, ReplayRingBuffer};
 use anyhow::{Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -6,10 +6,31 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use gstreamer_video::prelude::*;
 use parking_lot::Mutex;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+#[link(name = "gstallocators-1.0")]
+extern "C" {
+    fn gst_is_dmabuf_memory(mem: *mut gst::ffi::GstMemory) -> i32;
+    fn gst_dmabuf_memory_get_fd(mem: *mut gst::ffi::GstMemory) -> i32;
+}
+
+/// Trame DMA-BUF zéro-copie exportée directement par un décodeur matériel GStreamer (`v4l2` / `vaapi`).
+pub struct DmaBufFrame {
+    pub fd: OwnedFd,
+    pub size: usize,
+    pub width: u32,
+    pub height: u32,
+    pub y_stride: u32,
+    pub uv_offset: u32,
+    pub uv_stride: u32,
+    pub format: PixelFormat,
+    pub frame_id: u64,
+    pub received_at: Instant,
+}
 
 /// Délai sans trame au-delà duquel le superviseur considère le signal comme perdu.
 const SIGNAL_LOST_AFTER: Duration = Duration::from_secs(1);
@@ -70,12 +91,13 @@ pub struct TakenFrameMeta {
 }
 
 /// Boîte aux lettres triple-bufférisée : échange de `Vec<u8>` en O(1) (`std::mem::swap`)
-/// sans aucune copie ni allocation sous verrou entre le thread GStreamer et la boucle de rendu.
+/// + emplacement optionnel DMA-BUF zéro-copie entre GStreamer et le rendu Vulkan.
 #[derive(Default)]
 pub struct FrameMailbox {
     ready_buf: Vec<u8>,
     ready_meta: Option<TakenFrameMeta>,
     spare_buf: Vec<u8>,
+    dmabuf_ready: Option<DmaBufFrame>,
 }
 
 impl FrameMailbox {
@@ -83,10 +105,32 @@ impl FrameMailbox {
     fn publish(&mut self, incoming: &mut Vec<u8>, meta: TakenFrameMeta) {
         std::mem::swap(&mut self.ready_buf, incoming);
         self.ready_meta = Some(meta);
+        self.dmabuf_ready = None;
         // Maintenir `incoming` prêt avec le tampon précédent réutilisable
         if self.spare_buf.capacity() > incoming.capacity() {
             std::mem::swap(&mut self.spare_buf, incoming);
         }
+    }
+
+    /// Publie une trame DMA-BUF zéro-copie (sans aucune copie pixel côté CPU).
+    fn publish_dmabuf(&mut self, dmabuf: DmaBufFrame) {
+        self.dmabuf_ready = Some(dmabuf);
+    }
+
+    /// Récupère la dernière trame DMA-BUF si plus récente que `last_frame_id` et fraîche.
+    pub fn take_dmabuf_if_newer(
+        &mut self,
+        last_frame_id: u64,
+        max_age: Duration,
+    ) -> (bool, Option<DmaBufFrame>) {
+        let Some(ref d) = self.dmabuf_ready else {
+            return (false, None);
+        };
+        let is_live = d.received_at.elapsed() < max_age;
+        if !is_live || d.frame_id == last_frame_id {
+            return (is_live, None);
+        }
+        (true, self.dmabuf_ready.take())
     }
 
     /// Récupère la dernière trame en O(1) si elle est plus récente que `last_frame_id` et fraîche.
@@ -112,6 +156,10 @@ impl FrameMailbox {
     pub fn is_live(&self, max_age: Duration) -> bool {
         self.ready_meta
             .is_some_and(|m| m.received_at.elapsed() < max_age)
+            || self
+                .dmabuf_ready
+                .as_ref()
+                .is_some_and(|d| d.received_at.elapsed() < max_age)
     }
 }
 
@@ -140,14 +188,18 @@ struct PipelineParams {
     target_width: u32,
     target_height: u32,
     output_format: PixelFormat,
+    prefer_dmabuf: bool,
 }
 
-/// Récepteur vidéo USB (RNDIS/UDP ou UVC) avec décodage matériel auto-détecté et handoff triple-buffer O(1).
+/// Récepteur vidéo USB (RNDIS/UDP ou UVC) avec décodage matériel auto-détecté,
+/// handoff triple-buffer O(1), DMA-BUF zéro-copie optionnel et pré-buffer Replay 30 s.
 pub struct UsbVideoReceiver {
     mailbox: Arc<Mutex<FrameMailbox>>,
     metrics: Arc<Mutex<VideoLinkMetrics>>,
     link_state: Arc<Mutex<VideoLinkState>>,
     dvr_sink: Arc<Mutex<Option<Arc<DvrRecorder>>>>,
+    replay_buffer: Arc<ReplayRingBuffer>,
+    dmabuf_handoff: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     supervisor: Option<JoinHandle<()>>,
 }
@@ -164,6 +216,8 @@ impl UsbVideoReceiver {
         target_width: u32,
         target_height: u32,
         prefer_nv12: bool,
+        prefer_dmabuf: bool,
+        replay_buffer: Arc<ReplayRingBuffer>,
     ) -> Result<Self> {
         gst::init().context(
             "Impossible d'initialiser GStreamer (vérifiez l'installation de gst-plugins-base/good/bad)",
@@ -185,6 +239,7 @@ impl UsbVideoReceiver {
             target_width,
             target_height,
             output_format,
+            prefer_dmabuf: prefer_dmabuf && output_format == PixelFormat::Nv12,
         };
 
         let mailbox = Arc::new(Mutex::new(FrameMailbox::default()));
@@ -194,6 +249,7 @@ impl UsbVideoReceiver {
         }));
         let link_state = Arc::new(Mutex::new(VideoLinkState::Waiting));
         let dvr_sink = Arc::new(Mutex::new(None));
+        let dmabuf_handoff = Arc::new(AtomicBool::new(params.prefer_dmabuf));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let supervisor = {
@@ -201,11 +257,22 @@ impl UsbVideoReceiver {
             let metrics = Arc::clone(&metrics);
             let link_state = Arc::clone(&link_state);
             let dvr_sink = Arc::clone(&dvr_sink);
+            let replay_buffer = Arc::clone(&replay_buffer);
+            let dmabuf_handoff = Arc::clone(&dmabuf_handoff);
             let stop_flag = Arc::clone(&stop_flag);
             thread::Builder::new()
                 .name("gst-video-supervisor".into())
                 .spawn(move || {
-                    supervisor_loop(params, mailbox, metrics, link_state, dvr_sink, stop_flag)
+                    supervisor_loop(
+                        params,
+                        mailbox,
+                        metrics,
+                        link_state,
+                        dvr_sink,
+                        replay_buffer,
+                        dmabuf_handoff,
+                        stop_flag,
+                    )
                 })
                 .context("Impossible de créer le thread superviseur vidéo")?
         };
@@ -215,9 +282,32 @@ impl UsbVideoReceiver {
             metrics,
             link_state,
             dvr_sink,
+            replay_buffer,
+            dmabuf_handoff,
             stop_flag,
             supervisor: Some(supervisor),
         })
+    }
+
+    /// Active ou désactive dynamiquement le handoff zéro-copie DMA-BUF (ex. désactivé si l'aperçu GPUI est actif).
+    pub fn set_dmabuf_handoff(&self, enabled: bool) {
+        self.dmabuf_handoff.store(enabled, Ordering::Release);
+    }
+
+    /// Récupère la dernière trame DMA-BUF zéro-copie si disponible.
+    pub fn take_latest_dmabuf(
+        &self,
+        last_frame_id: u64,
+        max_age: Duration,
+    ) -> (bool, Option<DmaBufFrame>) {
+        self.mailbox
+            .lock()
+            .take_dmabuf_if_newer(last_frame_id, max_age)
+    }
+
+    #[allow(dead_code)]
+    pub fn replay_buffer(&self) -> &Arc<ReplayRingBuffer> {
+        &self.replay_buffer
     }
 
     /// Récupère la dernière trame en O(1) (swap de buffer sans copie ni allocation sous verrou).
@@ -436,6 +526,18 @@ fn pipeline_description_with_decoder(p: &PipelineParams, decoder_desc: &str) -> 
         format!("{parser} config-interval=-1 ! {stream_caps}")
     };
 
+    // Si le décodeur matériel + DMA-BUF est demandé, négocier `memory:DMABuf` en priorité avec fallback SystemMemory.
+    let is_hw_dec = !decoder_desc.starts_with("avdec_") && decoder_desc != "decodebin";
+    if p.prefer_dmabuf && is_hw_dec && p.output_format == PixelFormat::Nv12 {
+        return format!(
+            "udpsrc name=udp_src buffer-size=4194304 retrieve-sender-address=false ! \
+             {depay_and_parse} ! \
+             {decoder_desc} ! \
+             video/x-raw(memory:DMABuf),format=NV12,width={w},height={h};video/x-raw,format=NV12,width={w},height={h} ! \
+             appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=false"
+        );
+    }
+
     // En NV12, `videoconvert` devient un pass-through 0% CPU dès que le décodeur sort déjà en NV12.
     format!(
         "udpsrc name=udp_src buffer-size=4194304 retrieve-sender-address=false ! \
@@ -522,13 +624,76 @@ fn copy_video_frame_strided(
     }
 }
 
+/// Tente d'extraire un descripteur DMA-BUF linéaire zéro-copie depuis un `GstBuffer`.
+fn extract_dmabuf_frame(
+    buffer: &gst::BufferRef,
+    info: &gst_video::VideoInfo,
+    fmt: PixelFormat,
+    frame_id: u64,
+    now: Instant,
+) -> Option<DmaBufFrame> {
+    if fmt != PixelFormat::Nv12 || buffer.n_memory() != 1 {
+        return None;
+    }
+    let mem = buffer.peek_memory(0);
+    let mem_ptr = mem.as_ptr() as *mut gst::ffi::GstMemory;
+    if unsafe { gst_is_dmabuf_memory(mem_ptr) } == 0 {
+        return None;
+    }
+    let raw_fd = unsafe { gst_dmabuf_memory_get_fd(mem_ptr) };
+    if raw_fd < 0 {
+        return None;
+    }
+    let fd = unsafe { BorrowedFd::borrow_raw(raw_fd) }
+        .try_clone_to_owned()
+        .ok()?;
+
+    let (y_stride, uv_offset, uv_stride) = if let Some(vmeta) = buffer.meta::<gst_video::VideoMeta>()
+    {
+        let strides = vmeta.stride();
+        let offsets = vmeta.offset();
+        if strides.len() >= 2 && offsets.len() >= 2 && strides[0] > 0 && strides[1] > 0 {
+            (strides[0] as u32, offsets[1] as u32, strides[1] as u32)
+        } else {
+            return None;
+        }
+    } else {
+        let strides = info.stride();
+        let offsets = info.offset();
+        if strides.len() >= 2 && offsets.len() >= 2 && strides[0] > 0 && strides[1] > 0 {
+            (strides[0] as u32, offsets[1] as u32, strides[1] as u32)
+        } else {
+            (info.width(), info.width() * info.height(), info.width())
+        }
+    };
+
+    let min_needed = uv_offset as usize + (uv_stride as usize) * (info.height() as usize / 2);
+    let total_size = mem.size().max(min_needed);
+
+    Some(DmaBufFrame {
+        fd,
+        size: total_size,
+        width: info.width(),
+        height: info.height(),
+        y_stride,
+        uv_offset,
+        uv_stride,
+        format: fmt,
+        frame_id,
+        received_at: now,
+    })
+}
+
 /// Construit le pipeline (avec fallback logiciel automatique si le décodeur matériel échoue à démarrer).
+#[allow(clippy::too_many_arguments)]
 fn build_pipeline(
     params: &PipelineParams,
     mailbox: &Arc<Mutex<FrameMailbox>>,
     metrics: &Arc<Mutex<VideoLinkMetrics>>,
     sequence: &Arc<AtomicU64>,
     dvr_sink: &Arc<Mutex<Option<Arc<DvrRecorder>>>>,
+    replay_buffer: &Arc<ReplayRingBuffer>,
+    dmabuf_handoff: &Arc<AtomicBool>,
     allow_hw_decoder: bool,
 ) -> Result<(gst::Pipeline, &'static str)> {
     let is_h264 = params.codec.eq_ignore_ascii_case("h264");
@@ -573,8 +738,16 @@ fn build_pipeline(
     if let Some(nal_parser) = pipeline.by_name("nal_parser") {
         if let Some(src_pad) = nal_parser.static_pad("src") {
             let dvr_slot = Arc::clone(dvr_sink);
+            let replay_ref = Arc::clone(replay_buffer);
+            let codec_str = params.codec.clone();
             src_pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
                 if let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data {
+                    // 1. Alimentation continue du pré-buffer Instant Replay 30 s (0 % CPU encodage)
+                    let is_delta = buffer.flags().contains(gst::BufferFlags::DELTA_UNIT);
+                    if let Ok(map) = buffer.map_readable() {
+                        replay_ref.push_encoded_packet(map.as_slice(), &codec_str, is_delta);
+                    }
+                    // 2. Alimentation DVR StreamCopy si actif
                     let active_dvr = {
                         let guard = dvr_slot.lock();
                         guard
@@ -605,6 +778,7 @@ fn build_pipeline(
     let mailbox_ref = Arc::clone(mailbox);
     let metrics_ref = Arc::clone(metrics);
     let sequence = Arc::clone(sequence);
+    let dmabuf_flag = Arc::clone(dmabuf_handoff);
     let fmt = params.output_format;
     let mut first_frame = true;
     let mut producer_buf: Vec<u8> = Vec::new();
@@ -621,26 +795,65 @@ fn build_pipeline(
                 let caps = sample.caps().ok_or(gst::FlowError::Error)?;
                 let video_info =
                     gst_video::VideoInfo::from_caps(caps).map_err(|_| gst::FlowError::Error)?;
-                let vframe = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &video_info)
-                    .map_err(|_| gst::FlowError::Error)?;
 
                 let now = Instant::now();
                 let frame_id = sequence.fetch_add(1, Ordering::Relaxed) + 1;
 
-                // Copie hors verrou en respectant le row-stride matériel
-                if !copy_video_frame_strided(&vframe, fmt, &mut producer_buf) {
-                    return Err(gst::FlowError::Error);
-                }
+                // Chemin zéro-copie DMA-BUF lorsque le consommateur Vulkan l'accepte
+                let published_dmabuf = if dmabuf_flag.load(Ordering::Acquire) {
+                    if let Some(dmabuf) =
+                        extract_dmabuf_frame(buffer, &video_info, fmt, frame_id, now)
+                    {
+                        if first_frame {
+                            first_frame = false;
+                            log::info!(
+                                "[USB Vidéo] Première image DMA-BUF zéro-copie ({}x{}, {}, décodeur={}) !",
+                                dmabuf.width,
+                                dmabuf.height,
+                                fmt.gst_name(),
+                                dec_name
+                            );
+                        }
+                        mailbox_ref.lock().publish_dmabuf(dmabuf);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
 
-                if first_frame {
-                    first_frame = false;
-                    log::info!(
-                        "[USB Vidéo] Première image reçue ({}x{}, {}, décodeur={}) !",
-                        video_info.width(),
-                        video_info.height(),
-                        fmt.gst_name(),
-                        dec_name
-                    );
+                if !published_dmabuf {
+                    let vframe =
+                        gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &video_info)
+                            .map_err(|_| gst::FlowError::Error)?;
+
+                    // Copie hors verrou en respectant le row-stride matériel
+                    if !copy_video_frame_strided(&vframe, fmt, &mut producer_buf) {
+                        return Err(gst::FlowError::Error);
+                    }
+
+                    if first_frame {
+                        first_frame = false;
+                        log::info!(
+                            "[USB Vidéo] Première image reçue ({}x{}, {}, décodeur={}) !",
+                            video_info.width(),
+                            video_info.height(),
+                            fmt.gst_name(),
+                            dec_name
+                        );
+                    }
+
+                    let meta = TakenFrameMeta {
+                        width: video_info.width(),
+                        height: video_info.height(),
+                        format: fmt,
+                        frame_id,
+                        received_at: now,
+                    };
+
+                    // Publication O(1) par échange de pointeur Vec sous verrou minimal
+                    mailbox_ref.lock().publish(&mut producer_buf, meta);
                 }
 
                 if let Some(prev) = prev_arrival {
@@ -655,17 +868,6 @@ fn build_pipeline(
                     }
                 }
                 prev_arrival = Some(now);
-
-                let meta = TakenFrameMeta {
-                    width: video_info.width(),
-                    height: video_info.height(),
-                    format: fmt,
-                    frame_id,
-                    received_at: now,
-                };
-
-                // Publication O(1) par échange de pointeur Vec sous verrou minimal
-                mailbox_ref.lock().publish(&mut producer_buf, meta);
 
                 if frame_id.is_multiple_of(15) {
                     let mut m = metrics_ref.lock();
@@ -697,12 +899,15 @@ fn build_pipeline(
 }
 
 /// Boucle du thread superviseur : possède le pipeline, gère le fallback HW -> SW, la perte de signal et le réarmement.
+#[allow(clippy::too_many_arguments)]
 fn supervisor_loop(
-    params: PipelineParams,
+    mut params: PipelineParams,
     mailbox: Arc<Mutex<FrameMailbox>>,
     metrics: Arc<Mutex<VideoLinkMetrics>>,
     link_state: Arc<Mutex<VideoLinkState>>,
     dvr_sink: Arc<Mutex<Option<Arc<DvrRecorder>>>>,
+    replay_buffer: Arc<ReplayRingBuffer>,
+    dmabuf_handoff: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let source_desc = if params.usb_video_mode.eq_ignore_ascii_case("uvc") {
@@ -758,12 +963,15 @@ fn supervisor_loop(
                 &metrics,
                 &sequence,
                 &dvr_sink,
+                &replay_buffer,
+                &dmabuf_handoff,
                 allow_hw_decoder,
             ) {
                 Ok((p, dec_name)) => {
                     active_decoder_is_hw = !dec_name.starts_with("avdec_") && dec_name != "decodebin";
                     log::info!(
-                        "[USB Vidéo] Pipeline prêt ({source_desc}, décodeur={dec_name}), en attente de signal..."
+                        "[USB Vidéo] Pipeline prêt ({source_desc}, décodeur={dec_name}, dmabuf={}), en attente de signal...",
+                        params.prefer_dmabuf && active_decoder_is_hw
                     );
                     pipeline = Some(p);
                     last_build_error = None;
@@ -774,6 +982,15 @@ fn supervisor_loop(
                     }
                 }
                 Err(e) => {
+                    if params.prefer_dmabuf {
+                        log::warn!(
+                            "[USB Vidéo] Échec négociation DMA-BUF ({e}), repli sur NV12 SystemMemory..."
+                        );
+                        params.prefer_dmabuf = false;
+                        dmabuf_handoff.store(false, Ordering::Release);
+                        next_build_at = Instant::now();
+                        continue;
+                    }
                     if allow_hw_decoder {
                         log::warn!(
                             "[USB Vidéo] Échec décodeur matériel ({e}), bascule immédiate sur décodeur logiciel avdec..."
@@ -921,6 +1138,7 @@ mod tests {
             target_width: 1280,
             target_height: 720,
             output_format: fmt,
+            prefer_dmabuf: false,
         }
     }
 

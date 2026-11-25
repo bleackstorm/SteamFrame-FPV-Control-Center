@@ -154,6 +154,39 @@ impl SteamFrameGpuiApp {
                     )
                     .child(
                         div()
+                            .id("btn_instant_replay")
+                            .px_2p5()
+                            .py_1()
+                            .bg(rgba(0x0a101abb))
+                            .border_1()
+                            .border_color(if self.replay_buffered_bytes > 0 {
+                                rgb(COLOR_ORANGE)
+                            } else {
+                                rgb(COLOR_BORDER_SUBTLE)
+                            })
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(if self.replay_buffered_bytes > 0 {
+                                rgb(COLOR_ORANGE)
+                            } else {
+                                rgb(COLOR_TEXT_MUTED)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controls.request_instant_replay();
+                                cx.notify();
+                            }))
+                            .child(if self.replay_buffered_bytes > 0 {
+                                format!(
+                                    "⏮ Replay 30s ({:.1} Mo)",
+                                    self.replay_buffered_bytes as f64 / (1024.0 * 1024.0)
+                                )
+                            } else {
+                                "⏮ Replay 30s".to_string()
+                            }),
+                    )
+                    .child(
+                        div()
                             .id("btn_toggle_hud")
                             .px_2p5()
                             .py_1()
