@@ -1492,6 +1492,35 @@ impl SteamControllerWorker {
         let mut last_haptics_tick = Instant::now() - Duration::from_millis(HAPTICS_INTERVAL_MS);
         let mut rumble_is_zero = true;
 
+        // Garde RAII garantissant l'envoi d'une trame neutre désarmée même en cas de panic! du worker.
+        struct DisarmOnDrop<'a> {
+            socket: &'a UdpSocket,
+            target: SocketAddr,
+            active_source: &'a AtomicU8,
+        }
+        impl Drop for DisarmOnDrop<'_> {
+            fn drop(&mut self) {
+                if ControlSource::from_u8(self.active_source.load(Ordering::Acquire))
+                    == ControlSource::SteamController
+                {
+                    let safe_frame = encode_rc_frame(
+                        CRSF_CHANNEL_MID,
+                        CRSF_CHANNEL_MID,
+                        CRSF_CHANNEL_MID,
+                        CRSF_CHANNEL_MID,
+                        false,
+                        0,
+                    );
+                    let _ = self.socket.send_to(safe_frame.as_bytes(), self.target);
+                }
+            }
+        }
+        let _disarm_guard = DisarmOnDrop {
+            socket: &socket,
+            target,
+            active_source: &active_source,
+        };
+
         // Synchronisation initiale de la source souhaitée et des vitesses auprès de la RP2350
         let init_cmd = encode_src_command(last_source);
         let _ = socket.send_to(init_cmd.as_bytes(), target);
@@ -1596,6 +1625,26 @@ impl SteamControllerWorker {
                 gamepad = None;
                 haptics.reset();
                 rumble_is_zero = true;
+
+                // Sécurité critique (< 5 ms) : envoyer immédiatement 3 trames désarmées avant même
+                // l'expiration du watchdog 400 ms sur la RP2350.
+                if desired_source == ControlSource::SteamController {
+                    let safe_frame = encode_rc_frame(
+                        CRSF_CHANNEL_MID,
+                        CRSF_CHANNEL_MID,
+                        CRSF_CHANNEL_MID,
+                        CRSF_CHANNEL_MID,
+                        false,
+                        0,
+                    );
+                    for i in 0..3 {
+                        let _ = socket.send_to(safe_frame.as_bytes(), target);
+                        if i < 2 {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                }
+
                 let mut st = state.lock();
                 st.connected = false;
                 st.armed = false;
@@ -1864,12 +1913,35 @@ impl SteamControllerWorker {
                     }
                 }
             }
-            // Actions Cockpit (identiques au mapping G29)
+            // Actions Cockpit & Menu Rapide VR (identiques au mapping G29)
+            BTN_SELECT => {
+                let open = control.toggle_vr_menu();
+                st.set_toast(if open { "MENU VR ON" } else { "MENU VR OFF" });
+            }
+            BTN_SOUTH if control.is_vr_menu_open() => {
+                control.vr_menu_activate();
+            }
+            BTN_EAST if control.is_vr_menu_open() => {
+                control.close_vr_menu();
+                st.set_toast("MENU VR OFF");
+            }
+            BTN_DPAD_UP if control.is_vr_menu_open() => {
+                control.vr_menu_move(-1);
+            }
+            BTN_DPAD_DOWN if control.is_vr_menu_open() => {
+                control.vr_menu_move(1);
+            }
+            BTN_DPAD_LEFT if control.is_vr_menu_open() => {
+                control.vr_menu_adjust(-1);
+            }
+            BTN_DPAD_RIGHT if control.is_vr_menu_open() => {
+                control.vr_menu_adjust(1);
+            }
             BTN_SOUTH | BTN_THUMBR | BTN_MODE => {
                 control.request_recenter();
                 st.set_toast("TARE HT OK");
             }
-            BTN_EAST | BTN_SELECT => {
+            BTN_EAST => {
                 let now_rec = control.toggle_dvr();
                 st.set_toast(if now_rec { "DVR REC" } else { "DVR STOP" });
             }

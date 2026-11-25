@@ -2,10 +2,12 @@ use chrono::Local;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
+use std::thread;
 
 const MAX_LOG_ENTRIES: usize = 1000;
 
@@ -42,27 +44,55 @@ impl Default for LogBuffer {
     }
 }
 
+enum FileLogCmd {
+    Line { text: String, flush: bool },
+    Flush,
+}
+
 /// Logger centralisé capturant tous les événements et erreurs pour l'interface graphique
-/// et les enregistrant simultanément dans un fichier persistant sans réouverture synchrone.
+/// et les enregistrant sur un thread I/O dédié sans jamais bloquer les boucles temps réel.
 pub struct GuiLogger {
     buffer: Arc<Mutex<LogBuffer>>,
-    file_writer: Mutex<Option<BufWriter<File>>>,
+    file_tx: Option<SyncSender<FileLogCmd>>,
 }
 
 impl GuiLogger {
     pub fn init(log_file_path: &str) -> Arc<Mutex<LogBuffer>> {
         let buffer = Arc::new(Mutex::new(LogBuffer::default()));
 
-        let file_writer = OpenOptions::new()
+        let file_tx = OpenOptions::new()
             .create(true)
             .append(true)
             .open(log_file_path)
             .ok()
-            .map(BufWriter::new);
+            .and_then(|file| {
+                let (tx, rx) = mpsc::sync_channel::<FileLogCmd>(512);
+                thread::Builder::new()
+                    .name("fpv-log-writer".into())
+                    .spawn(move || {
+                        let mut writer = BufWriter::new(file);
+                        while let Ok(cmd) = rx.recv() {
+                            match cmd {
+                                FileLogCmd::Line { text, flush } => {
+                                    let _ = writer.write_all(text.as_bytes());
+                                    if flush {
+                                        let _ = writer.flush();
+                                    }
+                                }
+                                FileLogCmd::Flush => {
+                                    let _ = writer.flush();
+                                }
+                            }
+                        }
+                        let _ = writer.flush();
+                    })
+                    .ok()
+                    .map(|_| tx)
+            });
 
         let logger = Box::new(Self {
             buffer: Arc::clone(&buffer),
-            file_writer: Mutex::new(file_writer),
+            file_tx,
         });
 
         if log::set_boxed_logger(logger).is_ok() {
@@ -107,19 +137,16 @@ impl Log for GuiLogger {
             entry.timestamp, entry.level, entry.target, entry.message
         );
 
-        // Écriture persistante sur descripteur ouvert avec tampon BufWriter
-        {
-            let mut writer_lock = self.file_writer.lock();
-            if let Some(ref mut writer) = *writer_lock {
-                let _ = writeln!(
-                    writer,
-                    "[{}] [{:<5}] ({}) {}",
-                    entry.timestamp, entry.level, entry.target, entry.message
-                );
-                if record.level() <= Level::Warn {
-                    let _ = writer.flush();
-                }
-            }
+        // Envoi non-bloquant vers le thread d'écriture disque (jamais d'I/O sur thread temps réel)
+        if let Some(ref tx) = self.file_tx {
+            let line = format!(
+                "[{}] [{:<5}] ({}) {}\n",
+                entry.timestamp, entry.level, entry.target, entry.message
+            );
+            let _ = tx.try_send(FileLogCmd::Line {
+                text: line,
+                flush: record.level() <= Level::Warn,
+            });
         }
 
         // Ajout dans le tampon de l'interface graphique
@@ -144,9 +171,8 @@ impl Log for GuiLogger {
     }
 
     fn flush(&self) {
-        let mut writer_lock = self.file_writer.lock();
-        if let Some(ref mut writer) = *writer_lock {
-            let _ = writer.flush();
+        if let Some(ref tx) = self.file_tx {
+            let _ = tx.try_send(FileLogCmd::Flush);
         }
     }
 }

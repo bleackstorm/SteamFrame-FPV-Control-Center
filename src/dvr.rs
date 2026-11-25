@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Format de conteneur d'enregistrement DVR
+/// Plafond mémoire de la file `appsrc` DVR (32 Mo) pour empêcher tout OOM si le stockage ralentit.
+const DVR_MAX_QUEUE_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DvrContainer {
     Mkv,
@@ -104,7 +105,7 @@ impl DvrRecorder {
         let muxer = container.muxer_element();
 
         let pipeline_str = format!(
-            "appsrc name=dvr_src is-live=true format=time do-timestamp=true caps={caps} ! \
+            "appsrc name=dvr_src is-live=true format=time do-timestamp=true max-bytes={DVR_MAX_QUEUE_BYTES} caps={caps} ! \
              {parser} config-interval=-1 ! \
              {muxer} ! \
              filesink name=dvr_sink sync=false"
@@ -135,7 +136,7 @@ impl DvrRecorder {
         let muxer = container.muxer_element();
 
         let pipeline_str = format!(
-            "appsrc name=dvr_src is-live=true format=time do-timestamp=true \
+            "appsrc name=dvr_src is-live=true format=time do-timestamp=true max-bytes={DVR_MAX_QUEUE_BYTES} \
              caps=video/x-raw,format=RGBA,width={width},height={height},framerate=60/1 ! \
              videoconvert ! \
              x264enc tune=zerolatency speed-preset=ultrafast bitrate=8000 key-int-max=60 ! \
@@ -236,9 +237,13 @@ impl DvrRecorder {
         self.is_recording.load(Ordering::Relaxed)
     }
 
-    /// Pousse un buffer GStreamer existant (zéro-copie de pointeur GstBuffer)
+    /// Pousse un buffer GStreamer existant (zéro-copie de pointeur GstBuffer, avec garde-fou anti-OOM)
     pub fn push_buffer(&self, buffer: gst::Buffer) {
         if !self.is_recording.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.appsrc.current_level_bytes() >= DVR_MAX_QUEUE_BYTES {
+            // File saturée (stockage lent) : abandonner la trame plutôt que saturer la RAM en vol.
             return;
         }
         self.bytes_written

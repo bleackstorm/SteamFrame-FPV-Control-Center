@@ -2,14 +2,13 @@
 name = "steamframe-fpv"
 version = "0.3.0"
 edition = "2021"
-description = "Application graphique et VR native Steam Frame (OpenXR + Vulkan + egui) pour Eachine Sphere Link (USB RNDIS) et Head-Tracking RadioMaster Nomad (ELRS Wi-Fi)"
+description = "Application graphique et VR native Steam Frame (OpenXR + Vulkan + GPUI) pour Eachine Sphere Link (USB RNDIS) et Head-Tracking RadioMaster Nomad (ELRS Wi-Fi)"
 
 [dependencies]
 anyhow = "1.0"
 ash = "0.38"
 chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
-eframe = { version = "0.29", default-features = true }
 glam = "0.29"
 gpui = "0.2.2"
 gstreamer = "0.23"

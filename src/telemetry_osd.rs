@@ -397,6 +397,48 @@ impl Drop for TelemetryReceiver {
     }
 }
 
+/// Pages du Menu Minimaliste VR intégré à l'OSD OpenXR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VrMenuPage {
+    #[default]
+    Main,
+    Advanced,
+}
+
+impl VrMenuPage {
+    pub const fn item_count(self) -> usize {
+        match self {
+            Self::Main => VR_MENU_MAIN_COUNT,
+            Self::Advanced => VR_MENU_ADV_COUNT,
+        }
+    }
+}
+
+/// Nombre d'entrées dans le menu principal minimaliste VR (actions essentielles).
+pub const VR_MENU_MAIN_COUNT: usize = 8;
+/// Nombre d'entrées dans le sous-menu Avancé VR.
+pub const VR_MENU_ADV_COUNT: usize = 7;
+
+/// Données d'affichage zéro-allocation (`Copy`) pour le Menu Minimaliste VR dans le casque.
+#[derive(Debug, Clone, Copy)]
+pub struct VrMenuRenderData {
+    pub page: VrMenuPage,
+    pub selected_idx: usize,
+    pub control_source: ControlSource,
+    pub head_tracking_on: bool,
+    pub telemetry_osd_on: bool,
+    pub projection_label: &'static str,
+    pub screen_distance_m: f32,
+    pub lens_k1: f32,
+    pub camera_fov_deg: f32,
+    pub dvr_recording: bool,
+    pub gear_3_max: u16,
+    pub vibration_pct: u8,
+    pub wifi_channel: u16,
+    pub quit_confirm_pending: bool,
+    pub feedback_msg: Option<(&'static str, bool)>,
+}
+
 /// Moteur d'incrustation graphique OSD (HUD vectoriel + police bitmap 5x7 avec contour)
 pub struct OsdOverlay;
 
@@ -567,6 +609,408 @@ impl OsdOverlay {
         );
 
         Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y);
+    }
+
+    /// Mini-barre discrète affichée dans le casque au démarrage ou en l'absence de signal VRX.
+    pub fn render_vr_standby_bar(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        has_video_stream: bool,
+        control_source: ControlSource,
+        dvr_recording: bool,
+    ) {
+        let scale = (height / 360).max(1);
+        let s = scale as i32;
+        let char_w = 6 * s;
+
+        let mut bar_buf = StackStr::<64>::new();
+        let vrx_lbl = if has_video_stream { "VRX OK" } else { "VRX ATTENTE" };
+        let src_lbl = match control_source {
+            ControlSource::G29 => "G29",
+            ControlSource::SteamController => "STEAM",
+        };
+        let dvr_lbl = if dvr_recording { " | REC" } else { "" };
+        let _ = write!(
+            bar_buf,
+            "{} | CTRL: {}{} | MENU: OPT/VIEW/MENU",
+            vrx_lbl, src_lbl, dvr_lbl
+        );
+
+        let text = bar_buf.as_str();
+        let text_w = text.chars().count() as i32 * char_w;
+        let pad_x = 10 * s;
+        let bar_w = (text_w + pad_x * 2).min(width as i32 - 16);
+        let bar_h = 15 * s;
+        let bx = (width as i32 - bar_w) / 2;
+        let by = (height as i32) - bar_h - 14 * s;
+
+        Self::darken_rect(rgba, width, height, bx, by, bar_w, bar_h, [8, 14, 24]);
+        Self::draw_rect_outline(
+            rgba,
+            width,
+            height,
+            bx,
+            by,
+            bar_w,
+            bar_h,
+            if has_video_stream {
+                [0, 220, 255, 255]
+            } else {
+                [255, 180, 40, 255]
+            },
+        );
+        let tx = bx + (bar_w - text_w) / 2;
+        Self::draw_text(
+            rgba,
+            width,
+            height,
+            tx.max(bx + 4),
+            by + 4 * s,
+            text,
+            scale,
+            [225, 240, 255, 255],
+        );
+    }
+
+    /// Dessine le Menu Minimaliste VR superposé (navigable au Volant G29, Steam Controller et Contrôleurs OpenXR).
+    pub fn render_vr_menu(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        menu: &VrMenuRenderData,
+    ) {
+        let scale = (height / 360).max(1);
+        let s = scale as i32;
+        let char_w = 6 * s;
+        let row_h = 12 * s;
+        let item_count = menu.page.item_count();
+
+        let panel_w = (304 * s).min(width as i32 - 16).max(180);
+        let header_h = 18 * s;
+        let footer_h = 20 * s;
+        let panel_h = (header_h + (item_count as i32 * row_h) + footer_h)
+            .min(height as i32 - 12);
+
+        let px0 = (width as i32 - panel_w) / 2;
+        let py0 = (height as i32 - panel_h) / 2;
+
+        // 1. Fond assombri translucide haute lisibilité (assombrissement 75% + teinte cockpit bleu nuit)
+        Self::darken_rect(rgba, width, height, px0, py0, panel_w, panel_h, [6, 10, 18]);
+
+        // Bandeau titre supérieur
+        Self::fill_rect(
+            rgba,
+            width,
+            height,
+            px0 + 1,
+            py0 + 1,
+            panel_w - 2,
+            header_h - 2,
+            [12, 28, 46, 255],
+        );
+
+        // Double bordure cyan lumineuse
+        Self::draw_rect_outline(
+            rgba,
+            width,
+            height,
+            px0,
+            py0,
+            panel_w,
+            panel_h,
+            [0, 229, 255, 255],
+        );
+        Self::draw_rect_outline(
+            rgba,
+            width,
+            height,
+            px0 + 2,
+            py0 + 2,
+            panel_w - 4,
+            panel_h - 4,
+            [25, 75, 110, 255],
+        );
+
+        let title = match menu.page {
+            VrMenuPage::Main => "[ STEAMFRAME VR MENU ]",
+            VrMenuPage::Advanced => "[ MENU VR : AVANCE ]",
+        };
+        let title_x = px0 + (panel_w - (title.len() as i32 * char_w)) / 2;
+        Self::draw_text(
+            rgba,
+            width,
+            height,
+            title_x.max(px0 + 6),
+            py0 + 5 * s,
+            title,
+            scale,
+            [0, 235, 255, 255],
+        );
+
+        let selected = menu.selected_idx % item_count;
+
+        for idx in 0..item_count {
+            let ry = py0 + header_h + (idx as i32 * row_h);
+            if ry + row_h > py0 + panel_h - footer_h + 2 {
+                break;
+            }
+            let is_sel = idx == selected;
+            if is_sel {
+                let is_quit_row = menu.page == VrMenuPage::Main && idx == 7;
+                let row_bg = if is_quit_row && menu.quit_confirm_pending {
+                    [120, 24, 24, 255]
+                } else {
+                    [20, 58, 86, 255]
+                };
+                Self::fill_rect(
+                    rgba,
+                    width,
+                    height,
+                    px0 + 4,
+                    ry,
+                    panel_w - 8,
+                    row_h - 1,
+                    row_bg,
+                );
+            }
+
+            let mut label_buf = StackStr::<32>::new();
+            let mut val_buf = StackStr::<32>::new();
+            let prefix = if is_sel { "> " } else { "  " };
+
+            let val_color = match (menu.page, idx) {
+                // --- PAGE PRINCIPALE MINIMALISTE (8 entrées) ---
+                (VrMenuPage::Main, 0) => {
+                    let _ = write!(label_buf, "{}SOURCE PILOTAGE", prefix);
+                    let src_lbl = match menu.control_source {
+                        ControlSource::G29 => "< G29 VOLANT >",
+                        ControlSource::SteamController => "< STEAM CTRL >",
+                    };
+                    let _ = write!(val_buf, "{}", src_lbl);
+                    [255, 190, 60, 255]
+                }
+                (VrMenuPage::Main, 1) => {
+                    let _ = write!(label_buf, "{}CENTRER VUE HT", prefix);
+                    let _ = write!(val_buf, "[ TARE ]");
+                    [0, 235, 255, 255]
+                }
+                (VrMenuPage::Main, 2) => {
+                    let _ = write!(label_buf, "{}PROJECTION VR", prefix);
+                    let _ = write!(val_buf, "< {} >", menu.projection_label);
+                    [100, 225, 255, 255]
+                }
+                (VrMenuPage::Main, 3) => {
+                    let _ = write!(label_buf, "{}DISTANCE ECRAN", prefix);
+                    let _ = write!(val_buf, "< {:.1} M >", menu.screen_distance_m);
+                    [235, 240, 250, 255]
+                }
+                (VrMenuPage::Main, 4) => {
+                    let _ = write!(label_buf, "{}OSD TELEMETRIE", prefix);
+                    let _ = write!(
+                        val_buf,
+                        "{}",
+                        if menu.telemetry_osd_on { "< ON >" } else { "< OFF >" }
+                    );
+                    if menu.telemetry_osd_on {
+                        [90, 255, 130, 255]
+                    } else {
+                        [160, 175, 195, 255]
+                    }
+                }
+                (VrMenuPage::Main, 5) => {
+                    let _ = write!(label_buf, "{}ENREGISTREUR DVR", prefix);
+                    let _ = write!(
+                        val_buf,
+                        "{}",
+                        if menu.dvr_recording { "< REC >" } else { "< STOP >" }
+                    );
+                    if menu.dvr_recording {
+                        [255, 70, 70, 255]
+                    } else {
+                        [180, 190, 205, 255]
+                    }
+                }
+                (VrMenuPage::Main, 6) => {
+                    let _ = write!(label_buf, "{}REGLAGES AVANCES", prefix);
+                    let _ = write!(val_buf, "[ OUVRIR > ]");
+                    [160, 215, 255, 255]
+                }
+                (VrMenuPage::Main, _) => {
+                    let _ = write!(label_buf, "{}QUITTER L'APP", prefix);
+                    if menu.quit_confirm_pending {
+                        let _ = write!(val_buf, "[ CONFIRMER ! ]");
+                        [255, 80, 80, 255]
+                    } else {
+                        let _ = write!(val_buf, "[ FERMER ]");
+                        [255, 130, 120, 255]
+                    }
+                }
+                // --- SOUS-MENU AVANCÉ (7 entrées) ---
+                (VrMenuPage::Advanced, 0) => {
+                    let _ = write!(label_buf, "{}< RETOUR MENU", prefix);
+                    let _ = write!(val_buf, "[ B / RETOUR ]");
+                    [0, 235, 255, 255]
+                }
+                (VrMenuPage::Advanced, 1) => {
+                    let _ = write!(label_buf, "{}SUIVI TETE (HT)", prefix);
+                    let _ = write!(
+                        val_buf,
+                        "{}",
+                        if menu.head_tracking_on { "< ON >" } else { "< OFF >" }
+                    );
+                    if menu.head_tracking_on {
+                        [90, 255, 130, 255]
+                    } else {
+                        [160, 175, 195, 255]
+                    }
+                }
+                (VrMenuPage::Advanced, 2) => {
+                    let _ = write!(label_buf, "{}CORRECTION K1", prefix);
+                    let _ = write!(val_buf, "< {:+.2} >", menu.lens_k1);
+                    [235, 240, 250, 255]
+                }
+                (VrMenuPage::Advanced, 3) => {
+                    let _ = write!(label_buf, "{}FOV CAMERA", prefix);
+                    let _ = write!(val_buf, "< {:.0}° >", menu.camera_fov_deg);
+                    [235, 240, 250, 255]
+                }
+                (VrMenuPage::Advanced, 4) => {
+                    let _ = write!(label_buf, "{}PLAFOND 3E VIT.", prefix);
+                    let _ = write!(val_buf, "< {} >", menu.gear_3_max);
+                    [255, 190, 60, 255]
+                }
+                (VrMenuPage::Advanced, 5) => {
+                    let _ = write!(label_buf, "{}VIBRATIONS SC", prefix);
+                    let _ = write!(val_buf, "< {}% >", menu.vibration_pct);
+                    [100, 225, 255, 255]
+                }
+                (VrMenuPage::Advanced, _) => {
+                    let _ = write!(label_buf, "{}CANAL RADXA 5.8G", prefix);
+                    let _ = write!(val_buf, "< CH {} >", menu.wifi_channel);
+                    [255, 190, 60, 255]
+                }
+            };
+
+            let lbl_color = if is_sel {
+                [255, 255, 255, 255]
+            } else {
+                [195, 210, 228, 255]
+            };
+            let text_y = ry + 3 * s;
+            Self::draw_text(
+                rgba,
+                width,
+                height,
+                px0 + 8 * s,
+                text_y,
+                label_buf.as_str(),
+                scale,
+                lbl_color,
+            );
+
+            let vx = (px0 + panel_w - 8 * s) - (val_buf.as_str().chars().count() as i32 * char_w);
+            Self::draw_text(
+                rgba,
+                width,
+                height,
+                vx.max(px0 + panel_w / 2),
+                text_y,
+                val_buf.as_str(),
+                scale,
+                val_color,
+            );
+        }
+
+        // Pied du menu : message de retour (erreur d'armement / confirmation) ou aide touches
+        let footer_y = py0 + panel_h - footer_h + 6 * s;
+        if let Some((msg, is_err)) = menu.feedback_msg {
+            let color = if is_err {
+                [255, 75, 75, 255]
+            } else {
+                [90, 255, 130, 255]
+            };
+            let fx = px0 + (panel_w - (msg.chars().count() as i32 * char_w)) / 2;
+            Self::draw_text(
+                rgba,
+                width,
+                height,
+                fx.max(px0 + 6),
+                footer_y,
+                msg,
+                scale,
+                color,
+            );
+        } else {
+            let help = match menu.page {
+                VrMenuPage::Main => "STICK/DPAD:CHOIX  A/G/D:REGLER  B:FERMER",
+                VrMenuPage::Advanced => "G/D:CHANGER  A:APPLIQUER  B:RETOUR MENU",
+            };
+            let hx = px0 + (panel_w - (help.len() as i32 * char_w)) / 2;
+            Self::draw_text(
+                rgba,
+                width,
+                height,
+                hx.max(px0 + 6),
+                footer_y,
+                help,
+                scale,
+                [150, 180, 210, 255],
+            );
+        }
+    }
+
+    fn darken_rect(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tint: [u8; 3],
+    ) {
+        let x0 = x.clamp(0, width as i32) as u32;
+        let y0 = y.clamp(0, height as i32) as u32;
+        let x1 = (x + w).clamp(0, width as i32) as u32;
+        let y1 = (y + h).clamp(0, height as i32) as u32;
+        for row in y0..y1 {
+            let row_start = (row * width + x0) as usize * 4;
+            let row_end = (row * width + x1) as usize * 4;
+            if row_end <= rgba.len() {
+                for px in rgba[row_start..row_end].chunks_exact_mut(4) {
+                    px[0] = (px[0] >> 2).saturating_add(tint[0]);
+                    px[1] = (px[1] >> 2).saturating_add(tint[1]);
+                    px[2] = (px[2] >> 2).saturating_add(tint[2]);
+                    px[3] = 255;
+                }
+            }
+        }
+    }
+
+    fn fill_rect(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: [u8; 4],
+    ) {
+        let x0 = x.clamp(0, width as i32) as u32;
+        let y0 = y.clamp(0, height as i32) as u32;
+        let x1 = (x + w).clamp(0, width as i32) as u32;
+        let y1 = (y + h).clamp(0, height as i32) as u32;
+        for row in y0..y1 {
+            let row_start = (row * width + x0) as usize * 4;
+            let row_end = (row * width + x1) as usize * 4;
+            if row_end <= rgba.len() {
+                for px in rgba[row_start..row_end].chunks_exact_mut(4) {
+                    px.copy_from_slice(&color);
+                }
+            }
+        }
     }
 
     fn draw_g29_hud(
@@ -871,6 +1315,11 @@ impl OsdOverlay {
             ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b01000],
             '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
             '°' => [0b01100, 0b10010, 0b10010, 0b01100, 0b00000, 0b00000, 0b00000],
+            '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+            '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
+            '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+            '\'' => [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+            '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
 
             _ => [0b00000; 7],
         }
@@ -890,6 +1339,43 @@ mod tests {
         let mut s4 = StackStr::<4>::new();
         let _ = write!(s4, "12°");
         assert_eq!(s4.as_str(), "12°");
+    }
+
+    #[test]
+    fn test_render_vr_menu_bounds_and_output() {
+        let mut rgba = vec![100u8; 1280 * 720 * 4];
+        let mut menu = VrMenuRenderData {
+            page: VrMenuPage::Main,
+            selected_idx: 0,
+            control_source: ControlSource::SteamController,
+            head_tracking_on: true,
+            telemetry_osd_on: true,
+            projection_label: "DOME 140",
+            screen_distance_m: 1.6,
+            lens_k1: -0.14,
+            camera_fov_deg: 140.0,
+            dvr_recording: false,
+            gear_3_max: 1220,
+            vibration_pct: 100,
+            wifi_channel: 161,
+            quit_confirm_pending: false,
+            feedback_msg: Some(("TARE HT OK", false)),
+        };
+        OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
+        let center_idx = ((720 / 2) * 1280 + (1280 / 2)) * 4;
+        assert_ne!(&rgba[center_idx..center_idx + 3], &[100, 100, 100]);
+
+        menu.page = VrMenuPage::Advanced;
+        menu.selected_idx = 6;
+        OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
+        OsdOverlay::render_vr_standby_bar(
+            &mut rgba,
+            1280,
+            720,
+            false,
+            ControlSource::G29,
+            false,
+        );
     }
 
     #[test]
