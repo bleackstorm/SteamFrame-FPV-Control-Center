@@ -16,6 +16,7 @@ gstreamer-app = "0.23"
 gstreamer-video = "0.23"
 image = "0.25"
 log = "0.4"
+naga = { version = "25.0.1", default-features = false, features = ["wgsl-in", "spv-out"] }
 openxr = { version = "0.19", features = ["loaded"] }
 parking_lot = "0.12"
 smallvec = "1.16"

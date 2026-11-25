@@ -47,6 +47,8 @@ pub struct TelemetryState {
     pub battery_voltage_v: f32,
     pub battery_current_a: f32,
     pub battery_remaining_pct: i8,
+    /// Nombre de cellules LiPo auto-détecté (2..=6) dès réception d'une tension valide >= 6.0 V
+    pub battery_cells_detected: u8,
     pub drone_roll_rad: f32,
     pub drone_pitch_rad: f32,
     pub drone_heading_deg: f32,
@@ -56,6 +58,13 @@ pub struct TelemetryState {
     pub throttle_pct: u16,
     pub link_quality_pct: u8,
     pub rssi_dbm: i8,
+    /// Données GPS CRSF (0x02) & Mode de vol CRSF (0x21)
+    pub gps_lat_deg: f64,
+    pub gps_lon_deg: f64,
+    pub gps_sats: u8,
+    pub gps_alt_m: f32,
+    pub gps_fix_valid: bool,
+    pub flight_mode: String,
     pub packets_received: u64,
     pub last_update: Option<Instant>,
     /// Rugosité terrain dérivée de l'attitude Pitch/Roll (0..255) pour le retour haptique
@@ -71,6 +80,7 @@ impl Default for TelemetryState {
             battery_voltage_v: 0.0,
             battery_current_a: 0.0,
             battery_remaining_pct: -1,
+            battery_cells_detected: 0,
             drone_roll_rad: 0.0,
             drone_pitch_rad: 0.0,
             drone_heading_deg: 0.0,
@@ -80,6 +90,12 @@ impl Default for TelemetryState {
             throttle_pct: 0,
             link_quality_pct: 0,
             rssi_dbm: -127,
+            gps_lat_deg: 0.0,
+            gps_lon_deg: 0.0,
+            gps_sats: 0,
+            gps_alt_m: 0.0,
+            gps_fix_valid: false,
+            flight_mode: String::new(),
             packets_received: 0,
             last_update: None,
             terrain_roughness: 0,
@@ -97,6 +113,51 @@ impl TelemetryState {
             && self
                 .last_update
                 .is_some_and(|t| t.elapsed() <= Duration::from_millis(2500))
+    }
+
+    /// Auto-détecte le nombre de cellules LiPo (2S..6S) sur la tension initiale du pack.
+    pub fn update_battery_voltage(&mut self, voltage_v: f32) {
+        if !voltage_v.is_finite() || voltage_v < 0.0 {
+            return;
+        }
+        self.battery_voltage_v = voltage_v;
+        if self.battery_cells_detected == 0 && (6.0..=26.5).contains(&voltage_v) {
+            let est = (voltage_v / 4.35).ceil().clamp(2.0, 6.0) as u8;
+            self.battery_cells_detected = est;
+        }
+    }
+
+    /// Nombre de cellules effectif (config manuelle prioritaire si >= 2, sinon auto-détecté).
+    pub fn effective_cells(&self, configured_cells: u8) -> u8 {
+        if (2..=6).contains(&configured_cells) {
+            configured_cells
+        } else if (2..=6).contains(&self.battery_cells_detected) {
+            self.battery_cells_detected
+        } else if self.battery_voltage_v >= 6.0 && self.battery_voltage_v <= 26.5 {
+            (self.battery_voltage_v / 4.35).ceil().clamp(2.0, 6.0) as u8
+        } else {
+            0
+        }
+    }
+
+    pub fn cell_voltage_v(&self, configured_cells: u8) -> Option<f32> {
+        let cells = self.effective_cells(configured_cells);
+        if cells >= 2 && self.battery_voltage_v > 0.5 {
+            Some(self.battery_voltage_v / cells as f32)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_battery_critical(&self, configured_cells: u8, crit_cell_v: f32) -> bool {
+        self.is_live()
+            && self
+                .cell_voltage_v(configured_cells)
+                .is_some_and(|cv| cv < crit_cell_v)
+    }
+
+    pub fn is_link_critical(&self) -> bool {
+        self.is_live() && self.link_quality_pct < 50
     }
 
     /// Calcule la rugosité du terrain (0..255) à partir de la dérivée Pitch/Roll,
@@ -309,7 +370,7 @@ impl TelemetryReceiver {
                 }
                 0xC8 | 0xEA | 0xEE if i + 4 <= data.len() => {
                     let frame_len = data[i + 1] as usize;
-                    if frame_len >= 2 && frame_len <= 62 && i + 2 + frame_len <= data.len() {
+                    if (2..=62).contains(&frame_len) && i + 2 + frame_len <= data.len() {
                         let crc_idx = i + 2 + frame_len - 1;
                         let expected_crc = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(
                             &data[i + 2..crc_idx],
@@ -345,7 +406,7 @@ impl TelemetryReceiver {
                 let current_ca = i16::from_le_bytes([padded[16], padded[17]]);
                 let remaining = padded[30] as i8;
                 if voltage_mv != u16::MAX {
-                    st.battery_voltage_v = voltage_mv as f32 / 1000.0;
+                    st.update_battery_voltage(voltage_mv as f32 / 1000.0);
                 }
                 if current_ca != -1 {
                     st.battery_current_a = current_ca as f32 / 100.0;
@@ -412,10 +473,31 @@ impl TelemetryReceiver {
         st.last_update = Some(Instant::now());
 
         match frame_type {
+            0x02 if payload.len() >= 15 => {
+                // CRSF GPS : lat/lon (i32 * 1e-7), groundspeed (u16 * 0.1 km/h), heading (u16 * 0.01 deg),
+                // altitude (u16 - 1000 m), satellites (u8)
+                let lat_raw = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                let lon_raw = i32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let gs_10kmh = u16::from_be_bytes([payload[8], payload[9]]);
+                let hdg_100 = u16::from_be_bytes([payload[10], payload[11]]);
+                let alt_off = u16::from_be_bytes([payload[12], payload[13]]);
+                let sats = payload[14];
+
+                st.gps_lat_deg = lat_raw as f64 / 1e7;
+                st.gps_lon_deg = lon_raw as f64 / 1e7;
+                st.gps_sats = sats;
+                st.gps_alt_m = alt_off as f32 - 1000.0;
+                st.gps_fix_valid = sats >= 4 && (lat_raw != 0 || lon_raw != 0);
+                st.groundspeed_ms = (gs_10kmh as f32 * 0.1) / 3.6;
+                st.altitude_m = st.gps_alt_m;
+                if hdg_100 <= 36000 {
+                    st.drone_heading_deg = hdg_100 as f32 / 100.0;
+                }
+            }
             0x08 if payload.len() >= 8 => {
                 let mv_div_100 = u16::from_be_bytes([payload[0], payload[1]]);
                 let ma_div_100 = u16::from_be_bytes([payload[2], payload[3]]);
-                st.battery_voltage_v = mv_div_100 as f32 / 10.0;
+                st.update_battery_voltage(mv_div_100 as f32 / 10.0);
                 st.battery_current_a = ma_div_100 as f32 / 10.0;
                 st.battery_remaining_pct = payload[7] as i8;
             }
@@ -442,6 +524,16 @@ impl TelemetryReceiver {
                 let pitch = st.drone_pitch_rad;
                 let roll = st.drone_roll_rad;
                 st.update_attitude_roughness(pitch, roll);
+            }
+            0x21 if !payload.is_empty() => {
+                // CRSF FLIGHT_MODE : chaîne ASCII terminée par '\0'
+                let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+                if let Ok(mode_str) = std::str::from_utf8(&payload[..end]) {
+                    let trimmed = mode_str.trim();
+                    if !trimmed.is_empty() && trimmed.len() <= 24 {
+                        st.flight_mode = trimmed.to_string();
+                    }
+                }
             }
             _ => {}
         }
@@ -499,6 +591,34 @@ pub struct VrMenuRenderData {
     pub feedback_msg: Option<(&'static str, bool)>,
 }
 
+/// Options d'affichage avancées pour le moteur OSD (cellules LiPo, stats vidéo, GPS/Mode).
+#[derive(Debug, Clone, Copy)]
+pub struct OsdExtraOptions {
+    pub battery_cells: u8,
+    pub battery_warn_cell_v: f32,
+    pub battery_crit_cell_v: f32,
+    pub show_video_stats: bool,
+    pub show_gps: bool,
+    pub video_fps: f32,
+    pub video_jitter_ms: f32,
+    pub video_dropped: u64,
+}
+
+impl Default for OsdExtraOptions {
+    fn default() -> Self {
+        Self {
+            battery_cells: 0,
+            battery_warn_cell_v: 3.5,
+            battery_crit_cell_v: 3.3,
+            show_video_stats: true,
+            show_gps: true,
+            video_fps: 0.0,
+            video_jitter_ms: 0.0,
+            video_dropped: 0,
+        }
+    }
+}
+
 /// Moteur d'incrustation graphique OSD (HUD vectoriel + police bitmap 5x7 avec contour)
 pub struct OsdOverlay;
 
@@ -550,6 +670,7 @@ impl OsdOverlay {
         projection_label: &str,
         dvr_recording: bool,
         dvr_elapsed_secs: u64,
+        extra: &OsdExtraOptions,
     ) {
         let scale = (height / 360).max(2);
 
@@ -602,14 +723,40 @@ impl OsdOverlay {
             );
         }
 
-        let bat_color = if telem.battery_voltage_v > 0.1 && telem.battery_voltage_v < 14.0 {
-            [255, 65, 65, 255]
+        let cell_v_opt = telem.cell_voltage_v(extra.battery_cells);
+        let eff_cells = telem.effective_cells(extra.battery_cells);
+        let bat_color = if let Some(cv) = cell_v_opt {
+            if cv < extra.battery_crit_cell_v {
+                [255, 65, 65, 255]
+            } else if cv < extra.battery_warn_cell_v {
+                [255, 200, 45, 255]
+            } else {
+                [90, 255, 130, 255]
+            }
         } else {
-            [90, 255, 130, 255]
+            [170, 190, 210, 255]
         };
 
-        let mut bat_buf = StackStr::<48>::new();
-        if telem.battery_remaining_pct >= 0 {
+        let mut bat_buf = StackStr::<64>::new();
+        if let Some(cv) = cell_v_opt {
+            if telem.battery_remaining_pct >= 0 {
+                let _ = write!(
+                    bat_buf,
+                    "BAT {:4.1}V ({}S {:3.2}V/C) {:4.1}A {:3}%",
+                    telem.battery_voltage_v,
+                    eff_cells,
+                    cv,
+                    telem.battery_current_a,
+                    telem.battery_remaining_pct
+                );
+            } else {
+                let _ = write!(
+                    bat_buf,
+                    "BAT {:4.1}V ({}S {:3.2}V/C) {:4.1}A",
+                    telem.battery_voltage_v, eff_cells, cv, telem.battery_current_a
+                );
+            }
+        } else if telem.battery_remaining_pct >= 0 {
             let _ = write!(
                 bat_buf,
                 "BAT {:4.1}V  {:4.1}A  {:3}%",
@@ -624,15 +771,49 @@ impl OsdOverlay {
         }
         Self::draw_text(rgba, width, height, 32, 28, bat_buf.as_str(), scale, bat_color);
 
-        let lq_color = if telem.link_quality_pct < 70 {
+        // Ligne GPS / Mode de vol CRSF (si activée et disponible)
+        if extra.show_gps && (!telem.flight_mode.is_empty() || telem.gps_sats > 0) {
+            let mut gps_buf = StackStr::<64>::new();
+            if !telem.flight_mode.is_empty() && telem.gps_sats > 0 {
+                let _ = write!(gps_buf, "MODE {}  SAT {}", telem.flight_mode, telem.gps_sats);
+            } else if !telem.flight_mode.is_empty() {
+                let _ = write!(gps_buf, "MODE {}", telem.flight_mode);
+            } else {
+                let _ = write!(gps_buf, "GPS SAT {}", telem.gps_sats);
+            }
+            let gps_y = 28 + (9 * scale as i32);
+            Self::draw_text(rgba, width, height, 32, gps_y, gps_buf.as_str(), scale, [190, 225, 255, 245]);
+        }
+
+        let lq_color = if !telem.is_live() || telem.link_quality_pct < 50 {
+            [255, 65, 65, 255]
+        } else if telem.link_quality_pct < 70 {
             [255, 180, 40, 255]
         } else {
             [100, 225, 255, 255]
         };
         let mut link_buf = StackStr::<48>::new();
         let _ = write!(link_buf, "LQ {:3}%  RSSI {:3}DBM", telem.link_quality_pct, telem.rssi_dbm);
-        let right_x = width.saturating_sub((link_buf.as_str().len() as u32) * 6 * scale + 32) as i32;
+        let right_x = width.saturating_sub((link_buf.as_str().chars().count() as u32) * 6 * scale + 32) as i32;
         Self::draw_text(rgba, width, height, right_x, 28, link_buf.as_str(), scale, lq_color);
+
+        // Ligne compacte de métriques lien vidéo (FPS / Jitter / Drops)
+        if extra.show_video_stats && extra.video_fps > 0.5 {
+            let mut vid_buf = StackStr::<48>::new();
+            let _ = write!(
+                vid_buf,
+                "VID {:2.0}FPS  JIT {:3.1}MS  DRP {}",
+                extra.video_fps, extra.video_jitter_ms, extra.video_dropped
+            );
+            let vx = width.saturating_sub((vid_buf.as_str().chars().count() as u32) * 6 * scale + 32) as i32;
+            let vy = 28 + (9 * scale as i32);
+            let vid_col = if extra.video_jitter_ms > 8.0 {
+                [255, 190, 60, 245]
+            } else {
+                [150, 220, 200, 240]
+            };
+            Self::draw_text(rgba, width, height, vx, vy, vid_buf.as_str(), scale, vid_col);
+        }
 
         let radar_top = top_center_bottom + 6;
         let radar_bottom = Self::draw_gimbal_radar(
@@ -1057,6 +1238,7 @@ impl OsdOverlay {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn darken_rect(
         rgba: &mut [u8],
         width: u32,
@@ -1075,16 +1257,25 @@ impl OsdOverlay {
             let row_start = (row * width + x0) as usize * 4;
             let row_end = (row * width + x1) as usize * 4;
             if row_end <= rgba.len() {
-                for px in rgba[row_start..row_end].chunks_exact_mut(4) {
-                    px[0] = (px[0] >> 2).saturating_add(tint[0]);
-                    px[1] = (px[1] >> 2).saturating_add(tint[1]);
-                    px[2] = (px[2] >> 2).saturating_add(tint[2]);
-                    px[3] = 255;
+                for px in rgba[row_start..row_end].as_chunks_mut::<4>().0 {
+                    if px[3] == 0 {
+                        // Sur couche OpenXR transparente dédiée : fond verre fumé semi-transparent
+                        px[0] = tint[0];
+                        px[1] = tint[1];
+                        px[2] = tint[2];
+                        px[3] = 215;
+                    } else {
+                        px[0] = (px[0] >> 2).saturating_add(tint[0]);
+                        px[1] = (px[1] >> 2).saturating_add(tint[1]);
+                        px[2] = (px[2] >> 2).saturating_add(tint[2]);
+                        px[3] = 255;
+                    }
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rect(
         rgba: &mut [u8],
         width: u32,
@@ -1103,7 +1294,7 @@ impl OsdOverlay {
             let row_start = (row * width + x0) as usize * 4;
             let row_end = (row * width + x1) as usize * 4;
             if row_end <= rgba.len() {
-                for px in rgba[row_start..row_end].chunks_exact_mut(4) {
+                for px in rgba[row_start..row_end].as_chunks_mut::<4>().0 {
                     px.copy_from_slice(&color);
                 }
             }
@@ -1170,7 +1361,6 @@ impl OsdOverlay {
         Self::draw_text(rgba, width, height, pedal_x, gear_y, pedal_buf.as_str(), scale, [230, 235, 245, 255]);
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn draw_gimbal_radar(
         rgba: &mut [u8],
@@ -1587,17 +1777,18 @@ mod tests {
         payload[14..16].copy_from_slice(&15200u16.to_le_bytes()); // 15.2 V
         payload[16..18].copy_from_slice(&450i16.to_le_bytes()); // 4.5 A
 
-        let mut pkt = Vec::new();
-        pkt.push(0xFD);
-        pkt.push(payload.len() as u8);
-        pkt.push(0); // incompat_flags
-        pkt.push(0); // compat_flags
-        pkt.push(1); // seq
-        pkt.push(1); // sysid
-        pkt.push(1); // compid
-        pkt.push(1); // msgid = 1 (SYS_STATUS)
-        pkt.push(0);
-        pkt.push(0);
+        let mut pkt = vec![
+            0xFD,
+            payload.len() as u8,
+            0, // incompat_flags
+            0, // compat_flags
+            1, // seq
+            1, // sysid
+            1, // compid
+            1, // msgid = 1 (SYS_STATUS)
+            0,
+            0,
+        ];
         pkt.extend_from_slice(&payload);
         let crc = crate::nomad_elrs::NomadHeadTracker::mavlink_crc16(&pkt[1..], 124);
         pkt.extend_from_slice(&crc.to_le_bytes());
@@ -1608,5 +1799,51 @@ mod tests {
         assert!((st.battery_voltage_v - 15.2).abs() < 0.01);
         assert!((st.battery_current_a - 4.5).abs() < 0.01);
         assert_eq!(st.battery_remaining_pct, 0);
+        // Auto-détection 4S sur 15.2 V (3.80 V/cell)
+        assert_eq!(st.effective_cells(0), 4);
+        assert!((st.cell_voltage_v(0).unwrap() - 3.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_crsf_gps_and_flight_mode_and_lipo_autodetect() {
+        let state = Arc::new(Mutex::new(TelemetryState::default()));
+
+        // CRSF GPS (0x02) : lat=48.8566, lon=2.3522, speed=36.0 km/h (360), hdg=90.0° (9000), alt=1150 (150m), sats=11
+        let mut gps = [0u8; 19];
+        gps[0] = 0xC8;
+        gps[1] = 17; // type(1) + payload(15) + crc(1)
+        gps[2] = 0x02;
+        gps[3..7].copy_from_slice(&488_566_000i32.to_be_bytes());
+        gps[7..11].copy_from_slice(&23_522_000i32.to_be_bytes());
+        gps[11..13].copy_from_slice(&360u16.to_be_bytes());
+        gps[13..15].copy_from_slice(&9000u16.to_be_bytes());
+        gps[15..17].copy_from_slice(&1150u16.to_be_bytes());
+        gps[17] = 11;
+        gps[18] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&gps[2..18]);
+        TelemetryReceiver::parse_datagram(&gps, &state);
+
+        // CRSF FLIGHT_MODE (0x21) : "ACRO\0"
+        let mut fm = [0u8; 9];
+        fm[0] = 0xC8;
+        fm[1] = 7; // type(1) + payload(5) + crc(1)
+        fm[2] = 0x21;
+        fm[3..8].copy_from_slice(b"ACRO\0");
+        fm[8] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&fm[2..8]);
+        TelemetryReceiver::parse_datagram(&fm, &state);
+
+        let mut st = state.lock();
+        assert!(st.gps_fix_valid);
+        assert_eq!(st.gps_sats, 11);
+        assert!((st.gps_lat_deg - 48.8566).abs() < 1e-4);
+        assert!((st.groundspeed_ms - 10.0).abs() < 0.05);
+        assert!((st.altitude_m - 150.0).abs() < 0.1);
+        assert_eq!(st.flight_mode, "ACRO");
+
+        // LiPo 3S critique (9.6 V -> 3.20 V/cell < 3.30)
+        st.battery_cells_detected = 0;
+        st.update_battery_voltage(12.2);
+        assert_eq!(st.effective_cells(0), 3);
+        st.update_battery_voltage(9.6);
+        assert!(st.is_battery_critical(0, 3.3));
     }
 }
