@@ -36,7 +36,8 @@ impl DvrContainer {
     pub fn muxer_element(&self) -> &'static str {
         match self {
             Self::Mkv => "matroskamux",
-            Self::Mp4 => "mp4mux fragment-duration=2000 faststart=true",
+            // fMP4 (fragment-duration=2000) est déjà résistant aux coupures sans réécriture `faststart` à l'EOS
+            Self::Mp4 => "mp4mux fragment-duration=2000",
         }
     }
 }
@@ -137,7 +138,7 @@ impl DvrRecorder {
 
         let pipeline_str = format!(
             "appsrc name=dvr_src is-live=true format=time do-timestamp=true max-bytes={DVR_MAX_QUEUE_BYTES} \
-             caps=video/x-raw,format=RGBA,width={width},height={height},framerate=60/1 ! \
+             caps=video/x-raw,format=RGBA,width={width},height={height},framerate=0/1 ! \
              videoconvert ! \
              x264enc tune=zerolatency speed-preset=ultrafast bitrate=8000 key-int-max=60 ! \
              h264parse config-interval=-1 ! \
@@ -146,7 +147,7 @@ impl DvrRecorder {
         );
 
         log::info!(
-            "[DVR] Démarrage enregistrement OSD ({width}x{height} @ 60 FPS) -> {:?}",
+            "[DVR] Démarrage enregistrement OSD ({width}x{height} VFR) -> {:?}",
             file_path
         );
 
@@ -237,24 +238,69 @@ impl DvrRecorder {
         self.is_recording.load(Ordering::Relaxed)
     }
 
+    /// Sonde le bus GStreamer (non-bloquant) et rafraîchit la taille réelle du fichier sur disque.
+    fn poll_health_and_size(&self) {
+        if let Some(bus) = self.pipeline.bus() {
+            while let Some(msg) = bus.pop() {
+                use gst::MessageView;
+                match msg.view() {
+                    MessageView::Error(err) => {
+                        log::error!(
+                            "[DVR] Erreur pipeline en cours d'enregistrement ({:?}) : {} — arrêt DVR.",
+                            self.file_path,
+                            err.error()
+                        );
+                        self.is_recording.store(false, Ordering::Release);
+                        break;
+                    }
+                    MessageView::Eos(..) => {
+                        log::warn!("[DVR] EOS inattendu reçu pendant l'enregistrement.");
+                        self.is_recording.store(false, Ordering::Release);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Ok(meta) = fs::metadata(&self.file_path) {
+            self.bytes_written.store(meta.len(), Ordering::Relaxed);
+        }
+    }
+
     /// Pousse un buffer GStreamer existant (zéro-copie de pointeur GstBuffer, avec garde-fou anti-OOM)
     pub fn push_buffer(&self, buffer: gst::Buffer) {
-        if !self.is_recording.load(Ordering::Relaxed) {
+        if !self.is_recording.load(Ordering::Acquire) {
             return;
         }
         if self.appsrc.current_level_bytes() >= DVR_MAX_QUEUE_BYTES {
             // File saturée (stockage lent) : abandonner la trame plutôt que saturer la RAM en vol.
             return;
         }
-        self.bytes_written
-            .fetch_add(buffer.size() as u64, Ordering::Relaxed);
-        self.frames_recorded.fetch_add(1, Ordering::Relaxed);
-        let _ = self.appsrc.push_buffer(buffer);
+        let buf_len = buffer.size() as u64;
+        if let Err(flow_err) = self.appsrc.push_buffer(buffer) {
+            log::error!(
+                "[DVR] Échec push_buffer ({:?}) : arrêt de l'enregistrement.",
+                flow_err
+            );
+            self.is_recording.store(false, Ordering::Release);
+            return;
+        }
+        let frame_num = self.frames_recorded.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.mode == DvrMode::StreamCopy {
+            self.bytes_written.fetch_add(buf_len, Ordering::Relaxed);
+        }
+        if frame_num % 30 == 0 {
+            self.poll_health_and_size();
+        }
     }
 
     /// Pousse un bloc d'octets mémoire (ex: trame RGBA compositée)
     pub fn push_slice(&self, slice: &[u8]) {
-        if !self.is_recording.load(Ordering::Relaxed) {
+        if !self.is_recording.load(Ordering::Acquire) {
+            return;
+        }
+        // Vérifier la saturation AVANT l'allocation `slice.to_vec()` (4 à 8 Mo)
+        if self.appsrc.current_level_bytes() >= DVR_MAX_QUEUE_BYTES {
             return;
         }
         let buffer = gst::Buffer::from_slice(slice.to_vec());
@@ -275,7 +321,7 @@ impl DvrRecorder {
         let _ = self.appsrc.end_of_stream();
 
         if let Some(bus) = self.pipeline.bus() {
-            let deadline = Instant::now() + std::time::Duration::from_millis(1500);
+            let deadline = Instant::now() + std::time::Duration::from_millis(2500);
             while Instant::now() < deadline {
                 if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
                     use gst::MessageView;
@@ -298,6 +344,9 @@ impl DvrRecorder {
         }
 
         let _ = self.pipeline.set_state(gst::State::Null);
+        if let Ok(meta) = fs::metadata(&self.file_path) {
+            self.bytes_written.store(meta.len(), Ordering::Relaxed);
+        }
         log::info!(
             "[DVR] Fichier sauvegardé : {:?} ({} trames, {:.2} Mo)",
             self.file_path,

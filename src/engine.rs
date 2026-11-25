@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use glam::{EulerRot, Quat};
 use openxr as xr;
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -168,6 +168,7 @@ pub struct EngineControlHandle {
     head_tracking_enabled_flag: Arc<AtomicBool>,
     control_source_flag: Arc<AtomicU8>,
     controller_vibration_pct: Arc<AtomicU8>,
+    controller_invert_steering: Arc<AtomicBool>,
     controller_rumble_test: Arc<AtomicBool>,
     gear_speed_limits: Arc<Mutex<GearSpeedLimits>>,
     monitor_ref: Arc<Mutex<RuntimeMonitor>>,
@@ -179,9 +180,106 @@ pub struct EngineControlHandle {
     preview_active_flag: Arc<AtomicBool>,
     exit_requested_flag: Arc<AtomicBool>,
     vr_menu_state: Arc<Mutex<VrMenuState>>,
+    radxa_ssh_busy: Arc<AtomicBool>,
+    persisted_cfg: Arc<Mutex<Option<AppConfig>>>,
+    config_revision: Arc<AtomicU64>,
+    dvr_finalize_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl EngineControlHandle {
+    /// Met à jour la configuration persistée en mémoire, incrémente la révision (pour synchro GPUI)
+    /// et écrit atomiquement `~/.config/steamframe-fpv/config.toml` sur disque.
+    fn persist_live_config(&self) {
+        let maybe_snapshot = {
+            let mut guard = self.persisted_cfg.lock();
+            if let Some(ref mut cfg) = *guard {
+                let opt = self.optical_params.lock().clone();
+                let limits = *self.gear_speed_limits.lock();
+                let wifi_ch = self.vr_menu_state.lock().wifi_channel;
+                cfg.telemetry_enabled = self.telemetry_enabled_flag.load(Ordering::Acquire);
+                cfg.head_tracking_enabled = self.head_tracking_enabled_flag.load(Ordering::Acquire);
+                cfg.control_source = match self.active_control_source() {
+                    ControlSource::G29 => "g29".to_string(),
+                    ControlSource::SteamController => "steam".to_string(),
+                };
+                cfg.controller_vibration = self.controller_vibration_pct.load(Ordering::Acquire).min(100);
+                cfg.controller_invert_steering =
+                    self.controller_invert_steering.load(Ordering::Acquire);
+                cfg.gaz_avant_min = limits.forward_min;
+                cfg.gear_1_max = limits.forward_max[0];
+                cfg.gear_2_max = limits.forward_max[1];
+                cfg.gear_3_max = limits.forward_max[2];
+                cfg.gaz_arriere_min = limits.reverse_min;
+                cfg.gear_reverse_max = limits.reverse_max;
+                cfg.projection_mode = match opt.projection_mode {
+                    ProjectionMode::Dome140 => "dome".to_string(),
+                    ProjectionMode::Cylinder140 => "cylinder".to_string(),
+                    ProjectionMode::FlatQuad => "flat".to_string(),
+                };
+                cfg.camera_fov_deg = opt.camera_fov_deg;
+                cfg.lens_k1 = opt.lens_k1;
+                cfg.lens_k2 = opt.lens_k2;
+                cfg.screen_distance_m = opt.screen_distance_m;
+                cfg.screen_width_m = opt.screen_width_m;
+                cfg.wifi_channel = wifi_ch;
+                Some(cfg.clone())
+            } else {
+                None
+            }
+        };
+        self.config_revision.fetch_add(1, Ordering::Release);
+        if let Some(cfg) = maybe_snapshot {
+            cfg.patch_saved_fields();
+        }
+    }
+
+    pub fn config_revision(&self) -> u64 {
+        self.config_revision.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot_live_config(&self) -> Option<AppConfig> {
+        self.persisted_cfg.lock().clone()
+    }
+
+    pub fn save_full_config(&self, cfg: &AppConfig) {
+        *self.persisted_cfg.lock() = Some(cfg.clone());
+        self.config_revision.fetch_add(1, Ordering::Release);
+        cfg.patch_saved_fields();
+    }
+
+    pub fn track_dvr_finalizer(&self, handle: JoinHandle<()>) {
+        let mut guard = self.dvr_finalize_handles.lock();
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
+    }
+
+    pub fn join_dvr_finalizers(&self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.dvr_finalize_handles.lock();
+            std::mem::take(&mut *guard)
+        };
+        for h in handles {
+            let _ = h.join();
+        }
+    }
+
+    pub fn invert_steering(&self) -> bool {
+        self.controller_invert_steering.load(Ordering::Acquire)
+    }
+
+    pub fn set_invert_steering(&self, invert: bool) {
+        let prev = self
+            .controller_invert_steering
+            .swap(invert, Ordering::AcqRel);
+        if prev != invert {
+            log::info!(
+                "[Action Utilisateur] Inversion direction Steam Controller : {}",
+                if invert { "Inversée" } else { "Normale" }
+            );
+            self.persist_live_config();
+        }
+    }
+
     pub fn request_recenter(&self) {
         *self.head_trim_deg.lock() = (0.0, 0.0);
         self.recenter_flag.store(true, Ordering::Release);
@@ -194,6 +292,7 @@ impl EngineControlHandle {
                 "[Action Utilisateur] Télémétrie & OSD basculés sur : {}",
                 if enabled { "ON (Activé)" } else { "OFF (Désactivé)" }
             );
+            self.persist_live_config();
         }
     }
 
@@ -204,21 +303,28 @@ impl EngineControlHandle {
             "[Action Volant] Télémétrie & OSD basculés sur : {}",
             if now_on { "ON" } else { "OFF" }
         );
+        self.persist_live_config();
         now_on
     }
 
     pub fn set_head_tracking_enabled(&self, enabled: bool) {
         let prev = self.head_tracking_enabled_flag.swap(enabled, Ordering::AcqRel);
         if prev != enabled {
+            if enabled {
+                // Re-tare automatique lors de la réactivation du Head-Tracking
+                self.recenter_flag.store(true, Ordering::Release);
+            }
             log::info!(
                 "[Action Utilisateur] Suivi de Tête (RadioMaster Nomad) basculé sur : {}",
                 if enabled { "ON (Activé)" } else { "OFF (Désactivé)" }
             );
+            self.persist_live_config();
         }
     }
 
     pub fn update_optical_params(&self, opt: LiveOpticalParams) {
         *self.optical_params.lock() = opt;
+        self.persist_live_config();
     }
 
     pub fn cycle_projection_mode(&self) -> &'static str {
@@ -229,7 +335,9 @@ impl EngineControlHandle {
             ProjectionMode::FlatQuad => ProjectionMode::Dome140,
         };
         let lbl = opt.projection_mode.label();
+        drop(opt);
         log::info!("[Action Volant] Mode de projection VR : {}", lbl);
+        self.persist_live_config();
         lbl
     }
 
@@ -286,10 +394,12 @@ impl EngineControlHandle {
         self.control_source_flag
             .store(target.as_u8(), Ordering::Release);
         mon.active_control_source = target;
+        drop(mon);
         log::info!(
             "[Action Utilisateur] Source de conduite basculée sur : {}",
             target.label()
         );
+        self.persist_live_config();
         Ok(())
     }
 
@@ -310,6 +420,7 @@ impl EngineControlHandle {
                 "[Action Utilisateur] Vibrations Steam Controller réglées sur : {}%",
                 clamped
             );
+            self.persist_live_config();
         }
     }
 
@@ -322,9 +433,16 @@ impl EngineControlHandle {
     /// Met à jour à chaud les seuils/plafonds CRSF des vitesses (G29 + Steam Controller).
     pub fn set_gear_speed_limits(&self, limits: GearSpeedLimits) {
         let sanitized = limits.sanitized();
-        let mut guard = self.gear_speed_limits.lock();
-        if *guard != sanitized {
-            *guard = sanitized;
+        let changed = {
+            let mut guard = self.gear_speed_limits.lock();
+            if *guard != sanitized {
+                *guard = sanitized;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
             log::info!(
                 "[Action Utilisateur] Vitesses CRSF réglées : AV_MIN={} | 1ère={} | 2ème={} | 3ème={} | AR_MIN={} | AR_MAX={}",
                 sanitized.forward_min,
@@ -334,6 +452,7 @@ impl EngineControlHandle {
                 sanitized.reverse_min,
                 sanitized.reverse_max
             );
+            self.persist_live_config();
         }
     }
 
@@ -397,8 +516,9 @@ impl EngineControlHandle {
         }
     }
 
-    pub fn close_vr_menu(&self) {
-        let _ = self.vr_menu_back();
+    /// Retourne `true` si le menu a été fermé, `false` s'il est simplement revenu du sous-menu Avancé.
+    pub fn close_vr_menu(&self) -> bool {
+        !self.vr_menu_back()
     }
 
     pub fn vr_menu_move(&self, delta: isize) {
@@ -452,8 +572,11 @@ impl EngineControlHandle {
                     Err(_) => self.vr_menu_state.lock().set_feedback("DESARMER D'ABORD!", true),
                 }
             }
-            // 1: Centrer Vue HT (Tare)
+            // 1: Centrer Vue HT (Tare) — activation explicite uniquement
             (VrMenuPage::Main, 1) => {
+                if !is_activate {
+                    return;
+                }
                 self.request_recenter();
                 self.vr_menu_state.lock().set_feedback("TARE HT OK", false);
             }
@@ -472,14 +595,18 @@ impl EngineControlHandle {
                 let lbl = opt.projection_mode.label();
                 drop(opt);
                 log::info!("[Menu VR] Mode de projection VR : {}", lbl);
+                self.persist_live_config();
                 self.vr_menu_state.lock().set_feedback("PROJECTION MAJ", false);
             }
             // 3: Distance Écran Virtuel (0.8..=4.0 m)
             (VrMenuPage::Main, 3) => {
-                let mut opt = self.optical_params.lock();
-                opt.screen_distance_m =
-                    ((opt.screen_distance_m + step as f32 * 0.2) * 10.0).round() / 10.0;
-                opt.screen_distance_m = opt.screen_distance_m.clamp(0.8, 4.0);
+                {
+                    let mut opt = self.optical_params.lock();
+                    opt.screen_distance_m =
+                        ((opt.screen_distance_m + step as f32 * 0.2) * 10.0).round() / 10.0;
+                    opt.screen_distance_m = opt.screen_distance_m.clamp(0.8, 4.0);
+                }
+                self.persist_live_config();
             }
             // 4: OSD Télémétrie ON/OFF
             (VrMenuPage::Main, 4) => {
@@ -490,21 +617,30 @@ impl EngineControlHandle {
             }
             // 5: Enregistreur DVR
             (VrMenuPage::Main, 5) => {
+                if !is_activate {
+                    return;
+                }
                 let rec = self.toggle_dvr();
                 self.vr_menu_state
                     .lock()
                     .set_feedback(if rec { "DVR DEMARRE" } else { "DVR ARRETE" }, false);
             }
-            // 6: Ouvrir le sous-menu Réglages Avancés
+            // 6: Ouvrir le sous-menu Réglages Avancés (activation explicite uniquement)
             (VrMenuPage::Main, 6) => {
+                if !is_activate {
+                    return;
+                }
                 let mut st = self.vr_menu_state.lock();
                 st.page = VrMenuPage::Advanced;
                 st.selected_idx = 0;
                 st.quit_confirm_until = None;
                 st.feedback = None;
             }
-            // 7: Quitter l'application (double confirmation, refusé si armé)
+            // 7: Quitter l'application (activation explicite + double confirmation, refusé si armé)
             (VrMenuPage::Main, _) => {
+                if !is_activate {
+                    return;
+                }
                 if self.is_vehicle_armed_now() {
                     self.vr_menu_state
                         .lock()
@@ -528,8 +664,11 @@ impl EngineControlHandle {
                 }
             }
             // --- SOUS-MENU AVANCÉ ---
-            // 0: Retour menu principal
+            // 0: Retour menu principal (activation explicite uniquement)
             (VrMenuPage::Advanced, 0) => {
+                if !is_activate {
+                    return;
+                }
                 let mut st = self.vr_menu_state.lock();
                 st.page = VrMenuPage::Main;
                 st.selected_idx = 6;
@@ -545,14 +684,21 @@ impl EngineControlHandle {
             }
             // 2: Correction optique k1 (-0.50..=0.50)
             (VrMenuPage::Advanced, 2) => {
-                let mut opt = self.optical_params.lock();
-                opt.lens_k1 = ((opt.lens_k1 + step as f32 * 0.02) * 100.0).round() / 100.0;
-                opt.lens_k1 = opt.lens_k1.clamp(-0.50, 0.50);
+                {
+                    let mut opt = self.optical_params.lock();
+                    opt.lens_k1 = ((opt.lens_k1 + step as f32 * 0.02) * 100.0).round() / 100.0;
+                    opt.lens_k1 = opt.lens_k1.clamp(-0.50, 0.50);
+                }
+                self.persist_live_config();
             }
             // 3: FOV Caméra (70..=180 deg)
             (VrMenuPage::Advanced, 3) => {
-                let mut opt = self.optical_params.lock();
-                opt.camera_fov_deg = (opt.camera_fov_deg + step as f32 * 5.0).clamp(70.0, 180.0);
+                {
+                    let mut opt = self.optical_params.lock();
+                    opt.camera_fov_deg =
+                        (opt.camera_fov_deg + step as f32 * 5.0).clamp(70.0, 180.0);
+                }
+                self.persist_live_config();
             }
             // 4: Plafond 3ème vitesse CRSF
             (VrMenuPage::Advanced, 4) => {
@@ -570,19 +716,30 @@ impl EngineControlHandle {
             // 6: Canal 5.8 GHz Radxa (G/D sélectionne le canal, A/Croix applique par SSH sécurisé)
             (VrMenuPage::Advanced, _) => {
                 if is_activate {
+                    if self.radxa_ssh_busy.swap(true, Ordering::AcqRel) {
+                        self.vr_menu_state
+                            .lock()
+                            .set_feedback("SSH DEJA EN COURS", true);
+                        return;
+                    }
                     let (ch, ip_str) = {
                         let st = self.vr_menu_state.lock();
                         (st.wifi_channel, st.radxa_vrx_ip.clone())
                     };
                     if let Ok(ip) = ip_str.trim().parse::<std::net::IpAddr>() {
+                        self.persist_live_config();
                         self.vr_menu_state
                             .lock()
                             .set_feedback("ENVOI CANAL SSH...", false);
+                        // Vérifie qu'au moins la mise à jour config ou `iw` réussit (exit != 0 si tout échoue)
                         let remote_cmd = format!(
-                            "sed -i 's/^wifi_channel.*/wifi_channel = {ch}/' /etc/wifibroadcast.cfg 2>/dev/null || true; \
-                             iw dev wlan0 set channel {ch} HT20 2>/dev/null || true"
+                            "ok=0; \
+                             if [ -f /etc/wifibroadcast.cfg ]; then sed -i 's/^wifi_channel.*/wifi_channel = {ch}/' /etc/wifibroadcast.cfg && ok=1; fi; \
+                             for iface in wlan0 wlx*; do if [ -d \"/sys/class/net/$iface\" ]; then iw dev \"$iface\" set channel {ch} HT20 2>/dev/null && ok=1; fi; done; \
+                             [ \"$ok\" -eq 1 ]"
                         );
                         let menu_ref = Arc::clone(&self.vr_menu_state);
+                        let ssh_busy = Arc::clone(&self.radxa_ssh_busy);
                         thread::spawn(move || {
                             let res = std::process::Command::new("ssh")
                                 .args([
@@ -597,6 +754,7 @@ impl EngineControlHandle {
                                     &remote_cmd,
                                 ])
                                 .output();
+                            ssh_busy.store(false, Ordering::Release);
                             match res {
                                 Ok(out) if out.status.success() => {
                                     log::info!("[Menu VR] Canal 5.8GHz {} appliqué sur Radxa {}", ch, ip);
@@ -617,21 +775,25 @@ impl EngineControlHandle {
                             }
                         });
                     } else {
+                        self.radxa_ssh_busy.store(false, Ordering::Release);
                         self.vr_menu_state
                             .lock()
                             .set_feedback("IP RADXA INVALIDE", true);
                     }
                 } else {
-                    let mut st = self.vr_menu_state.lock();
-                    let cur_pos = RADXA_WIFI_CHANNELS
-                        .iter()
-                        .position(|&c| c == st.wifi_channel)
-                        .unwrap_or(RADXA_WIFI_CHANNELS.len() - 2);
-                    let next_pos = ((cur_pos as isize + step as isize)
-                        .rem_euclid(RADXA_WIFI_CHANNELS.len() as isize))
-                        as usize;
-                    st.wifi_channel = RADXA_WIFI_CHANNELS[next_pos];
-                    st.set_feedback("A/CROIX POUR APPLIQUER", false);
+                    {
+                        let mut st = self.vr_menu_state.lock();
+                        let cur_pos = RADXA_WIFI_CHANNELS
+                            .iter()
+                            .position(|&c| c == st.wifi_channel)
+                            .unwrap_or(RADXA_WIFI_CHANNELS.len() - 2);
+                        let next_pos = ((cur_pos as isize + step as isize)
+                            .rem_euclid(RADXA_WIFI_CHANNELS.len() as isize))
+                            as usize;
+                        st.wifi_channel = RADXA_WIFI_CHANNELS[next_pos];
+                        st.set_feedback("A/CROIX POUR APPLIQUER", false);
+                    }
+                    self.persist_live_config();
                 }
             }
         }
@@ -684,11 +846,16 @@ pub struct FpvEngineController {
     head_tracking_enabled_flag: Arc<AtomicBool>,
     control_source_flag: Arc<AtomicU8>,
     controller_vibration_pct: Arc<AtomicU8>,
+    controller_invert_steering: Arc<AtomicBool>,
     controller_rumble_test: Arc<AtomicBool>,
     gear_speed_limits: Arc<Mutex<GearSpeedLimits>>,
     preview_active_flag: Arc<AtomicBool>,
     exit_requested_flag: Arc<AtomicBool>,
     vr_menu_state: Arc<Mutex<VrMenuState>>,
+    radxa_ssh_busy: Arc<AtomicBool>,
+    persisted_cfg: Arc<Mutex<Option<AppConfig>>>,
+    config_revision: Arc<AtomicU64>,
+    dvr_finalize_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -721,11 +888,16 @@ impl FpvEngineController {
             head_tracking_enabled_flag: Arc::new(AtomicBool::new(initial_head_tracking_enabled)),
             control_source_flag: Arc::new(AtomicU8::new(ControlSource::G29.as_u8())),
             controller_vibration_pct: Arc::new(AtomicU8::new(100)),
+            controller_invert_steering: Arc::new(AtomicBool::new(false)),
             controller_rumble_test: Arc::new(AtomicBool::new(false)),
             gear_speed_limits: Arc::new(Mutex::new(GearSpeedLimits::default())),
             preview_active_flag: Arc::new(AtomicBool::new(true)),
             exit_requested_flag: Arc::new(AtomicBool::new(false)),
             vr_menu_state: Arc::new(Mutex::new(VrMenuState::default())),
+            radxa_ssh_busy: Arc::new(AtomicBool::new(false)),
+            persisted_cfg: Arc::new(Mutex::new(None)),
+            config_revision: Arc::new(AtomicU64::new(0)),
+            dvr_finalize_handles: Arc::new(Mutex::new(Vec::new())),
             worker_handle: None,
         }
     }
@@ -737,6 +909,7 @@ impl FpvEngineController {
             head_tracking_enabled_flag: Arc::clone(&self.head_tracking_enabled_flag),
             control_source_flag: Arc::clone(&self.control_source_flag),
             controller_vibration_pct: Arc::clone(&self.controller_vibration_pct),
+            controller_invert_steering: Arc::clone(&self.controller_invert_steering),
             controller_rumble_test: Arc::clone(&self.controller_rumble_test),
             gear_speed_limits: Arc::clone(&self.gear_speed_limits),
             monitor_ref: Arc::clone(&self.monitor),
@@ -748,6 +921,10 @@ impl FpvEngineController {
             preview_active_flag: Arc::clone(&self.preview_active_flag),
             exit_requested_flag: Arc::clone(&self.exit_requested_flag),
             vr_menu_state: Arc::clone(&self.vr_menu_state),
+            radxa_ssh_busy: Arc::clone(&self.radxa_ssh_busy),
+            persisted_cfg: Arc::clone(&self.persisted_cfg),
+            config_revision: Arc::clone(&self.config_revision),
+            dvr_finalize_handles: Arc::clone(&self.dvr_finalize_handles),
         }
     }
 
@@ -772,6 +949,9 @@ impl FpvEngineController {
             log::info!("[Moteur FPV] Arrêt et jonction du thread worker...");
             let _ = handle.join();
         }
+        self.dvr_recording_flag.store(false, Ordering::Release);
+        *self.dvr_toggle_cmd.lock() = None;
+        self.control_handle().join_dvr_finalizers();
 
         let mut mon = self.monitor.lock();
         mon.usb_video_status = SubsystemStatus::Stopped;
@@ -796,6 +976,9 @@ impl FpvEngineController {
         self.stop();
         self.stop_flag.store(false, Ordering::Relaxed);
         self.recenter_flag.store(false, Ordering::Relaxed);
+        self.dvr_recording_flag.store(false, Ordering::Relaxed);
+        *self.dvr_toggle_cmd.lock() = None;
+        *self.head_trim_deg.lock() = (0.0, 0.0);
         self.telemetry_enabled_flag
             .store(cfg.telemetry_enabled, Ordering::Relaxed);
         self.head_tracking_enabled_flag
@@ -805,7 +988,10 @@ impl FpvEngineController {
             .store(initial_src.as_u8(), Ordering::Relaxed);
         self.controller_vibration_pct
             .store(cfg.controller_vibration.min(100), Ordering::Relaxed);
+        self.controller_invert_steering
+            .store(cfg.controller_invert_steering, Ordering::Relaxed);
         self.controller_rumble_test.store(false, Ordering::Relaxed);
+        *self.persisted_cfg.lock() = Some(cfg.clone());
         *self.gear_speed_limits.lock() = GearSpeedLimits {
             forward_min: cfg.gaz_avant_min,
             forward_max: [cfg.gear_1_max, cfg.gear_2_max, cfg.gear_3_max],
@@ -1071,11 +1257,34 @@ fn sync_video_status(
 fn handle_dvr_lifecycle(
     dvr_cmd: &Arc<Mutex<Option<bool>>>,
     dvr_cfg: &Arc<Mutex<DvrConfig>>,
+    dvr_rec_flag: &Arc<AtomicBool>,
+    control: &EngineControlHandle,
     active_dvr: &mut Option<Arc<DvrRecorder>>,
     video_rx: Option<&UsbVideoReceiver>,
     cfg: &AppConfig,
     monitor: &Arc<Mutex<RuntimeMonitor>>,
 ) {
+    // Si le pipeline DVR s'est arrêté tout seul (ex: ENOSPC / erreur disque), libérer proprement
+    if let Some(ref dvr) = *active_dvr {
+        if !dvr.is_recording() {
+            if let Some(recorder) = active_dvr.take() {
+                if let Some(rx) = video_rx {
+                    rx.set_dvr_sink(None);
+                }
+                dvr_rec_flag.store(false, Ordering::Release);
+                let mut mon = monitor.lock();
+                mon.dvr_recording = false;
+                mon.dvr_status = SubsystemStatus::Error("DVR interrompu (erreur disque/flux)".to_string());
+                if let Ok(h) = thread::Builder::new()
+                    .name("dvr-finalize".into())
+                    .spawn(move || recorder.stop())
+                {
+                    control.track_dvr_finalizer(h);
+                }
+            }
+        }
+    }
+
     let cmd = { dvr_cmd.lock().take() };
     if let Some(start) = cmd {
         if start && active_dvr.is_none() {
@@ -1104,6 +1313,7 @@ fn handle_dvr_lifecycle(
                             rx.set_dvr_sink(Some(Arc::clone(&recorder)));
                         }
                     }
+                    dvr_rec_flag.store(true, Ordering::Release);
                     let mut mon = monitor.lock();
                     mon.dvr_recording = true;
                     mon.dvr_file_path = recorder.file_path().to_string_lossy().to_string();
@@ -1120,6 +1330,7 @@ fn handle_dvr_lifecycle(
                     *active_dvr = Some(recorder);
                 }
                 Err(e) => {
+                    dvr_rec_flag.store(false, Ordering::Release);
                     log::error!("[DVR] Échec démarrage enregistrement : {}", e);
                     monitor.lock().dvr_status = SubsystemStatus::Error(format!("Erreur DVR : {}", e));
                 }
@@ -1129,13 +1340,14 @@ fn handle_dvr_lifecycle(
                 if let Some(rx) = video_rx {
                     rx.set_dvr_sink(None);
                 }
+                dvr_rec_flag.store(false, Ordering::Release);
                 {
                     let mut mon = monitor.lock();
                     mon.dvr_recording = false;
                     mon.dvr_status = SubsystemStatus::Stopped;
                 }
-                // Détacher la finalisation EOS (jusqu'à 1.5s) pour ne jamais figer la boucle OpenXR VR.
-                let _ = thread::Builder::new()
+                // Finalisation EOS asynchrone (pour ne pas figer la boucle VR) mais suivie pour jonction à la sortie.
+                if let Ok(h) = thread::Builder::new()
                     .name("dvr-finalize".into())
                     .spawn(move || {
                         recorder.stop();
@@ -1143,7 +1355,10 @@ fn handle_dvr_lifecycle(
                             "[DVR] Enregistrement finalisé avec succès : {:?}",
                             recorder.file_path()
                         );
-                    });
+                    })
+                {
+                    control.track_dvr_finalizer(h);
+                }
             }
         }
     }
@@ -1228,7 +1443,10 @@ fn sync_controller_status(
     }
 
     if active_src == ControlSource::SteamController {
-        ctrl_state.to_hud_g29_state(g29_snapshot.is_live() && g29_snapshot.failsafe)
+        // Si le hub Radxa/RP2350 est hors-ligne (!is_live()) ou en failsafe, remonter hub_failsafe = true
+        // pour ne jamais afficher un faux badge vert "SC ARMED".
+        let hub_failsafe = !g29_snapshot.is_live() || g29_snapshot.failsafe;
+        ctrl_state.to_hud_g29_state(hub_failsafe)
     } else {
         g29_snapshot.clone()
     }
@@ -1506,8 +1724,9 @@ fn run_engine_worker(
         if let Some(ref rx) = video_rx_opt {
             rx.set_dvr_sink(None);
         }
-        let _ = dvr.stop();
+        dvr.stop();
     }
+    control_for_loop.join_dvr_finalizers();
 
     log::info!("[Moteur FPV] Tous les sous-systèmes ont été arrêtés.");
 }
@@ -1949,7 +2168,7 @@ fn try_run_openxr_session(
     let mut last_frame_id: u64 = 0;
 
     let loop_res: Result<()> = (|| {
-        while (!stop_flag.load(Ordering::Relaxed) && !control.is_exit_requested())
+        'xr_loop: while (!stop_flag.load(Ordering::Relaxed) && !control.is_exit_requested())
             || session_running
         {
             let cur_opt = optical_params.lock().clone();
@@ -1985,6 +2204,8 @@ fn try_run_openxr_session(
             handle_dvr_lifecycle(
                 dvr_cmd,
                 dvr_cfg,
+                dvr_rec_flag,
+                control,
                 active_dvr,
                 video_rx_opt,
                 cfg,
@@ -1995,7 +2216,11 @@ fn try_run_openxr_session(
             sync_telemetry_receiver(cfg, telem_on, telem_rx_opt, shared_telem_state, monitor);
 
             let ht_on = ht_enabled_flag.load(Ordering::Relaxed);
+            let had_ht = head_tracker_opt.inner.is_some();
             sync_head_tracker(cfg, ht_on, head_tracker_opt, monitor);
+            if !had_ht && head_tracker_opt.inner.is_some() {
+                first_pose = true;
+            }
 
             // Si l'arrêt de l'application est demandé et que la session tourne encore, notifier proprement le runtime
             if (stop_flag.load(Ordering::Relaxed) || control.is_exit_requested()) && !exiting {
@@ -2007,15 +2232,15 @@ fn try_run_openxr_session(
                         Ok(()) => {}
                         Err(xr::sys::Result::ERROR_SESSION_NOT_RUNNING) => {
                             session_running = false;
-                            break;
+                            break 'xr_loop;
                         }
                         Err(e) => {
                             log::warn!("[OpenXR] Erreur lors de request_exit : {}", e);
-                            break;
+                            break 'xr_loop;
                         }
                     }
                 } else {
-                    break;
+                    break 'xr_loop;
                 }
             }
 
@@ -2030,7 +2255,7 @@ fn try_run_openxr_session(
                             }
                             session_running = false;
                         }
-                        break;
+                        break 'xr_loop;
                     }
                 }
             }
@@ -2056,12 +2281,12 @@ fn try_run_openxr_session(
                                 }
                                 session_running = false;
                                 if exiting {
-                                    break;
+                                    break 'xr_loop;
                                 }
                             }
                             xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
                                 session_running = false;
-                                break;
+                                break 'xr_loop;
                             }
                             _ => {}
                         }
@@ -2071,14 +2296,38 @@ fn try_run_openxr_session(
                     }
                     InstanceLossPending(_) => {
                         session_running = false;
-                        break;
+                        break 'xr_loop;
                     }
                     _ => {}
                 }
             }
 
-            if !session_running || exiting {
+            if !session_running {
+                if exiting {
+                    break 'xr_loop;
+                }
                 thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+
+            // En phase `exiting`, continuer de pomper wait/begin/end(&[]) pour permettre au runtime
+            // (SteamVR / Monado) de transitionner immédiatement FOCUSED -> SYNCHRONIZED -> STOPPING.
+            if exiting {
+                let xr_frame_state = vk_xr
+                    .frame_wait
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("FrameWaiter absent"))?
+                    .wait()?;
+                let frame_stream = vk_xr
+                    .frame_stream
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
+                frame_stream.begin()?;
+                frame_stream.end(
+                    xr_frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[],
+                )?;
                 continue;
             }
 
@@ -2098,7 +2347,18 @@ fn try_run_openxr_session(
                 .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
             frame_stream.begin()?;
 
-            let location = view_space.locate(&local_space, xr_frame_state.predicted_display_time)?;
+            let location = match view_space.locate(&local_space, xr_frame_state.predicted_display_time)
+            {
+                Ok(loc) => loc,
+                Err(e) => {
+                    let _ = frame_stream.end(
+                        xr_frame_state.predicted_display_time,
+                        xr::EnvironmentBlendMode::OPAQUE,
+                        &[],
+                    );
+                    return Err(e.into());
+                }
+            };
             let mut current_pose = HeadPoseSample::default();
 
             if location
@@ -2202,7 +2462,16 @@ fn try_run_openxr_session(
                 &mut composited_rgba,
             );
 
-            vk_xr.upload_rgba_to_swapchain(upload_slice)?;
+            if let Err(upload_err) = vk_xr.upload_rgba_to_swapchain(upload_slice) {
+                if let Some(fs) = vk_xr.frame_stream.as_mut() {
+                    let _ = fs.end(
+                        xr_frame_state.predicted_display_time,
+                        xr::EnvironmentBlendMode::OPAQUE,
+                        &[],
+                    );
+                }
+                return Err(upload_err);
+            }
 
             let swapchain_ref = vk_xr
                 .swapchain
@@ -2219,9 +2488,13 @@ fn try_run_openxr_session(
                     },
                 });
 
-            let horizontal_fov_rad = cur_opt.camera_fov_deg.to_radians();
-            let half_vert_fov_rad = (horizontal_fov_rad / aspect) * 0.5;
-            let screen_height_m = cur_opt.screen_width_m / aspect;
+            let safe_distance_m = cur_opt.screen_distance_m.clamp(0.4, 10.0);
+            let safe_width_m = cur_opt.screen_width_m.clamp(0.4, 10.0);
+            let horizontal_fov_rad = cur_opt.camera_fov_deg.clamp(40.0, 180.0).to_radians();
+            // Spec OpenXR XrCompositionLayerEquirect2KHR : angles verticaux impérativement dans [-PI/2, PI/2]
+            let max_vert_rad = std::f32::consts::FRAC_PI_2 - 0.01;
+            let half_vert_fov_rad = ((horizontal_fov_rad / aspect) * 0.5).clamp(0.1, max_vert_rad);
+            let screen_height_m = safe_width_m / aspect;
 
             let frame_stream = vk_xr
                 .frame_stream
@@ -2234,7 +2507,7 @@ fn try_run_openxr_session(
                         .eye_visibility(xr::EyeVisibility::BOTH)
                         .sub_image(sub_image)
                         .pose(xr::Posef::IDENTITY)
-                        .radius(cur_opt.screen_distance_m)
+                        .radius(safe_distance_m)
                         .central_horizontal_angle(horizontal_fov_rad)
                         .upper_vertical_angle(half_vert_fov_rad)
                         .lower_vertical_angle(-half_vert_fov_rad);
@@ -2251,7 +2524,7 @@ fn try_run_openxr_session(
                         .eye_visibility(xr::EyeVisibility::BOTH)
                         .sub_image(sub_image)
                         .pose(xr::Posef::IDENTITY)
-                        .radius(cur_opt.screen_distance_m)
+                        .radius(safe_distance_m)
                         .central_angle(horizontal_fov_rad)
                         .aspect_ratio(aspect);
 
@@ -2267,7 +2540,7 @@ fn try_run_openxr_session(
                         position: xr::Vector3f {
                             x: 0.0,
                             y: 0.0,
-                            z: -cur_opt.screen_distance_m,
+                            z: -safe_distance_m,
                         },
                     };
 
@@ -2277,7 +2550,7 @@ fn try_run_openxr_session(
                         .sub_image(sub_image)
                         .pose(quad_pose)
                         .size(xr::Extent2Df {
-                            width: cur_opt.screen_width_m,
+                            width: safe_width_m,
                             height: screen_height_m,
                         });
 
@@ -2372,6 +2645,8 @@ fn run_desktop_fallback_loop(
         handle_dvr_lifecycle(
             dvr_cmd,
             dvr_cfg,
+            dvr_rec_flag,
+            control,
             active_dvr,
             video_rx_opt,
             cfg,

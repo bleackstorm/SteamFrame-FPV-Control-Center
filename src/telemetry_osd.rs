@@ -78,8 +78,8 @@ impl Default for TelemetryState {
             groundspeed_ms: 0.0,
             climb_ms: 0.0,
             throttle_pct: 0,
-            link_quality_pct: 100,
-            rssi_dbm: -50,
+            link_quality_pct: 0,
+            rssi_dbm: -127,
             packets_received: 0,
             last_update: None,
             terrain_roughness: 0,
@@ -91,6 +91,14 @@ impl Default for TelemetryState {
 }
 
 impl TelemetryState {
+    /// Indique si la télémétrie a reçu au moins une trame valide au cours des 2,5 dernières secondes.
+    pub fn is_live(&self) -> bool {
+        self.packets_received > 0
+            && self
+                .last_update
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(2500))
+    }
+
     /// Calcule la rugosité du terrain (0..255) à partir de la dérivée Pitch/Roll,
     /// alignée sur l'algorithme du firmware RP2350 (seuil mort 0.006 rad ≈ 0.35°, saturation 0.045 rad).
     pub fn update_attitude_roughness(&mut self, pitch_rad: f32, roll_rad: f32) {
@@ -187,19 +195,21 @@ impl TelemetryReceiver {
             .name("telemetry-udp-rx".into())
             .spawn(move || {
                 let mut buf = [0u8; 1024];
-                let mut last_reject_log = Instant::now() - Duration::from_secs(10);
+                let mut last_reject_log: Option<Instant> = None;
                 while !stop_clone.load(Ordering::Acquire) {
                     if let Ok((len, src)) = socket.recv_from(&mut buf) {
                         if !src.ip().is_loopback()
                             && !allowed_peers.is_empty()
                             && !allowed_peers.contains(&src.ip())
                         {
-                            if last_reject_log.elapsed() >= Duration::from_secs(5) {
+                            if last_reject_log
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                            {
                                 log::warn!(
                                     "[Télémétrie OSD] Paquet UDP rejeté depuis IP non autorisée : {}",
                                     src
                                 );
-                                last_reject_log = Instant::now();
+                                last_reject_log = Some(Instant::now());
                             }
                             continue;
                         }
@@ -255,6 +265,12 @@ impl TelemetryReceiver {
                                 i += total_len;
                                 continue;
                             }
+                        } else if i + total_len == data.len()
+                            || matches!(data[i + total_len], 0xFE | 0xFD | 0xC8 | 0xEA | 0xEE)
+                        {
+                            // Sauter la trame MAVLink v1 non gérée sans scanner son payload pour des faux positifs CRSF
+                            i += total_len;
+                            continue;
                         }
                     }
                 }
@@ -282,6 +298,12 @@ impl TelemetryReceiver {
                                 i += total_len;
                                 continue;
                             }
+                        } else if i + total_len == data.len()
+                            || matches!(data[i + total_len], 0xFE | 0xFD | 0xC8 | 0xEA | 0xEE)
+                        {
+                            // Sauter la trame MAVLink v2 non gérée sans scanner son payload pour des faux positifs CRSF
+                            i += total_len;
+                            continue;
                         }
                     }
                 }
@@ -308,15 +330,20 @@ impl TelemetryReceiver {
     }
 
     fn handle_mavlink_payload(msg_id: u32, payload: &[u8], state: &Arc<Mutex<TelemetryState>>) {
+        // MAVLink v2 tronque les octets nuls de fin : zero-padding dans un buffer fixe avant décodage.
+        let mut padded = [0u8; 255];
+        let copy_len = payload.len().min(padded.len());
+        padded[..copy_len].copy_from_slice(&payload[..copy_len]);
+
         let mut st = state.lock();
         st.packets_received = st.packets_received.wrapping_add(1);
         st.last_update = Some(Instant::now());
 
         match msg_id {
-            1 if payload.len() >= 31 => {
-                let voltage_mv = u16::from_le_bytes([payload[14], payload[15]]);
-                let current_ca = i16::from_le_bytes([payload[16], payload[17]]);
-                let remaining = payload[30] as i8;
+            1 => {
+                let voltage_mv = u16::from_le_bytes([padded[14], padded[15]]);
+                let current_ca = i16::from_le_bytes([padded[16], padded[17]]);
+                let remaining = padded[30] as i8;
                 if voltage_mv != u16::MAX {
                     st.battery_voltage_v = voltage_mv as f32 / 1000.0;
                 }
@@ -325,29 +352,55 @@ impl TelemetryReceiver {
                 }
                 st.battery_remaining_pct = remaining;
             }
-            30 if payload.len() >= 16 => {
-                st.drone_roll_rad = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                st.drone_pitch_rad = f32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                let yaw_rad = f32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
-                st.drone_heading_deg = yaw_rad.to_degrees().rem_euclid(360.0);
-                let pitch = st.drone_pitch_rad;
-                let roll = st.drone_roll_rad;
-                st.update_attitude_roughness(pitch, roll);
+            30 => {
+                let roll = f32::from_le_bytes([padded[4], padded[5], padded[6], padded[7]]);
+                let pitch = f32::from_le_bytes([padded[8], padded[9], padded[10], padded[11]]);
+                let yaw_rad = f32::from_le_bytes([padded[12], padded[13], padded[14], padded[15]]);
+                if roll.is_finite() && pitch.is_finite() {
+                    let safe_roll = roll.clamp(-std::f32::consts::PI, std::f32::consts::PI);
+                    let safe_pitch = pitch.clamp(-std::f32::consts::PI, std::f32::consts::PI);
+                    st.drone_roll_rad = safe_roll;
+                    st.drone_pitch_rad = safe_pitch;
+                    st.update_attitude_roughness(safe_pitch, safe_roll);
+                }
+                if yaw_rad.is_finite() {
+                    st.drone_heading_deg = yaw_rad.to_degrees().rem_euclid(360.0);
+                }
             }
-            74 if payload.len() >= 20 => {
-                st.groundspeed_ms = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                st.altitude_m = f32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                st.climb_ms = f32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
-                let heading = i16::from_le_bytes([payload[16], payload[17]]);
-                st.throttle_pct = u16::from_le_bytes([payload[18], payload[19]]);
+            74 => {
+                let gs = f32::from_le_bytes([padded[4], padded[5], padded[6], padded[7]]);
+                let alt = f32::from_le_bytes([padded[8], padded[9], padded[10], padded[11]]);
+                let climb = f32::from_le_bytes([padded[12], padded[13], padded[14], padded[15]]);
+                let heading = i16::from_le_bytes([padded[16], padded[17]]);
+                st.throttle_pct = u16::from_le_bytes([padded[18], padded[19]]);
+                if gs.is_finite() {
+                    st.groundspeed_ms = gs;
+                }
+                if alt.is_finite() {
+                    st.altitude_m = alt;
+                }
+                if climb.is_finite() {
+                    st.climb_ms = climb;
+                }
                 if (0..=360).contains(&heading) {
                     st.drone_heading_deg = heading as f32;
                 }
             }
-            109 if payload.len() >= 9 => {
-                let rssi = payload[4];
-                st.link_quality_pct = rssi.min(100);
-                st.rssi_dbm = (payload[5] as i8).min(-10);
+            109 => {
+                // MAVLink RADIO_STATUS: 255 = valeur inconnue
+                let rssi = padded[4];
+                if rssi != u8::MAX {
+                    st.link_quality_pct = rssi.min(100);
+                }
+                let remrssi = padded[5];
+                if remrssi != u8::MAX {
+                    // Échelle SiK/MAVLink standard (0..254 -> approx dBm) ou magnitude négative
+                    st.rssi_dbm = if remrssi == 0 {
+                        -127
+                    } else {
+                        -((remrssi / 2).min(127) as i8)
+                    };
+                }
             }
             _ => {}
         }
@@ -367,10 +420,17 @@ impl TelemetryReceiver {
                 st.battery_remaining_pct = payload[7] as i8;
             }
             0x14 if payload.len() >= 10 => {
-                let uplink_rssi_1 = payload[0] as i8;
-                let uplink_lq = payload[2];
-                st.rssi_dbm = -uplink_rssi_1.abs();
-                st.link_quality_pct = uplink_lq;
+                // CRSF LINK_STATISTICS : payload[0]=RSSI1 (u8 magnitude), payload[1]=RSSI2,
+                // payload[2]=LQ (0..100), payload[4]=active_antenna (0 ou 1).
+                // Évite le panic overflow `i8::MIN.abs()` lorsque RSSI == 128 dBm (0x80).
+                let active_ant = payload[4];
+                let raw_rssi = if active_ant == 1 && payload[1] > 0 {
+                    payload[1]
+                } else {
+                    payload[0]
+                };
+                st.rssi_dbm = -(raw_rssi.min(127) as i8);
+                st.link_quality_pct = payload[2].min(100);
             }
             0x1E if payload.len() >= 6 => {
                 let pitch_10000 = i16::from_be_bytes([payload[0], payload[1]]);
@@ -443,10 +503,20 @@ pub struct VrMenuRenderData {
 pub struct OsdOverlay;
 
 impl OsdOverlay {
-    fn draw_heading_ribbon(rgba: &mut [u8], width: u32, height: u32, heading_deg: f32, scale: u32) {
+    fn draw_heading_ribbon(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        heading_deg: f32,
+        y: i32,
+        scale: u32,
+    ) {
         let cx = width as i32 / 2;
-        let y = 14;
-        let norm_hdg = heading_deg.rem_euclid(360.0);
+        let norm_hdg = if heading_deg.is_finite() {
+            heading_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
         let card_label = match norm_hdg.round() as i32 {
             338..=360 | 0..=22 => "N",
             23..=67 => "NE",
@@ -460,7 +530,8 @@ impl OsdOverlay {
         };
         let mut hdg_buf = StackStr::<32>::new();
         let _ = write!(hdg_buf, "{:03}° {}", norm_hdg.round() as i32, card_label);
-        let hx = cx - ((hdg_buf.as_str().len() as i32 * 6 * scale as i32) / 2);
+        let char_count = hdg_buf.as_str().chars().count() as i32;
+        let hx = cx - ((char_count * 6 * scale as i32) / 2);
         Self::draw_text(rgba, width, height, hx, y, hdg_buf.as_str(), scale, [210, 230, 255, 240]);
     }
 
@@ -491,21 +562,45 @@ impl OsdOverlay {
             Self::draw_text(rgba, width, height, 32, 12, rec_buf.as_str(), scale, [255, 45, 45, 255]);
         }
 
-        // État de la connexion télémétrie (Attente ou Perte de signal)
+        // État de la connexion télémétrie (Attente / Perte) OU Ruban de Cap en haut-centre (sans superposition)
+        let top_center_y = 10;
+        let top_center_bottom = top_center_y + (7 * scale as i32);
         if telem.packets_received == 0 {
             let wait_text = "WAIT TELEM";
-            let wx = (width as i32 / 2) - ((wait_text.len() as i32 * 6 * scale as i32) / 2);
-            Self::draw_text(rgba, width, height, wx, 8, wait_text, scale, [255, 210, 50, 255]);
-        } else if let Some(last) = telem.last_update {
-            if last.elapsed() > Duration::from_millis(2500) {
-                let lost_text = "! TELEM LOST !";
-                let lx = (width as i32 / 2) - ((lost_text.len() as i32 * 6 * scale as i32) / 2);
-                Self::draw_text(rgba, width, height, lx, 8, lost_text, scale, [255, 60, 60, 255]);
-            }
+            let wx = (width as i32 / 2) - ((wait_text.chars().count() as i32 * 6 * scale as i32) / 2);
+            Self::draw_text(
+                rgba,
+                width,
+                height,
+                wx,
+                top_center_y,
+                wait_text,
+                scale,
+                [255, 210, 50, 255],
+            );
+        } else if !telem.is_live() {
+            let lost_text = "! TELEM LOST !";
+            let lx = (width as i32 / 2) - ((lost_text.chars().count() as i32 * 6 * scale as i32) / 2);
+            Self::draw_text(
+                rgba,
+                width,
+                height,
+                lx,
+                top_center_y,
+                lost_text,
+                scale,
+                [255, 60, 60, 255],
+            );
+        } else {
+            Self::draw_heading_ribbon(
+                rgba,
+                width,
+                height,
+                telem.drone_heading_deg,
+                top_center_y,
+                scale,
+            );
         }
-
-        // Ruban de Cap / Boussole en haut
-        Self::draw_heading_ribbon(rgba, width, height, telem.drone_heading_deg, scale);
 
         let bat_color = if telem.battery_voltage_v > 0.1 && telem.battery_voltage_v < 14.0 {
             [255, 65, 65, 255]
@@ -539,7 +634,8 @@ impl OsdOverlay {
         let right_x = width.saturating_sub((link_buf.as_str().len() as u32) * 6 * scale + 32) as i32;
         Self::draw_text(rgba, width, height, right_x, 28, link_buf.as_str(), scale, lq_color);
 
-        Self::draw_gimbal_radar(
+        let radar_top = top_center_bottom + 6;
+        let radar_bottom = Self::draw_gimbal_radar(
             rgba,
             width,
             height,
@@ -547,6 +643,7 @@ impl OsdOverlay {
             head_tilt_deg,
             max_pan_deg,
             max_tilt_deg,
+            radar_top,
             scale,
         );
         let mut ht_buf = StackStr::<64>::new();
@@ -555,13 +652,13 @@ impl OsdOverlay {
             "HT PAN {:+4.0}  TILT {:+4.0}  ROLL {:+4.0}",
             head_pan_deg, head_tilt_deg, head_roll_deg
         );
-        let ht_x = (width as i32 / 2) - ((ht_buf.as_str().len() as i32 * 6 * scale as i32) / 2);
+        let ht_x = (width as i32 / 2) - ((ht_buf.as_str().chars().count() as i32 * 6 * scale as i32) / 2);
         Self::draw_text(
             rgba,
             width,
             height,
             ht_x,
-            28 + 46 * scale as i32 / 2,
+            radar_bottom + 6,
             ht_buf.as_str(),
             scale,
             [230, 240, 255, 255],
@@ -1074,6 +1171,7 @@ impl OsdOverlay {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn draw_gimbal_radar(
         rgba: &mut [u8],
         width: u32,
@@ -1082,12 +1180,13 @@ impl OsdOverlay {
         tilt_deg: f32,
         max_pan: f32,
         max_tilt: f32,
+        top_y: i32,
         scale: u32,
-    ) {
+    ) -> i32 {
         let box_w = (44 * scale) as i32;
         let box_h = (24 * scale) as i32;
         let cx = width as i32 / 2;
-        let cy = 22 + box_h / 2;
+        let cy = top_y + box_h / 2;
 
         Self::draw_rect_outline(
             rgba,
@@ -1134,6 +1233,7 @@ impl OsdOverlay {
                 }
             }
         }
+        top_y + box_h
     }
 
     fn draw_artificial_horizon(
@@ -1143,9 +1243,14 @@ impl OsdOverlay {
         roll_rad: f32,
         pitch_rad: f32,
     ) {
+        if !roll_rad.is_finite() || !pitch_rad.is_finite() {
+            return;
+        }
         let cx = width as i32 / 2;
         let cy = height as i32 / 2;
-        let pitch_offset = (pitch_rad.to_degrees() * (height as f32 / 70.0)) as i32;
+        let max_offset = height as i32;
+        let pitch_offset = ((pitch_rad.to_degrees() * (height as f32 / 70.0)) as i32)
+            .clamp(-max_offset, max_offset);
 
         let cos_r = (-roll_rad).cos();
         let sin_r = (-roll_rad).sin();
@@ -1162,6 +1267,7 @@ impl OsdOverlay {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_rect_outline(
         rgba: &mut [u8],
         width: u32,
@@ -1178,6 +1284,7 @@ impl OsdOverlay {
         Self::draw_line(rgba, width, height, x + w, y, x + w, y + h, color);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_line(
         rgba: &mut [u8],
         width: u32,
@@ -1188,25 +1295,33 @@ impl OsdOverlay {
         y1: i32,
         color: [u8; 4],
     ) {
-        let dx = (x1 - x0).abs();
+        let w = width as i32;
+        let h = height as i32;
+        // Rejet rapide hors-cadre (évite toute boucle longue sur coordonnées extrêmes)
+        if (x0 < 0 && x1 < 0) || (x0 >= w && x1 >= w) || (y0 < 0 && y1 < 0) || (y0 >= h && y1 >= h)
+        {
+            return;
+        }
+        let dx = x1.saturating_sub(x0).saturating_abs();
         let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
+        let dy = -y1.saturating_sub(y0).saturating_abs();
         let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
+        let mut err = dx.saturating_add(dy);
+        let max_steps = (w + h).saturating_mul(2).max(16) as u32;
 
-        loop {
+        for _ in 0..max_steps {
             Self::put_pixel(rgba, width, height, x0, y0, color);
             if x0 == x1 && y0 == y1 {
                 break;
             }
-            let e2 = 2 * err;
+            let e2 = err.saturating_mul(2);
             if e2 >= dy {
-                err += dy;
-                x0 += sx;
+                err = err.saturating_add(dy);
+                x0 = x0.saturating_add(sx);
             }
             if e2 <= dx {
-                err += dx;
-                y0 += sy;
+                err = err.saturating_add(dx);
+                y0 = y0.saturating_add(sy);
             }
         }
     }
@@ -1434,5 +1549,64 @@ mod tests {
         // Grosse secousse (> 450 -> saturation à 255)
         TelemetryReceiver::parse_datagram(&make_att_frame(300, 300), &state);
         assert_eq!(state.lock().effective_terrain_roughness(), 255);
+    }
+
+    #[test]
+    fn test_crsf_link_stats_rssi_128_no_overflow_and_defaults() {
+        let state = Arc::new(Mutex::new(TelemetryState::default()));
+        {
+            let st = state.lock();
+            assert!(!st.is_live());
+            assert_eq!(st.link_quality_pct, 0);
+            assert_eq!(st.rssi_dbm, -127);
+        }
+
+        // Trame CRSF LINK_STATISTICS (0x14) avec RSSI1 = 128 (0x80, i8::MIN!) et LQ = 98
+        let mut frame = [0u8; 14];
+        frame[0] = 0xC8;
+        frame[1] = 12; // type(1) + payload(10) + crc(1)
+        frame[2] = 0x14;
+        frame[3] = 0x80; // 128 dBm
+        frame[4] = 95;
+        frame[5] = 98; // LQ
+        frame[7] = 0; // active antenna = 0
+        frame[13] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&frame[2..13]);
+
+        TelemetryReceiver::parse_datagram(&frame, &state);
+        let st = state.lock();
+        assert!(st.is_live());
+        assert_eq!(st.rssi_dbm, -127);
+        assert_eq!(st.link_quality_pct, 98);
+    }
+
+    #[test]
+    fn test_mavlink_v2_zero_truncated_sys_status() {
+        let state = Arc::new(Mutex::new(TelemetryState::default()));
+        // MAVLink v2 SYS_STATUS (msgid 1) tronqué à 18 octets (battery_remaining = 0 tronqué)
+        let mut payload = [0u8; 18];
+        payload[14..16].copy_from_slice(&15200u16.to_le_bytes()); // 15.2 V
+        payload[16..18].copy_from_slice(&450i16.to_le_bytes()); // 4.5 A
+
+        let mut pkt = Vec::new();
+        pkt.push(0xFD);
+        pkt.push(payload.len() as u8);
+        pkt.push(0); // incompat_flags
+        pkt.push(0); // compat_flags
+        pkt.push(1); // seq
+        pkt.push(1); // sysid
+        pkt.push(1); // compid
+        pkt.push(1); // msgid = 1 (SYS_STATUS)
+        pkt.push(0);
+        pkt.push(0);
+        pkt.extend_from_slice(&payload);
+        let crc = crate::nomad_elrs::NomadHeadTracker::mavlink_crc16(&pkt[1..], 124);
+        pkt.extend_from_slice(&crc.to_le_bytes());
+
+        TelemetryReceiver::parse_datagram(&pkt, &state);
+        let st = state.lock();
+        assert_eq!(st.packets_received, 1);
+        assert!((st.battery_voltage_v - 15.2).abs() < 0.01);
+        assert!((st.battery_current_a - 4.5).abs() < 0.01);
+        assert_eq!(st.battery_remaining_pct, 0);
     }
 }
