@@ -4,11 +4,12 @@ mod dome_projection;
 mod dvr;
 mod engine;
 mod g29_bridge;
-mod gui_gpui;
 mod logger;
 mod nomad_elrs;
 mod telemetry_osd;
+mod ui;
 mod video_usb;
+mod vulkan_warp;
 mod vulkan_xr;
 
 use anyhow::Result;
@@ -84,7 +85,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let res = gui_gpui::run_gpui_app(cfg, log_buffer);
+    let res = ui::run_gpui_app(cfg, log_buffer);
     GuiLogger::flush_blocking();
     res
 }

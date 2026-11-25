@@ -1,0 +1,333 @@
+use super::theme::*;
+use super::SteamFrameGpuiApp;
+use crate::controller::ControlSource;
+use crate::engine::SubsystemStatus;
+use gpui::{div, prelude::*, px, rgb, IntoElement};
+
+impl SteamFrameGpuiApp {
+    pub(super) fn render_telemetry_view(&self) -> impl IntoElement {
+        let telem_live = self.latest_telem.is_live();
+        let eff_cells = self.latest_telem.effective_cells(self.cfg.battery_cells);
+        let cell_v_opt = self.latest_telem.cell_voltage_v(self.cfg.battery_cells);
+        let (bat_val, bat_sub, bat_color) = if !telem_live {
+            (
+                "HORS LIGNE".to_string(),
+                "En attente télémétrie...".to_string(),
+                COLOR_TEXT_MUTED,
+            )
+        } else if let Some(cv) = cell_v_opt {
+            let col = if cv < self.cfg.battery_crit_cell_v {
+                COLOR_RED
+            } else if cv < self.cfg.battery_warn_cell_v {
+                COLOR_ORANGE
+            } else {
+                COLOR_GREEN
+            };
+            (
+                format!("{:.2} V ({}S)", self.latest_telem.battery_voltage_v, eff_cells),
+                format!("{:.2} V/cell • {:.1} A", cv, self.latest_telem.battery_current_a),
+                col,
+            )
+        } else {
+            (
+                format!("{:.2} V", self.latest_telem.battery_voltage_v),
+                format!("{:.1} A débit", self.latest_telem.battery_current_a),
+                COLOR_GREEN,
+            )
+        };
+
+        let (lq_val, lq_sub, lq_color) = if !telem_live {
+            (
+                "HORS LIGNE".to_string(),
+                "Aucun paquet CRSF/MAVLink".to_string(),
+                COLOR_TEXT_MUTED,
+            )
+        } else {
+            let col = if self.latest_telem.link_quality_pct < 50 {
+                COLOR_RED
+            } else if self.latest_telem.link_quality_pct < 70 {
+                COLOR_ORANGE
+            } else {
+                COLOR_CYAN
+            };
+            (
+                format!("{} %", self.latest_telem.link_quality_pct),
+                format!("{} dBm (RSSI)", self.latest_telem.rssi_dbm),
+                col,
+            )
+        };
+
+        let nomad_status_str = match &self.nomad_status {
+            SubsystemStatus::Running(s) => s.clone(),
+            SubsystemStatus::Warning(s) => format!("Alerte : {}", s),
+            SubsystemStatus::Error(s) => format!("Erreur : {}", s),
+            SubsystemStatus::Disabled => "Désactivé".to_string(),
+            SubsystemStatus::Starting => "Démarrage...".to_string(),
+            SubsystemStatus::Stopped => "Arrêté".to_string(),
+        };
+
+        let gps_summary = if self.latest_telem.gps_fix_valid {
+            format!(
+                "{} sats ({:.4}, {:.4})",
+                self.latest_telem.gps_sats,
+                self.latest_telem.gps_lat_deg,
+                self.latest_telem.gps_lon_deg
+            )
+        } else if self.latest_telem.gps_sats > 0 {
+            format!("{} sats (pas de fix)", self.latest_telem.gps_sats)
+        } else {
+            "Aucun fix GPS".to_string()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .id("telemetry_view_scroll")
+            .overflow_y_scroll()
+            .bg(rgb(COLOR_SURFACE_CARD))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER_SUBTLE))
+            .rounded_xl()
+            .p_4()
+            .gap_4()
+            // Bandeau supérieur des données batterie, signal, vidéo et GPS
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(self.render_stat_box("🔋 BATTERIE VÉHICULE", &bat_val, &bat_sub, bat_color))
+                    .child(self.render_stat_box("📶 QUALITÉ DU LIEN", &lq_val, &lq_sub, lq_color))
+                    .child(self.render_stat_box(
+                        "🎥 LIEN VIDÉO",
+                        &format!("{:.1} FPS", self.video_fps),
+                        &format!(
+                            "Jitter {:.1} ms • Drop {} • {}",
+                            self.video_jitter_ms, self.video_dropped_frames, self.video_decoder_name
+                        ),
+                        if self.video_fps > 1.0 { COLOR_CYAN } else { COLOR_TEXT_MUTED },
+                    ))
+                    .child(self.render_stat_box(
+                        "🚀 VITESSE & MODE",
+                        &format!("{:.1} km/h", self.latest_telem.groundspeed_ms * 3.6),
+                        &format!(
+                            "Gaz {}%{}",
+                            self.latest_telem.throttle_pct,
+                            if self.latest_telem.flight_mode.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" • {}", self.latest_telem.flight_mode)
+                            }
+                        ),
+                        COLOR_ORANGE,
+                    ))
+                    .child(self.render_stat_box(
+                        "🛰️ ALTITUDE & GPS",
+                        &format!("{:.1} m • {:.0}°", self.latest_telem.altitude_m, self.latest_telem.drone_heading_deg),
+                        &gps_summary,
+                        COLOR_CYAN,
+                    ))
+                    .child(if self.active_control_source == ControlSource::SteamController {
+                        self.render_stat_box(
+                            "🎮 STEAM CONTROLLER",
+                            &if !self.latest_controller.connected {
+                                "NON DÉTECTÉ".to_string()
+                            } else {
+                                format!(
+                                    "[{}] {}",
+                                    self.latest_controller.gear_label(),
+                                    if self.latest_controller.armed {
+                                        "ARMED"
+                                    } else {
+                                        "SAFE"
+                                    }
+                                )
+                            },
+                            &format!(
+                                "Gaz {}% | Frn {}% | Dir {:+.0}%",
+                                self.latest_controller.throttle_pct,
+                                self.latest_controller.brake_pct,
+                                self.latest_controller.steering_norm * 100.0
+                            ),
+                            if !self.latest_controller.connected {
+                                COLOR_TEXT_MUTED
+                            } else if self.latest_controller.armed {
+                                COLOR_GREEN
+                            } else {
+                                COLOR_ORANGE
+                            },
+                        )
+                    } else {
+                        self.render_stat_box(
+                            "🏎️ VOLANT G29",
+                            &if !self.latest_g29.is_live() {
+                                "HORS LIGNE".to_string()
+                            } else {
+                                format!(
+                                    "[{}] {}",
+                                    self.latest_g29.gear_label(),
+                                    if self.latest_g29.armed { "ARMED" } else { "SAFE" }
+                                )
+                            },
+                            &format!(
+                                "Gaz {}% | Frn {}% | FFB {}%",
+                                self.latest_g29.throttle_pct,
+                                self.latest_g29.brake_pct,
+                                self.latest_g29.ffb_pct
+                            ),
+                            if !self.latest_g29.is_live() {
+                                COLOR_TEXT_MUTED
+                            } else if self.latest_g29.armed {
+                                COLOR_GREEN
+                            } else {
+                                COLOR_ORANGE
+                            },
+                        )
+                    }),
+            )
+            // Double Panneau : Suivi de Tête & Radio
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    // Panneau Jauges Suivi de Tête
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .bg(rgb(COLOR_SURFACE_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(COLOR_BORDER_SUBTLE))
+                            .rounded_xl()
+                            .p_4()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(COLOR_ORANGE))
+                                            .child("🎯 Canaux CRSF Suivi de Tête (172..1811)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(COLOR_TEXT_MUTED))
+                                            .child(format!(
+                                                "Paquets: {} | Erreurs: {}",
+                                                self.latest_pose.packets_sent,
+                                                self.latest_pose.send_errors
+                                            )),
+                                    ),
+                            )
+                            .child(self.render_crsf_gauge(
+                                "PAN (Lacet / Direction)",
+                                self.latest_pose.pan_deg,
+                                self.latest_pose.pan_crsf,
+                                self.cfg.max_pan_deg,
+                            ))
+                            .child(self.render_crsf_gauge(
+                                "TILT (Tangage / Élévation)",
+                                self.latest_pose.tilt_deg,
+                                self.latest_pose.tilt_crsf,
+                                self.cfg.max_tilt_deg,
+                            ))
+                            .child(self.render_crsf_gauge(
+                                "ROLL (Roulis / Inclinaison)",
+                                self.latest_pose.roll_deg,
+                                self.latest_pose.roll_crsf,
+                                self.cfg.max_roll_deg,
+                            )),
+                    )
+                    // Panneau État Liaison Nomad
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w(px(340.0))
+                            .bg(rgb(COLOR_SURFACE_ELEVATED))
+                            .border_1()
+                            .border_color(rgb(COLOR_BORDER_SUBTLE))
+                            .rounded_xl()
+                            .p_4()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(COLOR_CYAN))
+                                    .child("📡 État RadioMaster Nomad"),
+                            )
+                            .child(self.render_stat_row("Statut Réseau :", &nomad_status_str))
+                            .child(self.render_stat_row("Cible UDP :", &format!("{}:{}", self.cfg.nomad_ip, self.cfg.nomad_port)))
+                            .child(self.render_stat_row("Protocole :", &self.cfg.ht_protocol.to_uppercase()))
+                            .child(self.render_stat_row("Décodeur Vidéo :", &self.video_decoder_name))
+                            .child(self.render_stat_row("Dernière émission :", if self.latest_pose.last_send_ok { "Succès (OK)" } else { "En attente" })),
+                    ),
+            )
+    }
+
+    fn render_stat_box(&self, title: &str, value: &str, sub: &str, color: u32) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(200.0))
+            .bg(rgb(COLOR_SURFACE_ELEVATED))
+            .border_1()
+            .border_color(rgb(COLOR_BORDER_SUBTLE))
+            .rounded_xl()
+            .p_3()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(COLOR_TEXT_MUTED))
+                    .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(color))
+                    .child(value.to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(COLOR_TEXT_MUTED))
+                    .child(sub.to_string()),
+            )
+    }
+
+    fn render_stat_row(&self, label: &str, val: &str) -> impl IntoElement {
+        div()
+            .flex()
+            .justify_between()
+            .text_xs()
+            .child(
+                div()
+                    .text_color(rgb(COLOR_TEXT_MUTED))
+                    .child(label.to_string()),
+            )
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(COLOR_TEXT_MAIN))
+                    .child(val.to_string()),
+            )
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Vue Console de Logs Complète
+    // -------------------------------------------------------------------------
+}

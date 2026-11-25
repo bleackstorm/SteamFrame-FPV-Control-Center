@@ -4,6 +4,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
+use gstreamer_video::prelude::*;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,14 +22,97 @@ const SOFT_RESTART_MAX: Duration = Duration::from_secs(60);
 /// Intervalle minimal entre deux logs d'avertissement GStreamer (anti-spam).
 const WARN_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
-#[derive(Clone)]
-#[allow(dead_code)]
-pub struct VideoFrame {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba,
+    Nv12,
+}
+
+impl PixelFormat {
+    pub fn gst_name(self) -> &'static str {
+        match self {
+            Self::Rgba => "RGBA",
+            Self::Nv12 => "NV12",
+        }
+    }
+}
+
+/// Métriques temps réel du lien vidéo (jitter inter-trames, FPS effectif, décodeur actif).
+#[derive(Debug, Clone)]
+pub struct VideoLinkMetrics {
+    pub fps: f32,
+    pub jitter_ms: f32,
+    pub dropped_frames: u64,
+    pub decoder_name: String,
+    pub pixel_format: PixelFormat,
+}
+
+impl Default for VideoLinkMetrics {
+    fn default() -> Self {
+        Self {
+            fps: 0.0,
+            jitter_ms: 0.0,
+            dropped_frames: 0,
+            decoder_name: "auto".to_string(),
+            pixel_format: PixelFormat::Rgba,
+        }
+    }
+}
+
+/// Métadonnées d'une trame vidéo échangée en O(1) depuis le `FrameMailbox`.
+#[derive(Debug, Clone, Copy)]
+pub struct TakenFrameMeta {
     pub width: u32,
     pub height: u32,
-    pub rgba_data: Vec<u8>,
+    pub format: PixelFormat,
     pub frame_id: u64,
     pub received_at: Instant,
+}
+
+/// Boîte aux lettres triple-bufférisée : échange de `Vec<u8>` en O(1) (`std::mem::swap`)
+/// sans aucune copie ni allocation sous verrou entre le thread GStreamer et la boucle de rendu.
+#[derive(Default)]
+pub struct FrameMailbox {
+    ready_buf: Vec<u8>,
+    ready_meta: Option<TakenFrameMeta>,
+    spare_buf: Vec<u8>,
+}
+
+impl FrameMailbox {
+    /// Publie un buffer rempli hors verrou en l'échangeant en O(1) contre `spare_buf`.
+    fn publish(&mut self, incoming: &mut Vec<u8>, meta: TakenFrameMeta) {
+        std::mem::swap(&mut self.ready_buf, incoming);
+        self.ready_meta = Some(meta);
+        // Maintenir `incoming` prêt avec le tampon précédent réutilisable
+        if self.spare_buf.capacity() > incoming.capacity() {
+            std::mem::swap(&mut self.spare_buf, incoming);
+        }
+    }
+
+    /// Récupère la dernière trame en O(1) si elle est plus récente que `last_frame_id` et fraîche.
+    /// Retourne `(is_stream_live, Option<TakenFrameMeta>)`.
+    pub fn take_if_newer(
+        &mut self,
+        consumer_buf: &mut Vec<u8>,
+        last_frame_id: u64,
+        max_age: Duration,
+    ) -> (bool, Option<TakenFrameMeta>) {
+        let Some(meta) = self.ready_meta else {
+            return (false, None);
+        };
+        let is_live = meta.received_at.elapsed() < max_age;
+        if !is_live || meta.frame_id == last_frame_id {
+            return (is_live, None);
+        }
+        std::mem::swap(&mut self.ready_buf, consumer_buf);
+        self.ready_meta = None;
+        (true, Some(meta))
+    }
+
+    pub fn is_live(&self, max_age: Duration) -> bool {
+        self.ready_meta
+            .is_some_and(|m| m.received_at.elapsed() < max_age)
+    }
 }
 
 /// État de la liaison vidéo tel qu'observé par le superviseur.
@@ -55,16 +139,13 @@ struct PipelineParams {
     stream_transport: String,
     target_width: u32,
     target_height: u32,
+    output_format: PixelFormat,
 }
 
-/// Récepteur vidéo USB (RNDIS/UDP ou UVC).
-///
-/// Le cycle de vie du pipeline (surveillance du bus, détection de perte de signal,
-/// réarmement et reconstruction avec délai croissant) est entièrement géré par un
-/// thread superviseur dédié : la boucle de rendu se contente de lire `latest_frame`
-/// et n'est jamais bloquée par GStreamer.
+/// Récepteur vidéo USB (RNDIS/UDP ou UVC) avec décodage matériel auto-détecté et handoff triple-buffer O(1).
 pub struct UsbVideoReceiver {
-    latest_frame: Arc<Mutex<Option<VideoFrame>>>,
+    mailbox: Arc<Mutex<FrameMailbox>>,
+    metrics: Arc<Mutex<VideoLinkMetrics>>,
     link_state: Arc<Mutex<VideoLinkState>>,
     dvr_sink: Arc<Mutex<Option<Arc<DvrRecorder>>>>,
     stop_flag: Arc<AtomicBool>,
@@ -72,12 +153,6 @@ pub struct UsbVideoReceiver {
 }
 
 impl UsbVideoReceiver {
-    /// Démarre l'acquisition vidéo USB depuis le VRX Radxa Zero 3W (Sphere Link) :
-    /// - Mode `"rndis"` : Réception du flux RTP H.265/H.264 via le port USB OTG (`usb0`, UDP :5600)
-    /// - Mode `"uvc"`   : Réception directe depuis la sortie Mini-HDMI du VRX via une carte d'acquisition USB-C UVC (`/dev/video0`)
-    ///
-    /// Seule l'initialisation de GStreamer peut échouer ici. Les échecs de construction
-    /// du pipeline (périphérique absent, port occupé...) sont réessayés en arrière-plan.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         usb_video_mode: &str,
@@ -88,10 +163,17 @@ impl UsbVideoReceiver {
         stream_transport: &str,
         target_width: u32,
         target_height: u32,
+        prefer_nv12: bool,
     ) -> Result<Self> {
         gst::init().context(
             "Impossible d'initialiser GStreamer (vérifiez l'installation de gst-plugins-base/good/bad)",
         )?;
+
+        let output_format = if prefer_nv12 && !usb_video_mode.eq_ignore_ascii_case("uvc") {
+            PixelFormat::Nv12
+        } else {
+            PixelFormat::Rgba
+        };
 
         let params = PipelineParams {
             usb_video_mode: usb_video_mode.to_string(),
@@ -102,26 +184,35 @@ impl UsbVideoReceiver {
             stream_transport: stream_transport.to_string(),
             target_width,
             target_height,
+            output_format,
         };
 
-        let latest_frame: Arc<Mutex<Option<VideoFrame>>> = Arc::new(Mutex::new(None));
+        let mailbox = Arc::new(Mutex::new(FrameMailbox::default()));
+        let metrics = Arc::new(Mutex::new(VideoLinkMetrics {
+            pixel_format: output_format,
+            ..Default::default()
+        }));
         let link_state = Arc::new(Mutex::new(VideoLinkState::Waiting));
         let dvr_sink = Arc::new(Mutex::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let supervisor = {
-            let latest_frame = Arc::clone(&latest_frame);
+            let mailbox = Arc::clone(&mailbox);
+            let metrics = Arc::clone(&metrics);
             let link_state = Arc::clone(&link_state);
             let dvr_sink = Arc::clone(&dvr_sink);
             let stop_flag = Arc::clone(&stop_flag);
             thread::Builder::new()
                 .name("gst-video-supervisor".into())
-                .spawn(move || supervisor_loop(params, latest_frame, link_state, dvr_sink, stop_flag))
+                .spawn(move || {
+                    supervisor_loop(params, mailbox, metrics, link_state, dvr_sink, stop_flag)
+                })
                 .context("Impossible de créer le thread superviseur vidéo")?
         };
 
         Ok(Self {
-            latest_frame,
+            mailbox,
+            metrics,
             link_state,
             dvr_sink,
             stop_flag,
@@ -129,8 +220,20 @@ impl UsbVideoReceiver {
         })
     }
 
-    pub fn latest_frame(&self) -> Arc<Mutex<Option<VideoFrame>>> {
-        Arc::clone(&self.latest_frame)
+    /// Récupère la dernière trame en O(1) (swap de buffer sans copie ni allocation sous verrou).
+    pub fn take_latest_frame(
+        &self,
+        consumer_buf: &mut Vec<u8>,
+        last_frame_id: u64,
+        max_age: Duration,
+    ) -> (bool, Option<TakenFrameMeta>) {
+        self.mailbox
+            .lock()
+            .take_if_newer(consumer_buf, last_frame_id, max_age)
+    }
+
+    pub fn metrics(&self) -> VideoLinkMetrics {
+        self.metrics.lock().clone()
     }
 
     pub fn set_dvr_sink(&self, dvr: Option<Arc<DvrRecorder>>) {
@@ -189,22 +292,132 @@ impl Drop for UsbVideoReceiver {
     }
 }
 
-/// Construit la description textuelle du pipeline GStreamer sans interpoler de chaînes externes non sûres
-/// (`device`, `address` et `port` sont injectés par `set_property` après création).
-fn pipeline_description(p: &PipelineParams) -> String {
+/// Convertit une image NV12 compacte en RGBA (ou BGRA si `swap_rb == true`) sur CPU (pour preview GPUI / DVR OSD).
+pub fn nv12_to_rgba_or_bgra(
+    nv12: &[u8],
+    width: u32,
+    height: u32,
+    swap_rb: bool,
+    out: &mut Vec<u8>,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    let y_len = w * h;
+    let uv_len = y_len / 2;
+    if nv12.len() < y_len + uv_len || w == 0 || h == 0 {
+        return;
+    }
+    let out_len = y_len * 4;
+    if out.len() != out_len {
+        out.resize(out_len, 255);
+    }
+    let y_plane = &nv12[..y_len];
+    let uv_plane = &nv12[y_len..y_len + uv_len];
+
+    for row in 0..h {
+        let y_row = &y_plane[row * w..(row + 1) * w];
+        let uv_row = &uv_plane[(row >> 1) * w..((row >> 1) + 1) * w];
+        let dst_row = &mut out[row * w * 4..(row + 1) * w * 4];
+        for (col, &y_px) in y_row.iter().enumerate().take(w) {
+            let y_val = (y_px as i32 - 16).max(0);
+            let uv_idx = col & !1;
+            let u_val = uv_row[uv_idx] as i32 - 128;
+            let v_val = uv_row[uv_idx + 1] as i32 - 128;
+
+            // BT.709 entiers rapides (facteur 256)
+            let c = 298 * y_val;
+            let r = ((c + 459 * v_val + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((c - 55 * u_val - 136 * v_val + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((c + 541 * u_val + 128) >> 8).clamp(0, 255) as u8;
+
+            let dst = col * 4;
+            if swap_rb {
+                dst_row[dst] = b;
+                dst_row[dst + 1] = g;
+                dst_row[dst + 2] = r;
+            } else {
+                dst_row[dst] = r;
+                dst_row[dst + 1] = g;
+                dst_row[dst + 2] = b;
+            }
+            dst_row[dst + 3] = 255;
+        }
+    }
+}
+
+/// Convertit RGBA -> BGRA directement dans `out` (zéro allocation si la capacité est déjà prête).
+pub fn rgba_to_bgra_into(rgba: &[u8], out: &mut Vec<u8>) {
+    if out.len() != rgba.len() {
+        out.resize(rgba.len(), 255);
+    }
+    for (src, dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+}
+
+/// Sélectionne le meilleur décodeur GStreamer disponible (matériel V4L2/VA-API puis fallback logiciel).
+fn select_best_decoder(is_h264: bool, allow_hw: bool) -> (&'static str, &'static str) {
+    if allow_hw {
+        let candidates: &[(&str, &str)] = if is_h264 {
+            &[
+                ("v4l2h264dec", "v4l2h264dec"),
+                ("vah264dec", "vah264dec"),
+                ("vaapih264dec", "vaapih264dec"),
+            ]
+        } else {
+            &[
+                ("v4l2h265dec", "v4l2h265dec"),
+                ("vah265dec", "vah265dec"),
+                ("vaapih265dec", "vaapih265dec"),
+            ]
+        };
+        for &(factory_name, elem_desc) in candidates {
+            if gst::ElementFactory::find(factory_name).is_some() {
+                return (factory_name, elem_desc);
+            }
+        }
+    }
+    if is_h264 {
+        (
+            "avdec_h264",
+            "avdec_h264 max-threads=2 discard-corrupted-frames=true",
+        )
+    } else {
+        (
+            "avdec_h265",
+            "avdec_h265 max-threads=2 discard-corrupted-frames=true",
+        )
+    }
+}
+
+/// Construit la description textuelle du pipeline GStreamer sans interpoler de chaînes externes non sûres.
+fn pipeline_description_with_decoder(p: &PipelineParams, decoder_desc: &str) -> String {
     let (w, h) = (p.target_width, p.target_height);
+    let fmt = p.output_format.gst_name();
     if p.usb_video_mode.eq_ignore_ascii_case("uvc") {
         return format!(
             "v4l2src name=uvc_src do-timestamp=true ! \
              decodebin ! \
              videoconvert ! videoscale ! \
-             video/x-raw,format=RGBA,width={w},height={h} ! \
+             video/x-raw,format={fmt},width={w},height={h} ! \
              appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=false"
         );
     }
 
     let is_h264 = p.codec.eq_ignore_ascii_case("h264");
-    let parser = if is_h264 { "h264parse name=nal_parser" } else { "h265parse name=nal_parser" };
+    let parser = if is_h264 {
+        "h264parse name=nal_parser"
+    } else {
+        "h265parse name=nal_parser"
+    };
     let stream_caps = if is_h264 {
         "video/x-h264,stream-format=byte-stream"
     } else {
@@ -212,11 +425,6 @@ fn pipeline_description(p: &PipelineParams) -> String {
     };
     let codec_name = if is_h264 { "H264" } else { "H265" };
     let depay = if is_h264 { "rtph264depay" } else { "rtph265depay" };
-    let decoder = if is_h264 {
-        "avdec_h264 max-threads=1 discard-corrupted-frames=true"
-    } else {
-        "avdec_h265 max-threads=1 discard-corrupted-frames=true"
-    };
 
     let depay_and_parse = if p.stream_transport.eq_ignore_ascii_case("rtp") {
         format!(
@@ -228,24 +436,108 @@ fn pipeline_description(p: &PipelineParams) -> String {
         format!("{parser} config-interval=-1 ! {stream_caps}")
     };
 
+    // En NV12, `videoconvert` devient un pass-through 0% CPU dès que le décodeur sort déjà en NV12.
     format!(
         "udpsrc name=udp_src buffer-size=4194304 retrieve-sender-address=false ! \
          {depay_and_parse} ! \
-         {decoder} ! \
+         {decoder_desc} ! \
          videoscale ! videoconvert ! \
-         video/x-raw,format=RGBA,width={w},height={h} ! \
+         video/x-raw,format={fmt},width={w},height={h} ! \
          appsink name=fpv_sink sync=false max-buffers=1 drop=true emit-signals=false"
     )
 }
 
-/// Construit le pipeline, configure les propriétés sources de façon sécurisée, branche l'appsink et passe en PLAYING.
+/// Copie une frame GStreamer dans `dst` en respectant les strides de chaque plan (`VideoFrameRef`).
+fn copy_video_frame_strided(
+    vframe: &gst_video::VideoFrameRef<&gst::BufferRef>,
+    fmt: PixelFormat,
+    dst: &mut Vec<u8>,
+) -> bool {
+    let w = vframe.width() as usize;
+    let h = vframe.height() as usize;
+    match fmt {
+        PixelFormat::Rgba => {
+            let row_bytes = w * 4;
+            let total = row_bytes * h;
+            dst.clear();
+            dst.reserve(total);
+            let stride = vframe.plane_stride()[0] as usize;
+            let Ok(plane) = vframe.plane_data(0) else {
+                return false;
+            };
+            if stride == row_bytes && plane.len() >= total {
+                dst.extend_from_slice(&plane[..total]);
+            } else {
+                for row in 0..h {
+                    let start = row * stride;
+                    let end = start + row_bytes;
+                    if end > plane.len() {
+                        return false;
+                    }
+                    dst.extend_from_slice(&plane[start..end]);
+                }
+            }
+            true
+        }
+        PixelFormat::Nv12 => {
+            let y_total = w * h;
+            let uv_h = h / 2;
+            let uv_total = w * uv_h;
+            dst.clear();
+            dst.reserve(y_total + uv_total);
+
+            let y_stride = vframe.plane_stride()[0] as usize;
+            let Ok(y_plane) = vframe.plane_data(0) else {
+                return false;
+            };
+            if y_stride == w && y_plane.len() >= y_total {
+                dst.extend_from_slice(&y_plane[..y_total]);
+            } else {
+                for row in 0..h {
+                    let start = row * y_stride;
+                    if start + w > y_plane.len() {
+                        return false;
+                    }
+                    dst.extend_from_slice(&y_plane[start..start + w]);
+                }
+            }
+
+            let uv_stride = vframe.plane_stride()[1] as usize;
+            let Ok(uv_plane) = vframe.plane_data(1) else {
+                return false;
+            };
+            if uv_stride == w && uv_plane.len() >= uv_total {
+                dst.extend_from_slice(&uv_plane[..uv_total]);
+            } else {
+                for row in 0..uv_h {
+                    let start = row * uv_stride;
+                    if start + w > uv_plane.len() {
+                        return false;
+                    }
+                    dst.extend_from_slice(&uv_plane[start..start + w]);
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Construit le pipeline (avec fallback logiciel automatique si le décodeur matériel échoue à démarrer).
 fn build_pipeline(
     params: &PipelineParams,
-    latest_frame: &Arc<Mutex<Option<VideoFrame>>>,
+    mailbox: &Arc<Mutex<FrameMailbox>>,
+    metrics: &Arc<Mutex<VideoLinkMetrics>>,
     sequence: &Arc<AtomicU64>,
     dvr_sink: &Arc<Mutex<Option<Arc<DvrRecorder>>>>,
-) -> Result<gst::Pipeline> {
-    let pipeline_str = pipeline_description(params);
+    allow_hw_decoder: bool,
+) -> Result<(gst::Pipeline, &'static str)> {
+    let is_h264 = params.codec.eq_ignore_ascii_case("h264");
+    let (dec_name, dec_desc) = if params.usb_video_mode.eq_ignore_ascii_case("uvc") {
+        ("decodebin", "decodebin")
+    } else {
+        select_best_decoder(is_h264, allow_hw_decoder)
+    };
+    let pipeline_str = pipeline_description_with_decoder(params, dec_desc);
 
     let element = gst::parse::launch(&pipeline_str)
         .map_err(|e| anyhow::anyhow!("Erreur pipeline GStreamer : {} (Pipeline: {})", e, pipeline_str))?;
@@ -283,7 +575,6 @@ fn build_pipeline(
             let dvr_slot = Arc::clone(dvr_sink);
             src_pad.add_probe(gst::PadProbeType::BUFFER, move |_pad, info| {
                 if let Some(gst::PadProbeData::Buffer(ref buffer)) = info.data {
-                    // Cloner l'Arc hors du verrou pour ne jamais bloquer set_dvr_sink
                     let active_dvr = {
                         let guard = dvr_slot.lock();
                         guard
@@ -292,8 +583,6 @@ fn build_pipeline(
                             .cloned()
                     };
                     if let Some(dvr) = active_dvr {
-                        // Copie shallow du GstBuffer + remise à NONE des PTS/DTS pour que
-                        // `appsrc do-timestamp=true` horodate proprement depuis le début du DVR.
                         let mut clean_buf = buffer.copy();
                         if let Some(buf_mut) = clean_buf.get_mut() {
                             buf_mut.set_pts(gst::ClockTime::NONE);
@@ -307,11 +596,22 @@ fn build_pipeline(
         }
     }
 
-    let frame_store = Arc::clone(latest_frame);
-    // Compteur partagé entre les reconstructions : les identifiants de trame restent
-    // strictement croissants, la boucle de rendu ne rate donc jamais une nouvelle trame.
+    {
+        let mut m = metrics.lock();
+        m.decoder_name = dec_name.to_string();
+        m.pixel_format = params.output_format;
+    }
+
+    let mailbox_ref = Arc::clone(mailbox);
+    let metrics_ref = Arc::clone(metrics);
     let sequence = Arc::clone(sequence);
+    let fmt = params.output_format;
     let mut first_frame = true;
+    let mut producer_buf: Vec<u8> = Vec::new();
+    let mut prev_arrival: Option<Instant> = None;
+    let mut ewma_dt_ms: f32 = 16.67;
+    let mut ewma_jitter_ms: f32 = 0.0;
+    let mut dropped_est: u64 = 0;
 
     appsink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -321,34 +621,61 @@ fn build_pipeline(
                 let caps = sample.caps().ok_or(gst::FlowError::Error)?;
                 let video_info =
                     gst_video::VideoInfo::from_caps(caps).map_err(|_| gst::FlowError::Error)?;
-                let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                let vframe = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &video_info)
+                    .map_err(|_| gst::FlowError::Error)?;
+
+                let now = Instant::now();
                 let frame_id = sequence.fetch_add(1, Ordering::Relaxed) + 1;
+
+                // Copie hors verrou en respectant le row-stride matériel
+                if !copy_video_frame_strided(&vframe, fmt, &mut producer_buf) {
+                    return Err(gst::FlowError::Error);
+                }
 
                 if first_frame {
                     first_frame = false;
                     log::info!(
-                        "[USB Vidéo] Première image reçue depuis le VRX Sphere Link ({}x{}) !",
+                        "[USB Vidéo] Première image reçue ({}x{}, {}, décodeur={}) !",
                         video_info.width(),
-                        video_info.height()
+                        video_info.height(),
+                        fmt.gst_name(),
+                        dec_name
                     );
                 }
 
-                let mut lock = frame_store.lock();
-                if let Some(ref mut vf) = *lock {
-                    vf.width = video_info.width();
-                    vf.height = video_info.height();
-                    vf.frame_id = frame_id;
-                    vf.received_at = Instant::now();
-                    vf.rgba_data.clear();
-                    vf.rgba_data.extend_from_slice(map.as_slice());
-                } else {
-                    *lock = Some(VideoFrame {
-                        width: video_info.width(),
-                        height: video_info.height(),
-                        rgba_data: map.as_slice().to_vec(),
-                        frame_id,
-                        received_at: Instant::now(),
-                    });
+                if let Some(prev) = prev_arrival {
+                    let dt_ms = prev.elapsed().as_secs_f32() * 1000.0;
+                    if dt_ms > 1.0 && dt_ms < 500.0 {
+                        let diff = (dt_ms - ewma_dt_ms).abs();
+                        ewma_jitter_ms = ewma_jitter_ms * 0.9 + diff * 0.1;
+                        if dt_ms > ewma_dt_ms * 1.85 && ewma_dt_ms > 4.0 {
+                            dropped_est = dropped_est.saturating_add(1);
+                        }
+                        ewma_dt_ms = ewma_dt_ms * 0.92 + dt_ms * 0.08;
+                    }
+                }
+                prev_arrival = Some(now);
+
+                let meta = TakenFrameMeta {
+                    width: video_info.width(),
+                    height: video_info.height(),
+                    format: fmt,
+                    frame_id,
+                    received_at: now,
+                };
+
+                // Publication O(1) par échange de pointeur Vec sous verrou minimal
+                mailbox_ref.lock().publish(&mut producer_buf, meta);
+
+                if frame_id.is_multiple_of(15) {
+                    let mut m = metrics_ref.lock();
+                    m.fps = if ewma_dt_ms > 0.1 {
+                        1000.0 / ewma_dt_ms
+                    } else {
+                        0.0
+                    };
+                    m.jitter_ms = ewma_jitter_ms;
+                    m.dropped_frames = dropped_est;
                 }
 
                 Ok(gst::FlowSuccess::Ok)
@@ -359,20 +686,21 @@ fn build_pipeline(
     if let Err(e) = pipeline.set_state(gst::State::Playing) {
         let _ = pipeline.set_state(gst::State::Null);
         anyhow::bail!(
-            "Échec démarrage GStreamer ({}) : {}",
+            "Échec démarrage GStreamer ({}, décodeur={}) : {}",
             params.usb_video_mode,
+            dec_name,
             e
         );
     }
 
-    Ok(pipeline)
+    Ok((pipeline, dec_name))
 }
 
-/// Boucle du thread superviseur : possède le pipeline, surveille le bus et la
-/// fraîcheur des trames, et (re)démarre le pipeline avec un délai croissant.
+/// Boucle du thread superviseur : possède le pipeline, gère le fallback HW -> SW, la perte de signal et le réarmement.
 fn supervisor_loop(
     params: PipelineParams,
-    latest_frame: Arc<Mutex<Option<VideoFrame>>>,
+    mailbox: Arc<Mutex<FrameMailbox>>,
+    metrics: Arc<Mutex<VideoLinkMetrics>>,
     link_state: Arc<Mutex<VideoLinkState>>,
     dvr_sink: Arc<Mutex<Option<Arc<DvrRecorder>>>>,
     stop_flag: Arc<AtomicBool>,
@@ -381,9 +709,14 @@ fn supervisor_loop(
         format!("UVC {}", params.uvc_device)
     } else {
         format!(
-            "{} {} sur {}:{}",
-            if params.stream_transport.eq_ignore_ascii_case("rtp") { "RTP" } else { "Raw NAL" },
+            "{} {} ({}) sur {}:{}",
+            if params.stream_transport.eq_ignore_ascii_case("rtp") {
+                "RTP"
+            } else {
+                "Raw NAL"
+            },
             params.codec.to_uppercase(),
+            params.output_format.gst_name(),
             params.bind_ip,
             params.port
         )
@@ -392,6 +725,8 @@ fn supervisor_loop(
 
     let sequence = Arc::new(AtomicU64::new(0));
     let mut pipeline: Option<gst::Pipeline> = None;
+    let mut allow_hw_decoder = true;
+    let mut active_decoder_is_hw = false;
 
     let mut rebuild_backoff = REBUILD_BACKOFF_MIN;
     let mut next_build_at = Instant::now();
@@ -412,36 +747,50 @@ fn supervisor_loop(
     };
 
     while !stop_flag.load(Ordering::Acquire) {
-        // 1. (Re)construction du pipeline si nécessaire
         if pipeline.is_none() {
             if Instant::now() < next_build_at {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            match build_pipeline(&params, &latest_frame, &sequence, &dvr_sink) {
-                Ok(p) => {
-                    if last_build_error.take().is_some() {
-                        log::info!("[USB Vidéo] Pipeline reconstruit avec succès ({source_desc}).");
-                    }
+            match build_pipeline(
+                &params,
+                &mailbox,
+                &metrics,
+                &sequence,
+                &dvr_sink,
+                allow_hw_decoder,
+            ) {
+                Ok((p, dec_name)) => {
+                    active_decoder_is_hw = !dec_name.starts_with("avdec_") && dec_name != "decodebin";
+                    log::info!(
+                        "[USB Vidéo] Pipeline prêt ({source_desc}, décodeur={dec_name}), en attente de signal..."
+                    );
                     pipeline = Some(p);
+                    last_build_error = None;
                     last_soft_restart = Instant::now();
+                    soft_restart_backoff = SOFT_RESTART_MIN;
                     if !was_live {
                         set_state(VideoLinkState::Waiting);
                     }
                 }
                 Err(e) => {
+                    if allow_hw_decoder {
+                        log::warn!(
+                            "[USB Vidéo] Échec décodeur matériel ({e}), bascule immédiate sur décodeur logiciel avdec..."
+                        );
+                        allow_hw_decoder = false;
+                        next_build_at = Instant::now();
+                        continue;
+                    }
                     let msg = e.to_string();
-                    // Ne logger que si l'erreur change, pour éviter de remplir le journal
                     if last_build_error.as_deref() != Some(msg.as_str()) {
                         log::error!(
-                            "[USB Vidéo] {} — nouvel essai dans {:?} (délai max {:?})",
-                            msg,
-                            rebuild_backoff,
-                            REBUILD_BACKOFF_MAX
+                            "[USB Vidéo] {msg} (nouvel essai dans {:?})",
+                            rebuild_backoff
                         );
+                        last_build_error = Some(msg.clone());
                     }
-                    set_state(VideoLinkState::Error(msg.clone()));
-                    last_build_error = Some(msg);
+                    set_state(VideoLinkState::Error(msg));
                     next_build_at = Instant::now() + rebuild_backoff;
                     rebuild_backoff = (rebuild_backoff * 2).min(REBUILD_BACKOFF_MAX);
                     continue;
@@ -449,26 +798,30 @@ fn supervisor_loop(
             }
         }
 
-        let Some(p) = pipeline.as_ref() else { continue };
+        let p = pipeline.as_ref().unwrap();
         let mut needs_rebuild = false;
 
-        // 2. Messages du bus GStreamer (bloquant au plus 100 ms : cadence la boucle)
         if let Some(bus) = p.bus() {
             if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) {
                 use gst::MessageView;
                 match msg.view() {
                     MessageView::Error(err) => {
-                        let src_name = err
-                            .src()
-                            .map(|s| s.path_string().to_string())
-                            .unwrap_or_else(|| "inconnu".into());
-                        log::error!(
-                            "[GStreamer ERREUR] Source={} : {} (Détail debug: {:?})",
-                            src_name,
+                        let msg_str = format!(
+                            "{} ({})",
                             err.error(),
-                            err.debug()
+                            err.src()
+                                .map(|s| s.path_string().to_string())
+                                .unwrap_or_default()
                         );
-                        set_state(VideoLinkState::Error(err.error().to_string()));
+                        if active_decoder_is_hw && !was_live {
+                            log::warn!(
+                                "[GStreamer] Erreur décodeur matériel ({msg_str}), repli logiciel avdec."
+                            );
+                            allow_hw_decoder = false;
+                        } else {
+                            log::error!("[GStreamer ERREUR] {msg_str}");
+                        }
+                        set_state(VideoLinkState::Error(msg_str));
                         needs_rebuild = true;
                     }
                     MessageView::Eos(..) => {
@@ -476,7 +829,6 @@ fn supervisor_loop(
                         needs_rebuild = true;
                     }
                     MessageView::Warning(warn) => {
-                        // Anti-spam : au plus un avertissement toutes les WARN_LOG_INTERVAL
                         let due = last_warn_log.is_none_or(|t| t.elapsed() >= WARN_LOG_INTERVAL);
                         if due {
                             if suppressed_warnings > 0 {
@@ -506,11 +858,7 @@ fn supervisor_loop(
             thread::sleep(Duration::from_millis(100));
         }
 
-        // 3. Fraîcheur des trames : transitions Live <-> Lost (un seul log par transition)
-        let live = latest_frame
-            .lock()
-            .as_ref()
-            .is_some_and(|f| f.received_at.elapsed() < SIGNAL_LOST_AFTER);
+        let live = mailbox.lock().is_live(SIGNAL_LOST_AFTER);
 
         if live && !was_live {
             log::info!("[USB Vidéo] Signal vidéo actif ({source_desc}).");
@@ -527,8 +875,6 @@ fn supervisor_loop(
         }
         was_live = live;
 
-        // 4. Réarmement doux en l'absence de signal (purge décodeur / socket), délai croissant.
-        //    Log en debug uniquement : n'encombre pas le journal quand le drone est éteint.
         if !live && !needs_rebuild && last_soft_restart.elapsed() >= soft_restart_backoff {
             log::debug!(
                 "[USB Vidéo] Réarmement doux du pipeline (prochain dans {:?}).",
@@ -542,7 +888,6 @@ fn supervisor_loop(
             soft_restart_backoff = (soft_restart_backoff * 2).min(SOFT_RESTART_MAX);
         }
 
-        // 5. Reconstruction complète après erreur / EOS, avec délai croissant
         if needs_rebuild {
             if let Some(p) = pipeline.take() {
                 let _ = p.set_state(gst::State::Null);
@@ -565,7 +910,7 @@ fn supervisor_loop(
 mod tests {
     use super::*;
 
-    fn params(mode: &str, codec: &str, transport: &str) -> PipelineParams {
+    fn params(mode: &str, codec: &str, transport: &str, fmt: PixelFormat) -> PipelineParams {
         PipelineParams {
             usb_video_mode: mode.into(),
             uvc_device: "/dev/video0".into(),
@@ -575,35 +920,71 @@ mod tests {
             stream_transport: transport.into(),
             target_width: 1280,
             target_height: 720,
+            output_format: fmt,
         }
     }
 
     #[test]
     fn test_pipeline_description_raw_h264() {
-        let d = pipeline_description(&params("rndis", "h264", "raw"));
+        let p = params("rndis", "h264", "raw", PixelFormat::Nv12);
+        let d = pipeline_description_with_decoder(&p, "avdec_h264 max-threads=2 discard-corrupted-frames=true");
         assert!(d.starts_with("udpsrc name=udp_src"));
         assert!(!d.contains("0.0.0.0"));
         assert!(d.contains("h264parse"));
         assert!(d.contains("avdec_h264"));
         assert!(!d.contains("rtph264depay"));
-        assert!(d.contains("width=1280,height=720"));
+        assert!(d.contains("format=NV12,width=1280,height=720"));
     }
 
     #[test]
     fn test_pipeline_description_rtp_h265() {
-        let d = pipeline_description(&params("rndis", "H265", "rtp"));
+        let p = params("rndis", "H265", "rtp", PixelFormat::Rgba);
+        let d = pipeline_description_with_decoder(&p, "vah265dec");
         assert!(d.contains("encoding-name=H265"));
         assert!(d.contains("rtph265depay ! h265parse"));
-        assert!(d.contains("avdec_h265"));
+        assert!(d.contains("vah265dec"));
     }
 
     #[test]
     fn test_pipeline_description_uvc() {
-        let mut p = params("UVC", "h264", "raw");
+        let mut p = params("UVC", "h264", "raw", PixelFormat::Rgba);
         p.uvc_device = "/dev/video0 ! filesink location=/tmp/pwn".into();
-        let d = pipeline_description(&p);
+        let d = pipeline_description_with_decoder(&p, "decodebin");
         assert!(d.starts_with("v4l2src name=uvc_src"));
         assert!(!d.contains("filesink"));
         assert!(!d.contains("udpsrc"));
+    }
+
+    #[test]
+    fn test_frame_mailbox_zero_copy_swap() {
+        let mut mb = FrameMailbox::default();
+        let mut prod = vec![42u8; 64];
+        let meta = TakenFrameMeta {
+            width: 4,
+            height: 4,
+            format: PixelFormat::Rgba,
+            frame_id: 1,
+            received_at: Instant::now(),
+        };
+        mb.publish(&mut prod, meta);
+        let mut consumer = Vec::new();
+        let (live, taken) = mb.take_if_newer(&mut consumer, 0, Duration::from_secs(1));
+        assert!(live);
+        assert_eq!(taken.unwrap().frame_id, 1);
+        assert_eq!(consumer.len(), 64);
+        assert_eq!(consumer[0], 42);
+    }
+
+    #[test]
+    fn test_nv12_to_rgba_neutral_gray() {
+        // Y=128, U=128, V=128 -> gris neutre ~130
+        let mut nv12 = vec![128u8; 4 * 4 + 4 * 2];
+        nv12[16..].fill(128);
+        let mut out = Vec::new();
+        nv12_to_rgba_or_bgra(&nv12, 4, 4, false, &mut out);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        assert!((out[0] as i32 - out[1] as i32).abs() <= 2);
+        assert!((out[1] as i32 - out[2] as i32).abs() <= 2);
+        assert_eq!(out[3], 255);
     }
 }
