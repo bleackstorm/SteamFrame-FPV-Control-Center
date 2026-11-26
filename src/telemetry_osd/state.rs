@@ -26,6 +26,9 @@ pub struct TelemetryState {
     /// Point Home mémorisé au premier armement avec fix GPS valide (>= 6 sats)
     pub home_lat_deg: Option<f64>,
     pub home_lon_deg: Option<f64>,
+    /// Dernière position GPS valide connue (lat, lon, alt_m, sats) — figée en cas de perte liaison (Lost Model)
+    pub last_valid_gps: Option<(f64, f64, f32, u8)>,
+    pub last_valid_gps_at: Option<Instant>,
     pub flight_mode: String,
     pub packets_received: u64,
     pub last_update: Option<Instant>,
@@ -59,6 +62,8 @@ impl Default for TelemetryState {
             gps_fix_valid: false,
             home_lat_deg: None,
             home_lon_deg: None,
+            last_valid_gps: None,
+            last_valid_gps_at: None,
             flight_mode: String::new(),
             packets_received: 0,
             last_update: None,
@@ -166,6 +171,22 @@ impl TelemetryState {
             rel += 360.0;
         }
         Some((dist_m, rel))
+    }
+
+    /// Retourne `(distance_m, azimut_depuis_home_deg)` entre le point Home et la dernière position GPS valide connue.
+    /// Utile en mode « Véhicule Perdu » (Lost Model) pour savoir dans quelle direction marcher.
+    pub fn last_known_gps_from_home(&self) -> Option<(f32, f32)> {
+        let (hlat, hlon) = (self.home_lat_deg?, self.home_lon_deg?);
+        let (lat, lon, _, _) = self.last_valid_gps?;
+        let dist_m = haversine_distance_m(hlat, hlon, lat, lon);
+        let bearing = initial_bearing_deg(hlat, hlon, lat, lon);
+        Some((dist_m, bearing))
+    }
+
+    /// URL Google Maps vers la dernière position GPS valide connue.
+    pub fn last_known_gps_maps_url(&self) -> Option<String> {
+        let (lat, lon, _, _) = self.last_valid_gps?;
+        Some(format!("https://maps.google.com/?q={:.6},{:.6}", lat, lon))
     }
 
     /// Formate une ligne compacte de télémétrie pour sous-titres DVR `.srt` (VLC/MPV).

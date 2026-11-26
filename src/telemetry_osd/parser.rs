@@ -287,6 +287,10 @@ impl TelemetryReceiver {
                 st.gps_sats = sats;
                 st.gps_alt_m = alt_off as f32 - 1000.0;
                 st.gps_fix_valid = sats >= 4 && (lat_raw != 0 || lon_raw != 0);
+                if st.gps_fix_valid {
+                    st.last_valid_gps = Some((st.gps_lat_deg, st.gps_lon_deg, st.gps_alt_m, sats));
+                    st.last_valid_gps_at = Some(Instant::now());
+                }
                 st.groundspeed_ms = (gs_10kmh as f32 * 0.1) / 3.6;
                 st.altitude_m = st.gps_alt_m;
                 if hdg_100 <= 36000 {

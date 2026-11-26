@@ -56,8 +56,10 @@ jobs:
       - name: Validate shell scripts syntax (bash -n)
         run: bash -n launch.sh launch_vr.sh scripts/*.sh
 
-      - name: Validate Python relay syntax (py_compile)
-        run: python3 -m py_compile scripts/radxa_g29_relay.py
+      - name: Validate Python relay syntax & unit tests
+        run: |
+          python3 -m py_compile scripts/radxa_g29_relay.py scripts/test_radxa_g29_relay.py
+          python3 -m unittest discover -s scripts -p "test_*.py" -v
 
   firmware-rp2350:
     name: Firmware RP2350 (g29_crsf.ino)
