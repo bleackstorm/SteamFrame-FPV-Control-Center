@@ -667,12 +667,24 @@ fn extract_dmabuf_frame(
         }
     };
 
-    let min_needed = uv_offset as usize + (uv_stride as usize) * (info.height() as usize / 2);
-    let total_size = mem.size().max(min_needed);
+    let min_y_bytes = (y_stride as usize).saturating_mul(info.height() as usize);
+    let min_uv_bytes = (uv_stride as usize).saturating_mul(info.height() as usize / 2);
+    let min_needed = (uv_offset as usize).saturating_add(min_uv_bytes);
+    let mem_size = mem.size();
+
+    // Garde de linéarité et de bornes : rejeter vers le repli CPU si le DMA-BUF est plus petit
+    // que le plan NV12 linéaire attendu (ex. buffer compressé/tuilé ou métadonnées incohérentes).
+    if y_stride < info.width()
+        || uv_stride < info.width()
+        || (uv_offset as usize) < min_y_bytes
+        || mem_size < min_needed
+    {
+        return None;
+    }
 
     Some(DmaBufFrame {
         fd,
-        size: total_size,
+        size: mem_size,
         width: info.width(),
         height: info.height(),
         y_stride,
@@ -1015,7 +1027,9 @@ fn supervisor_loop(
             }
         }
 
-        let p = pipeline.as_ref().unwrap();
+        let Some(p) = pipeline.as_ref() else {
+            continue;
+        };
         let mut needs_rebuild = false;
 
         if let Some(bus) = p.bus() {
