@@ -76,6 +76,42 @@ EOF
 mkdir -p "${ROOTFS}/etc/systemd/system/multi-user.target.wants"
 ln -sf /etc/systemd/system/usb0-setup.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/usb0-setup.service"
 
+# 3b. Préparer la configuration DHCP légère sur usb0 (plug-and-play Android Tab S8 Ultra & SteamOS)
+echo "[3b/5] Préparation de la config DHCP usb0 (sans passerelle ni DNS)..."
+mkdir -p "${ROOTFS}/etc/dnsmasq.d"
+cat << 'EOF' > "${ROOTFS}/etc/dnsmasq.d/steamframe-usb0.conf"
+port=0
+interface=usb0
+bind-dynamic
+dhcp-range=192.168.1.10,192.168.1.20,255.255.255.0,12h
+dhcp-option=3
+dhcp-option=6
+dhcp-authoritative
+dhcp-leasefile=/tmp/dnsmasq-usb0.leases
+EOF
+
+cat << 'EOF' > "${ROOTFS}/etc/systemd/system/steamframe-usb0-dhcp.service"
+[Unit]
+Description=SteamFrame FPV DHCP Server on usb0 (Android & SteamOS Plug-and-Play)
+After=usb0-setup.service network.target
+Wants=usb0-setup.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --no-daemon --conf-file=/etc/dnsmasq.d/steamframe-usb0.conf
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+if [ -x "${ROOTFS}/usr/sbin/dnsmasq" ]; then
+    ln -sf /etc/systemd/system/steamframe-usb0-dhcp.service "${ROOTFS}/etc/systemd/system/multi-user.target.wants/steamframe-usb0-dhcp.service"
+else
+    echo "  -> Info : dnsmasq non présent sur l'image SD, lancez ./scripts/setup_radxa_dhcp_usb0.sh après le premier boot."
+fi
+
 # 4. Ajuster le port vidéo dans controller_settings.cfg vers 5600
 echo "[4/5] Configuration du port vidéo Ruby vers 5600..."
 if [ -f "${ROOTFS}/home/radxa/ruby/config/controller_settings.cfg" ]; then
