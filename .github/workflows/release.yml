@@ -111,7 +111,8 @@ jobs:
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@cargo-ndk
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
       - uses: gradle/actions/setup-gradle@v4
       - name: Ensure Android SDK 36 & Build Tools
         run: |
