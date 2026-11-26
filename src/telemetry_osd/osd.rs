@@ -1,401 +1,8 @@
+use super::state::TelemetryState;
+use super::StackStr;
 use crate::controller::ControlSource;
 use crate::g29_bridge::G29State;
-use anyhow::Result;
-use parking_lot::Mutex;
 use std::fmt::Write as FmtWrite;
-use std::net::UdpSocket;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
-
-/// Tampon de formatage rapide sur la pile pour éliminer toute allocation sur le tas dans l'OSD
-struct StackStr<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackStr<N> {
-    #[inline]
-    fn new() -> Self {
-        Self { buf: [0u8; N], len: 0 }
-    }
-
-    #[inline]
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl<const N: usize> std::fmt::Write for StackStr<N> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let avail = N.saturating_sub(self.len);
-        let mut to_copy = s.len().min(avail);
-        while to_copy > 0 && !s.is_char_boundary(to_copy) {
-            to_copy -= 1;
-        }
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-        self.len += to_copy;
-        Ok(())
-    }
-}
-
-/// État télémétrique temps réel fusionnant MAVLink (OpenIPC / FC) et CRSF (ELRS Nomad)
-#[derive(Debug, Clone)]
-pub struct TelemetryState {
-    pub battery_voltage_v: f32,
-    pub battery_current_a: f32,
-    pub battery_remaining_pct: i8,
-    pub drone_roll_rad: f32,
-    pub drone_pitch_rad: f32,
-    pub drone_heading_deg: f32,
-    pub altitude_m: f32,
-    pub groundspeed_ms: f32,
-    pub climb_ms: f32,
-    pub throttle_pct: u16,
-    pub link_quality_pct: u8,
-    pub rssi_dbm: i8,
-    pub packets_received: u64,
-    pub last_update: Option<Instant>,
-    /// Rugosité terrain dérivée de l'attitude Pitch/Roll (0..255) pour le retour haptique
-    pub terrain_roughness: u8,
-    pub prev_pitch_rad: Option<f32>,
-    pub prev_roll_rad: Option<f32>,
-    pub last_attitude_update: Option<Instant>,
-}
-
-impl Default for TelemetryState {
-    fn default() -> Self {
-        Self {
-            battery_voltage_v: 0.0,
-            battery_current_a: 0.0,
-            battery_remaining_pct: -1,
-            drone_roll_rad: 0.0,
-            drone_pitch_rad: 0.0,
-            drone_heading_deg: 0.0,
-            altitude_m: 0.0,
-            groundspeed_ms: 0.0,
-            climb_ms: 0.0,
-            throttle_pct: 0,
-            link_quality_pct: 100,
-            rssi_dbm: -50,
-            packets_received: 0,
-            last_update: None,
-            terrain_roughness: 0,
-            prev_pitch_rad: None,
-            prev_roll_rad: None,
-            last_attitude_update: None,
-        }
-    }
-}
-
-impl TelemetryState {
-    /// Calcule la rugosité du terrain (0..255) à partir de la dérivée Pitch/Roll,
-    /// alignée sur l'algorithme du firmware RP2350 (seuil mort 0.006 rad ≈ 0.35°, saturation 0.045 rad).
-    pub fn update_attitude_roughness(&mut self, pitch_rad: f32, roll_rad: f32) {
-        const DEADBAND_RAD: f32 = 0.006;
-        const SATURATION_RAD: f32 = 0.045;
-
-        let now = Instant::now();
-        if let (Some(prev_p), Some(prev_r)) = (self.prev_pitch_rad, self.prev_roll_rad) {
-            let delta = (pitch_rad - prev_p).abs() + (roll_rad - prev_r).abs();
-            let instant = if delta <= DEADBAND_RAD {
-                0u8
-            } else {
-                let norm = ((delta - DEADBAND_RAD) / (SATURATION_RAD - DEADBAND_RAD)).clamp(0.0, 1.0);
-                (norm * 255.0).round() as u8
-            };
-            // Attaque instantanée sur choc, décroissance douce entre trames
-            self.terrain_roughness = if instant >= self.terrain_roughness {
-                instant
-            } else {
-                ((self.terrain_roughness as u16 * 3 + instant as u16) / 4) as u8
-            };
-        } else {
-            self.terrain_roughness = 0;
-        }
-        self.prev_pitch_rad = Some(pitch_rad);
-        self.prev_roll_rad = Some(roll_rad);
-        self.last_attitude_update = Some(now);
-    }
-
-    /// Retourne la rugosité terrain active avec décroissance linéaire entre 200 ms et 500 ms sans nouvelle attitude.
-    pub fn effective_terrain_roughness(&self) -> u8 {
-        if self.terrain_roughness == 0 {
-            return 0;
-        }
-        let Some(last) = self.last_attitude_update else {
-            return 0;
-        };
-        let elapsed_ms = Instant::now().saturating_duration_since(last).as_millis() as u64;
-        if elapsed_ms <= 200 {
-            self.terrain_roughness
-        } else if elapsed_ms >= 500 {
-            0
-        } else {
-            ((self.terrain_roughness as u64 * (500 - elapsed_ms)) / 300) as u8
-        }
-    }
-}
-
-/// Récepteur UDP non-bloquant décodant les trames MAVLink v1/v2 (OpenIPC) et CRSF (ELRS)
-pub struct TelemetryReceiver {
-    state: Arc<Mutex<TelemetryState>>,
-    stop_flag: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-impl TelemetryReceiver {
-    #[allow(dead_code)]
-    pub fn start(bind_ip: &str, port: u16) -> Result<Self> {
-        Self::start_with_state(
-            bind_ip,
-            port,
-            Arc::new(Mutex::new(TelemetryState::default())),
-            Vec::new(),
-        )
-    }
-
-    pub fn start_with_state(
-        bind_ip: &str,
-        port: u16,
-        state: Arc<Mutex<TelemetryState>>,
-        allowed_peers: Vec<std::net::IpAddr>,
-    ) -> Result<Self> {
-        let addr = format!("{}:{}", bind_ip, port);
-        let socket = UdpSocket::bind(&addr).map_err(|e| {
-            log::error!(
-                "[Télémétrie OSD] Impossible d'écouter sur UDP {} (port déjà utilisé ou IP invalide) : {}",
-                addr,
-                e
-            );
-            e
-        })?;
-        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-        log::info!(
-            "[Télémétrie OSD] Récepteur MAVLink / CRSF en écoute sur UDP {} (pairs autorisés: {:?})",
-            addr,
-            allowed_peers
-        );
-
-        let state_clone = Arc::clone(&state);
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_flag);
-
-        let worker = thread::Builder::new()
-            .name("telemetry-udp-rx".into())
-            .spawn(move || {
-                let mut buf = [0u8; 1024];
-                let mut last_reject_log = Instant::now() - Duration::from_secs(10);
-                while !stop_clone.load(Ordering::Acquire) {
-                    if let Ok((len, src)) = socket.recv_from(&mut buf) {
-                        if !src.ip().is_loopback()
-                            && !allowed_peers.is_empty()
-                            && !allowed_peers.contains(&src.ip())
-                        {
-                            if last_reject_log.elapsed() >= Duration::from_secs(5) {
-                                log::warn!(
-                                    "[Télémétrie OSD] Paquet UDP rejeté depuis IP non autorisée : {}",
-                                    src
-                                );
-                                last_reject_log = Instant::now();
-                            }
-                            continue;
-                        }
-                        Self::parse_datagram(&buf[..len], &state_clone);
-                    }
-                }
-                log::info!("[Télémétrie OSD] Thread d'écoute UDP arrêté.");
-            })?;
-
-        Ok(Self {
-            state,
-            stop_flag,
-            worker: Some(worker),
-        })
-    }
-
-    pub fn state(&self) -> Arc<Mutex<TelemetryState>> {
-        Arc::clone(&self.state)
-    }
-
-    fn mavlink_crc_extra(msg_id: u32) -> Option<u8> {
-        match msg_id {
-            0 => Some(50),
-            1 => Some(124),
-            30 => Some(39),
-            74 => Some(20),
-            109 => Some(185),
-            _ => None,
-        }
-    }
-
-    pub fn parse_datagram(data: &[u8], state: &Arc<Mutex<TelemetryState>>) {
-        let mut i = 0;
-        while i < data.len() {
-            match data[i] {
-                0xFE if i + 8 <= data.len() => {
-                    let payload_len = data[i + 1] as usize;
-                    let total_len = 6 + payload_len + 2;
-                    if i + total_len <= data.len() {
-                        let msg_id = data[i + 5] as u32;
-                        if let Some(extra) = Self::mavlink_crc_extra(msg_id) {
-                            let crc_calc = crate::nomad_elrs::NomadHeadTracker::mavlink_crc16(
-                                &data[i + 1..i + 6 + payload_len],
-                                extra,
-                            );
-                            let crc_pkt = u16::from_le_bytes([
-                                data[i + 6 + payload_len],
-                                data[i + 7 + payload_len],
-                            ]);
-                            if crc_calc == crc_pkt {
-                                let payload = &data[i + 6..i + 6 + payload_len];
-                                Self::handle_mavlink_payload(msg_id, payload, state);
-                                i += total_len;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                0xFD if i + 12 <= data.len() => {
-                    let payload_len = data[i + 1] as usize;
-                    let incompat_flags = data[i + 2];
-                    let sig_len = if (incompat_flags & 0x01) != 0 { 13 } else { 0 };
-                    let total_len = 10 + payload_len + 2 + sig_len;
-                    if i + total_len <= data.len() {
-                        let msg_id = (data[i + 7] as u32)
-                            | ((data[i + 8] as u32) << 8)
-                            | ((data[i + 9] as u32) << 16);
-                        if let Some(extra) = Self::mavlink_crc_extra(msg_id) {
-                            let crc_calc = crate::nomad_elrs::NomadHeadTracker::mavlink_crc16(
-                                &data[i + 1..i + 10 + payload_len],
-                                extra,
-                            );
-                            let crc_pkt = u16::from_le_bytes([
-                                data[i + 10 + payload_len],
-                                data[i + 11 + payload_len],
-                            ]);
-                            if crc_calc == crc_pkt {
-                                let payload = &data[i + 10..i + 10 + payload_len];
-                                Self::handle_mavlink_payload(msg_id, payload, state);
-                                i += total_len;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                0xC8 | 0xEA | 0xEE if i + 4 <= data.len() => {
-                    let frame_len = data[i + 1] as usize;
-                    if frame_len >= 2 && frame_len <= 62 && i + 2 + frame_len <= data.len() {
-                        let crc_idx = i + 2 + frame_len - 1;
-                        let expected_crc = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(
-                            &data[i + 2..crc_idx],
-                        );
-                        if data[crc_idx] == expected_crc {
-                            let frame_type = data[i + 2];
-                            let payload = &data[i + 3..crc_idx];
-                            Self::handle_crsf_payload(frame_type, payload, state);
-                            i += 2 + frame_len;
-                            continue;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-    }
-
-    fn handle_mavlink_payload(msg_id: u32, payload: &[u8], state: &Arc<Mutex<TelemetryState>>) {
-        let mut st = state.lock();
-        st.packets_received = st.packets_received.wrapping_add(1);
-        st.last_update = Some(Instant::now());
-
-        match msg_id {
-            1 if payload.len() >= 31 => {
-                let voltage_mv = u16::from_le_bytes([payload[14], payload[15]]);
-                let current_ca = i16::from_le_bytes([payload[16], payload[17]]);
-                let remaining = payload[30] as i8;
-                if voltage_mv != u16::MAX {
-                    st.battery_voltage_v = voltage_mv as f32 / 1000.0;
-                }
-                if current_ca != -1 {
-                    st.battery_current_a = current_ca as f32 / 100.0;
-                }
-                st.battery_remaining_pct = remaining;
-            }
-            30 if payload.len() >= 16 => {
-                st.drone_roll_rad = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                st.drone_pitch_rad = f32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                let yaw_rad = f32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
-                st.drone_heading_deg = yaw_rad.to_degrees().rem_euclid(360.0);
-                let pitch = st.drone_pitch_rad;
-                let roll = st.drone_roll_rad;
-                st.update_attitude_roughness(pitch, roll);
-            }
-            74 if payload.len() >= 20 => {
-                st.groundspeed_ms = f32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-                st.altitude_m = f32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
-                st.climb_ms = f32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
-                let heading = i16::from_le_bytes([payload[16], payload[17]]);
-                st.throttle_pct = u16::from_le_bytes([payload[18], payload[19]]);
-                if (0..=360).contains(&heading) {
-                    st.drone_heading_deg = heading as f32;
-                }
-            }
-            109 if payload.len() >= 9 => {
-                let rssi = payload[4];
-                st.link_quality_pct = rssi.min(100);
-                st.rssi_dbm = (payload[5] as i8).min(-10);
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_crsf_payload(frame_type: u8, payload: &[u8], state: &Arc<Mutex<TelemetryState>>) {
-        let mut st = state.lock();
-        st.packets_received = st.packets_received.wrapping_add(1);
-        st.last_update = Some(Instant::now());
-
-        match frame_type {
-            0x08 if payload.len() >= 8 => {
-                let mv_div_100 = u16::from_be_bytes([payload[0], payload[1]]);
-                let ma_div_100 = u16::from_be_bytes([payload[2], payload[3]]);
-                st.battery_voltage_v = mv_div_100 as f32 / 10.0;
-                st.battery_current_a = ma_div_100 as f32 / 10.0;
-                st.battery_remaining_pct = payload[7] as i8;
-            }
-            0x14 if payload.len() >= 10 => {
-                let uplink_rssi_1 = payload[0] as i8;
-                let uplink_lq = payload[2];
-                st.rssi_dbm = -uplink_rssi_1.abs();
-                st.link_quality_pct = uplink_lq;
-            }
-            0x1E if payload.len() >= 6 => {
-                let pitch_10000 = i16::from_be_bytes([payload[0], payload[1]]);
-                let roll_10000 = i16::from_be_bytes([payload[2], payload[3]]);
-                let yaw_10000 = i16::from_be_bytes([payload[4], payload[5]]);
-                st.drone_pitch_rad = pitch_10000 as f32 / 10000.0;
-                st.drone_roll_rad = roll_10000 as f32 / 10000.0;
-                st.drone_heading_deg = (yaw_10000 as f32 / 10000.0).to_degrees().rem_euclid(360.0);
-                let pitch = st.drone_pitch_rad;
-                let roll = st.drone_roll_rad;
-                st.update_attitude_roughness(pitch, roll);
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Drop for TelemetryReceiver {
-    fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-    }
-}
 
 /// Pages du Menu Minimaliste VR intégré à l'OSD OpenXR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -439,14 +46,52 @@ pub struct VrMenuRenderData {
     pub feedback_msg: Option<(&'static str, bool)>,
 }
 
+/// Options d'affichage avancées pour le moteur OSD (cellules LiPo, stats vidéo, GPS/Mode).
+#[derive(Debug, Clone, Copy)]
+pub struct OsdExtraOptions {
+    pub battery_cells: u8,
+    pub battery_warn_cell_v: f32,
+    pub battery_crit_cell_v: f32,
+    pub show_video_stats: bool,
+    pub show_gps: bool,
+    pub video_fps: f32,
+    pub video_jitter_ms: f32,
+    pub video_dropped: u64,
+}
+
+impl Default for OsdExtraOptions {
+    fn default() -> Self {
+        Self {
+            battery_cells: 0,
+            battery_warn_cell_v: 3.5,
+            battery_crit_cell_v: 3.3,
+            show_video_stats: true,
+            show_gps: true,
+            video_fps: 0.0,
+            video_jitter_ms: 0.0,
+            video_dropped: 0,
+        }
+    }
+}
+
 /// Moteur d'incrustation graphique OSD (HUD vectoriel + police bitmap 5x7 avec contour)
 pub struct OsdOverlay;
 
 impl OsdOverlay {
-    fn draw_heading_ribbon(rgba: &mut [u8], width: u32, height: u32, heading_deg: f32, scale: u32) {
+    fn draw_heading_ribbon(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        heading_deg: f32,
+        y: i32,
+        scale: u32,
+    ) {
         let cx = width as i32 / 2;
-        let y = 14;
-        let norm_hdg = heading_deg.rem_euclid(360.0);
+        let norm_hdg = if heading_deg.is_finite() {
+            heading_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
         let card_label = match norm_hdg.round() as i32 {
             338..=360 | 0..=22 => "N",
             23..=67 => "NE",
@@ -460,7 +105,8 @@ impl OsdOverlay {
         };
         let mut hdg_buf = StackStr::<32>::new();
         let _ = write!(hdg_buf, "{:03}° {}", norm_hdg.round() as i32, card_label);
-        let hx = cx - ((hdg_buf.as_str().len() as i32 * 6 * scale as i32) / 2);
+        let char_count = hdg_buf.as_str().chars().count() as i32;
+        let hx = cx - ((char_count * 6 * scale as i32) / 2);
         Self::draw_text(rgba, width, height, hx, y, hdg_buf.as_str(), scale, [210, 230, 255, 240]);
     }
 
@@ -479,6 +125,7 @@ impl OsdOverlay {
         projection_label: &str,
         dvr_recording: bool,
         dvr_elapsed_secs: u64,
+        extra: &OsdExtraOptions,
     ) {
         let scale = (height / 360).max(2);
 
@@ -491,30 +138,80 @@ impl OsdOverlay {
             Self::draw_text(rgba, width, height, 32, 12, rec_buf.as_str(), scale, [255, 45, 45, 255]);
         }
 
-        // État de la connexion télémétrie (Attente ou Perte de signal)
+        // État de la connexion télémétrie (Attente / Perte) OU Ruban de Cap en haut-centre (sans superposition)
+        let top_center_y = 10;
+        let top_center_bottom = top_center_y + (7 * scale as i32);
         if telem.packets_received == 0 {
             let wait_text = "WAIT TELEM";
-            let wx = (width as i32 / 2) - ((wait_text.len() as i32 * 6 * scale as i32) / 2);
-            Self::draw_text(rgba, width, height, wx, 8, wait_text, scale, [255, 210, 50, 255]);
-        } else if let Some(last) = telem.last_update {
-            if last.elapsed() > Duration::from_millis(2500) {
-                let lost_text = "! TELEM LOST !";
-                let lx = (width as i32 / 2) - ((lost_text.len() as i32 * 6 * scale as i32) / 2);
-                Self::draw_text(rgba, width, height, lx, 8, lost_text, scale, [255, 60, 60, 255]);
-            }
+            let wx = (width as i32 / 2) - ((wait_text.chars().count() as i32 * 6 * scale as i32) / 2);
+            Self::draw_text(
+                rgba,
+                width,
+                height,
+                wx,
+                top_center_y,
+                wait_text,
+                scale,
+                [255, 210, 50, 255],
+            );
+        } else if !telem.is_live() {
+            let lost_text = "! TELEM LOST !";
+            let lx = (width as i32 / 2) - ((lost_text.chars().count() as i32 * 6 * scale as i32) / 2);
+            Self::draw_text(
+                rgba,
+                width,
+                height,
+                lx,
+                top_center_y,
+                lost_text,
+                scale,
+                [255, 60, 60, 255],
+            );
+        } else {
+            Self::draw_heading_ribbon(
+                rgba,
+                width,
+                height,
+                telem.drone_heading_deg,
+                top_center_y,
+                scale,
+            );
         }
 
-        // Ruban de Cap / Boussole en haut
-        Self::draw_heading_ribbon(rgba, width, height, telem.drone_heading_deg, scale);
-
-        let bat_color = if telem.battery_voltage_v > 0.1 && telem.battery_voltage_v < 14.0 {
-            [255, 65, 65, 255]
+        let cell_v_opt = telem.cell_voltage_v(extra.battery_cells);
+        let eff_cells = telem.effective_cells(extra.battery_cells);
+        let bat_color = if let Some(cv) = cell_v_opt {
+            if cv < extra.battery_crit_cell_v {
+                [255, 65, 65, 255]
+            } else if cv < extra.battery_warn_cell_v {
+                [255, 200, 45, 255]
+            } else {
+                [90, 255, 130, 255]
+            }
         } else {
-            [90, 255, 130, 255]
+            [170, 190, 210, 255]
         };
 
-        let mut bat_buf = StackStr::<48>::new();
-        if telem.battery_remaining_pct >= 0 {
+        let mut bat_buf = StackStr::<64>::new();
+        if let Some(cv) = cell_v_opt {
+            if telem.battery_remaining_pct >= 0 {
+                let _ = write!(
+                    bat_buf,
+                    "BAT {:4.1}V ({}S {:3.2}V/C) {:4.1}A {:3}%",
+                    telem.battery_voltage_v,
+                    eff_cells,
+                    cv,
+                    telem.battery_current_a,
+                    telem.battery_remaining_pct
+                );
+            } else {
+                let _ = write!(
+                    bat_buf,
+                    "BAT {:4.1}V ({}S {:3.2}V/C) {:4.1}A",
+                    telem.battery_voltage_v, eff_cells, cv, telem.battery_current_a
+                );
+            }
+        } else if telem.battery_remaining_pct >= 0 {
             let _ = write!(
                 bat_buf,
                 "BAT {:4.1}V  {:4.1}A  {:3}%",
@@ -529,17 +226,75 @@ impl OsdOverlay {
         }
         Self::draw_text(rgba, width, height, 32, 28, bat_buf.as_str(), scale, bat_color);
 
-        let lq_color = if telem.link_quality_pct < 70 {
+        // Ligne GPS / Mode de vol CRSF + Flèche Home & distance (si activée et disponible)
+        if extra.show_gps && (!telem.flight_mode.is_empty() || telem.gps_sats > 0) {
+            let mut gps_buf = StackStr::<64>::new();
+            if !telem.flight_mode.is_empty() && telem.gps_sats > 0 {
+                let _ = write!(gps_buf, "MODE {}  SAT {}", telem.flight_mode, telem.gps_sats);
+            } else if !telem.flight_mode.is_empty() {
+                let _ = write!(gps_buf, "MODE {}", telem.flight_mode);
+            } else {
+                let _ = write!(gps_buf, "GPS SAT {}", telem.gps_sats);
+            }
+            let gps_y = 28 + (9 * scale as i32);
+            Self::draw_text(rgba, width, height, 32, gps_y, gps_buf.as_str(), scale, [190, 225, 255, 245]);
+
+            if let Some((dist_m, rel_deg)) = telem.home_vector() {
+                let home_y = gps_y + (9 * scale as i32);
+                let arrow_cx = 32 + 6 * scale as i32;
+                let arrow_cy = home_y + 4 * scale as i32;
+                Self::draw_home_arrow(rgba, width, height, arrow_cx, arrow_cy, rel_deg, scale);
+                let mut home_buf = StackStr::<32>::new();
+                if dist_m >= 1000.0 {
+                    let _ = write!(home_buf, "HOME {:4.2}KM", dist_m / 1000.0);
+                } else {
+                    let _ = write!(home_buf, "HOME {:4.0}M", dist_m);
+                }
+                Self::draw_text(
+                    rgba,
+                    width,
+                    height,
+                    arrow_cx + 10 * scale as i32,
+                    home_y,
+                    home_buf.as_str(),
+                    scale,
+                    [120, 255, 190, 250],
+                );
+            }
+        }
+
+        let lq_color = if !telem.is_live() || telem.link_quality_pct < 50 {
+            [255, 65, 65, 255]
+        } else if telem.link_quality_pct < 70 {
             [255, 180, 40, 255]
         } else {
             [100, 225, 255, 255]
         };
         let mut link_buf = StackStr::<48>::new();
         let _ = write!(link_buf, "LQ {:3}%  RSSI {:3}DBM", telem.link_quality_pct, telem.rssi_dbm);
-        let right_x = width.saturating_sub((link_buf.as_str().len() as u32) * 6 * scale + 32) as i32;
+        let right_x = width.saturating_sub((link_buf.as_str().chars().count() as u32) * 6 * scale + 32) as i32;
         Self::draw_text(rgba, width, height, right_x, 28, link_buf.as_str(), scale, lq_color);
 
-        Self::draw_gimbal_radar(
+        // Ligne compacte de métriques lien vidéo (FPS / Jitter / Drops)
+        if extra.show_video_stats && extra.video_fps > 0.5 {
+            let mut vid_buf = StackStr::<48>::new();
+            let _ = write!(
+                vid_buf,
+                "VID {:2.0}FPS  JIT {:3.1}MS  DRP {}",
+                extra.video_fps, extra.video_jitter_ms, extra.video_dropped
+            );
+            let vx = width.saturating_sub((vid_buf.as_str().chars().count() as u32) * 6 * scale + 32) as i32;
+            let vy = 28 + (9 * scale as i32);
+            let vid_col = if extra.video_jitter_ms > 8.0 {
+                [255, 190, 60, 245]
+            } else {
+                [150, 220, 200, 240]
+            };
+            Self::draw_text(rgba, width, height, vx, vy, vid_buf.as_str(), scale, vid_col);
+        }
+
+        let radar_top = top_center_bottom + 6;
+        let radar_bottom = Self::draw_gimbal_radar(
             rgba,
             width,
             height,
@@ -547,6 +302,7 @@ impl OsdOverlay {
             head_tilt_deg,
             max_pan_deg,
             max_tilt_deg,
+            radar_top,
             scale,
         );
         let mut ht_buf = StackStr::<64>::new();
@@ -555,13 +311,13 @@ impl OsdOverlay {
             "HT PAN {:+4.0}  TILT {:+4.0}  ROLL {:+4.0}",
             head_pan_deg, head_tilt_deg, head_roll_deg
         );
-        let ht_x = (width as i32 / 2) - ((ht_buf.as_str().len() as i32 * 6 * scale as i32) / 2);
+        let ht_x = (width as i32 / 2) - ((ht_buf.as_str().chars().count() as i32 * 6 * scale as i32) / 2);
         Self::draw_text(
             rgba,
             width,
             height,
             ht_x,
-            28 + 46 * scale as i32 / 2,
+            radar_bottom + 6,
             ht_buf.as_str(),
             scale,
             [230, 240, 255, 255],
@@ -960,6 +716,7 @@ impl OsdOverlay {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn darken_rect(
         rgba: &mut [u8],
         width: u32,
@@ -978,16 +735,25 @@ impl OsdOverlay {
             let row_start = (row * width + x0) as usize * 4;
             let row_end = (row * width + x1) as usize * 4;
             if row_end <= rgba.len() {
-                for px in rgba[row_start..row_end].chunks_exact_mut(4) {
-                    px[0] = (px[0] >> 2).saturating_add(tint[0]);
-                    px[1] = (px[1] >> 2).saturating_add(tint[1]);
-                    px[2] = (px[2] >> 2).saturating_add(tint[2]);
-                    px[3] = 255;
+                for px in rgba[row_start..row_end].as_chunks_mut::<4>().0 {
+                    if px[3] == 0 {
+                        // Sur couche OpenXR transparente dédiée : fond verre fumé semi-transparent
+                        px[0] = tint[0];
+                        px[1] = tint[1];
+                        px[2] = tint[2];
+                        px[3] = 215;
+                    } else {
+                        px[0] = (px[0] >> 2).saturating_add(tint[0]);
+                        px[1] = (px[1] >> 2).saturating_add(tint[1]);
+                        px[2] = (px[2] >> 2).saturating_add(tint[2]);
+                        px[3] = 255;
+                    }
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rect(
         rgba: &mut [u8],
         width: u32,
@@ -1006,7 +772,7 @@ impl OsdOverlay {
             let row_start = (row * width + x0) as usize * 4;
             let row_end = (row * width + x1) as usize * 4;
             if row_end <= rgba.len() {
-                for px in rgba[row_start..row_end].chunks_exact_mut(4) {
+                for px in rgba[row_start..row_end].as_chunks_mut::<4>().0 {
                     px.copy_from_slice(&color);
                 }
             }
@@ -1073,6 +839,39 @@ impl OsdOverlay {
         Self::draw_text(rgba, width, height, pedal_x, gear_y, pedal_buf.as_str(), scale, [230, 235, 245, 255]);
     }
 
+    /// Dessine une flèche vectorielle directionnelle vers le point Home (0° = haut, +90° = droite).
+    fn draw_home_arrow(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        cx: i32,
+        cy: i32,
+        rel_deg: f32,
+        scale: u32,
+    ) {
+        let r = (5 * scale as i32) as f32;
+        let rad = rel_deg.to_radians();
+        let sin_a = rad.sin();
+        let cos_a = rad.cos();
+        // Pointe de flèche (0° = vers le haut -> dx=sin, dy=-cos)
+        let tip_x = cx + (sin_a * r).round() as i32;
+        let tip_y = cy - (cos_a * r).round() as i32;
+        let tail_x = cx - (sin_a * r * 0.8).round() as i32;
+        let tail_y = cy + (cos_a * r * 0.8).round() as i32;
+        // Deux ailettes à ±140°
+        let wing_l = (rel_deg - 140.0).to_radians();
+        let wing_r = (rel_deg + 140.0).to_radians();
+        let lx = cx + (wing_l.sin() * r * 0.75).round() as i32;
+        let ly = cy - (wing_l.cos() * r * 0.75).round() as i32;
+        let rx = cx + (wing_r.sin() * r * 0.75).round() as i32;
+        let ry = cy - (wing_r.cos() * r * 0.75).round() as i32;
+
+        let col = [100, 255, 180, 255];
+        Self::draw_line(rgba, width, height, tail_x, tail_y, tip_x, tip_y, col);
+        Self::draw_line(rgba, width, height, tip_x, tip_y, lx, ly, col);
+        Self::draw_line(rgba, width, height, tip_x, tip_y, rx, ry, col);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_gimbal_radar(
         rgba: &mut [u8],
@@ -1082,12 +881,13 @@ impl OsdOverlay {
         tilt_deg: f32,
         max_pan: f32,
         max_tilt: f32,
+        top_y: i32,
         scale: u32,
-    ) {
+    ) -> i32 {
         let box_w = (44 * scale) as i32;
         let box_h = (24 * scale) as i32;
         let cx = width as i32 / 2;
-        let cy = 22 + box_h / 2;
+        let cy = top_y + box_h / 2;
 
         Self::draw_rect_outline(
             rgba,
@@ -1134,6 +934,7 @@ impl OsdOverlay {
                 }
             }
         }
+        top_y + box_h
     }
 
     fn draw_artificial_horizon(
@@ -1143,9 +944,14 @@ impl OsdOverlay {
         roll_rad: f32,
         pitch_rad: f32,
     ) {
+        if !roll_rad.is_finite() || !pitch_rad.is_finite() {
+            return;
+        }
         let cx = width as i32 / 2;
         let cy = height as i32 / 2;
-        let pitch_offset = (pitch_rad.to_degrees() * (height as f32 / 70.0)) as i32;
+        let max_offset = height as i32;
+        let pitch_offset = ((pitch_rad.to_degrees() * (height as f32 / 70.0)) as i32)
+            .clamp(-max_offset, max_offset);
 
         let cos_r = (-roll_rad).cos();
         let sin_r = (-roll_rad).sin();
@@ -1162,6 +968,7 @@ impl OsdOverlay {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_rect_outline(
         rgba: &mut [u8],
         width: u32,
@@ -1178,6 +985,7 @@ impl OsdOverlay {
         Self::draw_line(rgba, width, height, x + w, y, x + w, y + h, color);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_line(
         rgba: &mut [u8],
         width: u32,
@@ -1188,25 +996,33 @@ impl OsdOverlay {
         y1: i32,
         color: [u8; 4],
     ) {
-        let dx = (x1 - x0).abs();
+        let w = width as i32;
+        let h = height as i32;
+        // Rejet rapide hors-cadre (évite toute boucle longue sur coordonnées extrêmes)
+        if (x0 < 0 && x1 < 0) || (x0 >= w && x1 >= w) || (y0 < 0 && y1 < 0) || (y0 >= h && y1 >= h)
+        {
+            return;
+        }
+        let dx = x1.saturating_sub(x0).saturating_abs();
         let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
+        let dy = -y1.saturating_sub(y0).saturating_abs();
         let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
+        let mut err = dx.saturating_add(dy);
+        let max_steps = (w + h).saturating_mul(2).max(16) as u32;
 
-        loop {
+        for _ in 0..max_steps {
             Self::put_pixel(rgba, width, height, x0, y0, color);
             if x0 == x1 && y0 == y1 {
                 break;
             }
-            let e2 = 2 * err;
+            let e2 = err.saturating_mul(2);
             if e2 >= dy {
-                err += dy;
-                x0 += sx;
+                err = err.saturating_add(dy);
+                x0 = x0.saturating_add(sx);
             }
             if e2 <= dx {
-                err += dx;
-                y0 += sy;
+                err = err.saturating_add(dx);
+                y0 = y0.saturating_add(sy);
             }
         }
     }
@@ -1326,113 +1142,3 @@ impl OsdOverlay {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_stack_str_utf8_boundary_truncation() {
-        let mut s = StackStr::<3>::new();
-        let _ = write!(s, "12°");
-        assert_eq!(s.as_str(), "12");
-
-        let mut s4 = StackStr::<4>::new();
-        let _ = write!(s4, "12°");
-        assert_eq!(s4.as_str(), "12°");
-    }
-
-    #[test]
-    fn test_render_vr_menu_bounds_and_output() {
-        let mut rgba = vec![100u8; 1280 * 720 * 4];
-        let mut menu = VrMenuRenderData {
-            page: VrMenuPage::Main,
-            selected_idx: 0,
-            control_source: ControlSource::SteamController,
-            head_tracking_on: true,
-            telemetry_osd_on: true,
-            projection_label: "DOME 140",
-            screen_distance_m: 1.6,
-            lens_k1: -0.14,
-            camera_fov_deg: 140.0,
-            dvr_recording: false,
-            gear_3_max: 1220,
-            vibration_pct: 100,
-            wifi_channel: 161,
-            quit_confirm_pending: false,
-            feedback_msg: Some(("TARE HT OK", false)),
-        };
-        OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
-        let center_idx = ((720 / 2) * 1280 + (1280 / 2)) * 4;
-        assert_ne!(&rgba[center_idx..center_idx + 3], &[100, 100, 100]);
-
-        menu.page = VrMenuPage::Advanced;
-        menu.selected_idx = 6;
-        OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
-        OsdOverlay::render_vr_standby_bar(
-            &mut rgba,
-            1280,
-            720,
-            false,
-            ControlSource::G29,
-            false,
-        );
-    }
-
-    #[test]
-    fn test_parse_datagram_crsf_crc_validation() {
-        let state = Arc::new(Mutex::new(TelemetryState::default()));
-
-        // Trame CRSF Battery Sensor (0x08) : 16.8V (168 = 0x00A8), 12.5A (125 = 0x007D), remaining = 75%
-        let mut frame = [0u8; 12];
-        frame[0] = 0xC8;
-        frame[1] = 10; // type(1) + payload(8) + crc(1)
-        frame[2] = 0x08;
-        frame[3..5].copy_from_slice(&168u16.to_be_bytes());
-        frame[5..7].copy_from_slice(&125u16.to_be_bytes());
-        frame[10] = 75;
-        frame[11] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&frame[2..11]);
-
-        // Trame au CRC corrompu : doit être ignorée
-        let mut bad_frame = frame;
-        bad_frame[11] ^= 0xFF;
-        TelemetryReceiver::parse_datagram(&bad_frame, &state);
-        assert_eq!(state.lock().packets_received, 0);
-
-        // Trame valide : doit être acceptée et décodée
-        TelemetryReceiver::parse_datagram(&frame, &state);
-        let st = state.lock();
-        assert_eq!(st.packets_received, 1);
-        assert!((st.battery_voltage_v - 16.8).abs() < 0.01);
-        assert!((st.battery_current_a - 12.5).abs() < 0.01);
-        assert_eq!(st.battery_remaining_pct, 75);
-    }
-
-    #[test]
-    fn test_crsf_attitude_terrain_roughness() {
-        let state = Arc::new(Mutex::new(TelemetryState::default()));
-
-        let make_att_frame = |pitch_10000: i16, roll_10000: i16| -> [u8; 10] {
-            let mut f = [0u8; 10];
-            f[0] = 0xEA;
-            f[1] = 8; // type(1) + payload(6) + crc(1)
-            f[2] = 0x1E;
-            f[3..5].copy_from_slice(&pitch_10000.to_be_bytes());
-            f[5..7].copy_from_slice(&roll_10000.to_be_bytes());
-            f[7..9].copy_from_slice(&0i16.to_be_bytes());
-            f[9] = crate::nomad_elrs::NomadHeadTracker::crc8_dvb_s2(&f[2..9]);
-            f
-        };
-
-        // Première trame : initialise la référence -> rugosité 0
-        TelemetryReceiver::parse_datagram(&make_att_frame(0, 0), &state);
-        assert_eq!(state.lock().effective_terrain_roughness(), 0);
-
-        // Micro-bruit sous le seuil de 60 (0.006 rad) -> filtré à 0
-        TelemetryReceiver::parse_datagram(&make_att_frame(20, 20), &state);
-        assert_eq!(state.lock().effective_terrain_roughness(), 0);
-
-        // Grosse secousse (> 450 -> saturation à 255)
-        TelemetryReceiver::parse_datagram(&make_att_frame(300, 300), &state);
-        assert_eq!(state.lock().effective_terrain_roughness(), 255);
-    }
-}

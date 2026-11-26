@@ -21,18 +21,26 @@ if [ -f /boot/dtbo/rk3568-uart9-m1.dtbo.disabled ] && [ ! -f /boot/dtbo/rk3568-u
 fi
 if [ -f /boot/dtbo/rk3568-uart9-m1.dtbo ] && [ -f /boot/extlinux/extlinux.conf ]; then
   if ! grep -q "rk3568-uart9-m1.dtbo" /boot/extlinux/extlinux.conf; then
-    sed -i 's|fdtoverlays \(.*\)|fdtoverlays \1 /boot/dtbo/rk3568-uart9-m1.dtbo|' /boot/extlinux/extlinux.conf
-    echo "[*] Overlay rk3568-uart9-m1.dtbo ajouté dans extlinux.conf (un reboot activera /dev/ttyS9)"
+    cp /boot/extlinux/extlinux.conf /boot/extlinux/extlinux.conf.bak
+    if grep -q "fdtoverlays" /boot/extlinux/extlinux.conf; then
+      sed -i 's|fdtoverlays \(.*\)|fdtoverlays \1 /boot/dtbo/rk3568-uart9-m1.dtbo|' /boot/extlinux/extlinux.conf
+      echo "[*] Overlay rk3568-uart9-m1.dtbo ajouté dans extlinux.conf (sauvegarde .bak créée, reboot requis)"
+    else
+      echo "[!] Aucune directive fdtoverlays trouvée dans /boot/extlinux/extlinux.conf — ajoutez rk3568-uart9-m1.dtbo manuellement."
+    fi
   fi
 fi
 
 cat << 'UNIT' > /etc/systemd/system/steamframe-g29-relay.service
 [Unit]
 Description=SteamFrame FPV Unified G29/CRSF <-> USB0 UDP Relay
-After=network.target
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+Environment=G29_SERIAL_DEV=/dev/ttyS9
 ExecStart=/usr/bin/python3 /usr/local/bin/radxa_g29_relay.py
 Restart=always
 RestartSec=1

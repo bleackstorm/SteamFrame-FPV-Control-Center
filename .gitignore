@@ -6,3 +6,5 @@ steamframe_fpv.log
 dist/
 recordings/
 .DS_Store
+__pycache__/
+*.pyc
