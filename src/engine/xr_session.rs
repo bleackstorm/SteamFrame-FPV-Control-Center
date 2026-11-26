@@ -1,0 +1,1135 @@
+use crate::dome_projection::{DomeWarpLut, ProjectionMode};
+use crate::dvr::DvrMode;
+use crate::engine::{
+    compose_osd_and_publish, handle_dvr_lifecycle, sync_head_tracker, sync_telemetry_receiver,
+    EngineControlHandle, EngineWorkerRefs, SubsystemStatus,
+};
+use crate::nomad_elrs::HeadPoseSample;
+use crate::telemetry_osd::{OsdExtraOptions, OsdOverlay};
+use crate::video_usb::{nv12_to_rgba_or_bgra, DmaBufFrame, PixelFormat, UsbVideoReceiver};
+use crate::vulkan_warp::GpuImageEnhanceParams;
+use crate::vulkan_xr::VulkanXrContext;
+use anyhow::{Context, Result};
+use glam::{EulerRot, Quat};
+use openxr as xr;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Gestionnaire d'entrées OpenXR natives (contrôleurs VR Steam Frame / Touch / Index)
+/// permettant d'ouvrir et naviguer dans le Menu Minimaliste VR sans volant ni manette externe.
+pub struct XrVrMenuInputs {
+    action_set: xr::ActionSet,
+    menu_toggle: xr::Action<bool>,
+    menu_select: xr::Action<bool>,
+    menu_back: xr::Action<bool>,
+    menu_nav: xr::Action<xr::Vector2f>,
+    last_nav_step: Option<Instant>,
+}
+
+impl XrVrMenuInputs {
+    pub fn create_and_attach(
+        instance: &xr::Instance,
+        session: &xr::Session<xr::Vulkan>,
+    ) -> Option<Self> {
+        let action_set = instance
+            .create_action_set("vr_menu", "SteamFrame VR Menu", 0)
+            .ok()?;
+        let menu_toggle = action_set
+            .create_action::<bool>("menu_toggle", "Ouvrir/Fermer Menu VR", &[])
+            .ok()?;
+        let menu_select = action_set
+            .create_action::<bool>("menu_select", "Valider Menu VR", &[])
+            .ok()?;
+        let menu_back = action_set
+            .create_action::<bool>("menu_back", "Retour Menu VR", &[])
+            .ok()?;
+        let menu_nav = action_set
+            .create_action::<xr::Vector2f>("menu_nav", "Navigation Menu VR", &[])
+            .ok()?;
+
+        if let Ok(profile) = instance.string_to_path("/interaction_profiles/oculus/touch_controller")
+        {
+            if let (Ok(p_menu), Ok(p_y), Ok(p_a), Ok(p_b), Ok(p_lstick), Ok(p_rstick)) = (
+                instance.string_to_path("/user/hand/left/input/menu/click"),
+                instance.string_to_path("/user/hand/left/input/y/click"),
+                instance.string_to_path("/user/hand/right/input/a/click"),
+                instance.string_to_path("/user/hand/right/input/b/click"),
+                instance.string_to_path("/user/hand/left/input/thumbstick"),
+                instance.string_to_path("/user/hand/right/input/thumbstick"),
+            ) {
+                let _ = instance.suggest_interaction_profile_bindings(
+                    profile,
+                    &[
+                        xr::Binding::new(&menu_toggle, p_menu),
+                        xr::Binding::new(&menu_toggle, p_y),
+                        xr::Binding::new(&menu_select, p_a),
+                        xr::Binding::new(&menu_back, p_b),
+                        xr::Binding::new(&menu_nav, p_lstick),
+                        xr::Binding::new(&menu_nav, p_rstick),
+                    ],
+                );
+            }
+        }
+        if let Ok(profile) = instance.string_to_path("/interaction_profiles/valve/index_controller")
+        {
+            if let (Ok(p_lb), Ok(p_ra), Ok(p_rb), Ok(p_lstick), Ok(p_rstick)) = (
+                instance.string_to_path("/user/hand/left/input/b/click"),
+                instance.string_to_path("/user/hand/right/input/a/click"),
+                instance.string_to_path("/user/hand/right/input/b/click"),
+                instance.string_to_path("/user/hand/left/input/thumbstick"),
+                instance.string_to_path("/user/hand/right/input/thumbstick"),
+            ) {
+                let _ = instance.suggest_interaction_profile_bindings(
+                    profile,
+                    &[
+                        xr::Binding::new(&menu_toggle, p_lb),
+                        xr::Binding::new(&menu_select, p_ra),
+                        xr::Binding::new(&menu_back, p_rb),
+                        xr::Binding::new(&menu_nav, p_lstick),
+                        xr::Binding::new(&menu_nav, p_rstick),
+                    ],
+                );
+            }
+        }
+        if let Ok(profile) = instance.string_to_path("/interaction_profiles/khr/simple_controller") {
+            if let (Ok(p_menu), Ok(p_sel), Ok(p_back)) = (
+                instance.string_to_path("/user/hand/left/input/menu/click"),
+                instance.string_to_path("/user/hand/right/input/select/click"),
+                instance.string_to_path("/user/hand/left/input/select/click"),
+            ) {
+                let _ = instance.suggest_interaction_profile_bindings(
+                    profile,
+                    &[
+                        xr::Binding::new(&menu_toggle, p_menu),
+                        xr::Binding::new(&menu_select, p_sel),
+                        xr::Binding::new(&menu_back, p_back),
+                    ],
+                );
+            }
+        }
+
+        if let Err(e) = session.attach_action_sets(&[&action_set]) {
+            log::warn!(
+                "[OpenXR] Impossible d'attacher les actions contrôleurs VR : {}",
+                e
+            );
+            return None;
+        }
+        log::info!("[OpenXR] Contrôleurs VR natifs activés pour le Menu Minimaliste VR.");
+        Some(Self {
+            action_set,
+            menu_toggle,
+            menu_select,
+            menu_back,
+            menu_nav,
+            last_nav_step: None,
+        })
+    }
+
+    pub fn poll(&mut self, session: &xr::Session<xr::Vulkan>, control: &EngineControlHandle) {
+        if session
+            .sync_actions(&[xr::ActiveActionSet::new(&self.action_set)])
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(st) = self.menu_toggle.state(session, xr::Path::NULL) {
+            if st.is_active && st.changed_since_last_sync && st.current_state {
+                control.toggle_vr_menu();
+                return;
+            }
+        }
+        if !control.is_vr_menu_open() {
+            return;
+        }
+        if let Ok(st) = self.menu_back.state(session, xr::Path::NULL) {
+            if st.is_active && st.changed_since_last_sync && st.current_state {
+                control.vr_menu_back();
+                return;
+            }
+        }
+        if let Ok(st) = self.menu_select.state(session, xr::Path::NULL) {
+            if st.is_active && st.changed_since_last_sync && st.current_state {
+                control.vr_menu_activate();
+                return;
+            }
+        }
+        if let Ok(st) = self.menu_nav.state(session, xr::Path::NULL) {
+            if st.is_active
+                && self
+                    .last_nav_step
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
+            {
+                let x = st.current_state.x;
+                let y = st.current_state.y;
+                if y > 0.55 {
+                    control.vr_menu_move(-1);
+                    self.last_nav_step = Some(Instant::now());
+                } else if y < -0.55 {
+                    control.vr_menu_move(1);
+                    self.last_nav_step = Some(Instant::now());
+                } else if x < -0.55 {
+                    control.vr_menu_adjust(-1);
+                    self.last_nav_step = Some(Instant::now());
+                } else if x > 0.55 {
+                    control.vr_menu_adjust(1);
+                    self.last_nav_step = Some(Instant::now());
+                }
+            }
+        }
+    }
+}
+
+pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
+    let entry = unsafe {
+        xr::Entry::load().context(
+            "libopenxr_loader.so introuvable sur ce système (normal sur PC sans SteamVR)",
+        )?
+    };
+    let available_extensions = entry
+        .enumerate_extensions()
+        .context("Impossible d'énumérer les extensions OpenXR")?;
+
+    let mut enabled_extensions = xr::ExtensionSet::default();
+    let use_vulkan = !ctx.cfg.headless && available_extensions.khr_vulkan_enable2;
+
+    if use_vulkan {
+        enabled_extensions.khr_vulkan_enable2 = true;
+        if available_extensions.khr_composition_layer_equirect2 {
+            enabled_extensions.khr_composition_layer_equirect2 = true;
+        }
+        if available_extensions.khr_composition_layer_cylinder {
+            enabled_extensions.khr_composition_layer_cylinder = true;
+        }
+    } else if available_extensions.mnd_headless {
+        enabled_extensions.mnd_headless = true;
+    } else {
+        anyhow::bail!("Runtime OpenXR sans support Vulkan ni Headless");
+    }
+
+    let instance = entry
+        .create_instance(
+            &xr::ApplicationInfo {
+                application_name: "SteamFrameFPV",
+                application_version: 1,
+                engine_name: "SteamFrameNative",
+                engine_version: 1,
+                api_version: xr::Version::new(1, 0, 0),
+            },
+            &enabled_extensions,
+            &[],
+        )
+        .context("Échec xrCreateInstance (SteamVR ou Monado n'est pas lancé)")?;
+
+    let system = instance
+        .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
+        .context("Aucun casque VR détecté par le runtime OpenXR")?;
+
+    let props = instance.system_properties(system)?;
+    log::info!(
+        "[OpenXR] Casque connecté : {} (Vendor ID: {})",
+        props.system_name,
+        props.vendor_id
+    );
+
+    if !use_vulkan {
+        anyhow::bail!("Mode Headless sélectionné");
+    }
+
+    let mut vk_xr =
+        VulkanXrContext::new(&instance, system, ctx.cfg.video_width, ctx.cfg.video_height)?;
+    let use_gpu_warp = vk_xr.has_gpu_warp();
+    let use_osd_layer = vk_xr.has_osd_layer();
+
+    let requested_proj = ProjectionMode::from_str(&ctx.cfg.projection_mode);
+    let initial_proj = resolve_projection(requested_proj, &enabled_extensions);
+
+    ctx.shared.monitor.lock().openxr_status = SubsystemStatus::Running(format!(
+        "{} ({}, GPU Warp: {}, Couche OSD: {})",
+        props.system_name,
+        initial_proj.label(),
+        if use_gpu_warp { "ON" } else { "CPU" },
+        if use_osd_layer { "Quad" } else { "CPU" }
+    ));
+
+    let frame_bytes = (ctx.cfg.video_width * ctx.cfg.video_height * 4) as usize;
+    let mut dome_lut = DomeWarpLut::new(
+        ctx.cfg.video_width,
+        ctx.cfg.video_height,
+        ctx.cfg.camera_fov_deg,
+        if use_gpu_warp { 0.0 } else { ctx.cfg.lens_k1 },
+        if use_gpu_warp { 0.0 } else { ctx.cfg.lens_k2 },
+    );
+    let mut raw_frame_buf: Vec<u8> = Vec::with_capacity(frame_bytes);
+    let mut raw_frame_format = PixelFormat::Rgba;
+    let mut cpu_rgba_buf: Vec<u8> = vec![0u8; frame_bytes];
+    let mut warped_rgba: Vec<u8> = vec![0u8; frame_bytes];
+    let mut composited_rgba: Vec<u8> = vec![0u8; frame_bytes];
+    let mut osd_layer_rgba: Vec<u8> = vec![0u8; frame_bytes];
+    let mut last_preview_push: Option<Instant> = None;
+    let mut last_osd_upload: Option<Instant> = None;
+    let mut last_uploaded_opt: (f32, f32, f32, GpuImageEnhanceParams) = (
+        f32::NAN,
+        f32::NAN,
+        f32::NAN,
+        GpuImageEnhanceParams::default(),
+    );
+    let mut dmabuf_rejected = false;
+
+    let session = vk_xr
+        .session
+        .as_ref()
+        .context("Session OpenXR non initialisée")?;
+    let mut xr_inputs = XrVrMenuInputs::create_and_attach(&instance, session);
+    let local_space =
+        session.create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
+    let view_space =
+        session.create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)?;
+
+    let aspect = ctx.cfg.video_width as f32 / ctx.cfg.video_height as f32;
+
+    let mut event_storage = xr::EventDataBuffer::new();
+    let mut session_running = false;
+    let mut exiting = false;
+    let mut exit_deadline: Option<Instant> = None;
+    let mut first_pose = true;
+    let mut standby_tick: u32 = 0;
+    let mut last_standby_draw: Option<Instant> = None;
+    let mut fps_counter: u32 = 0;
+    let mut fps_timer = Instant::now();
+    let mut last_frame_id: u64 = 0;
+    let mut last_proj_label = initial_proj.label();
+
+    let loop_res: Result<()> = (|| {
+        'xr_loop: while (!ctx.shared.stop_flag.load(Ordering::Relaxed)
+            && !ctx.control.is_exit_requested())
+            || session_running
+        {
+            let cur_opt = ctx.shared.optical_params.lock().clone();
+            let active_proj = resolve_projection(cur_opt.projection_mode, &enabled_extensions);
+            if active_proj.label() != last_proj_label {
+                last_proj_label = active_proj.label();
+                ctx.shared.monitor.lock().openxr_status = SubsystemStatus::Running(format!(
+                    "{} ({}, GPU Warp: {})",
+                    props.system_name,
+                    last_proj_label,
+                    if use_gpu_warp { "ON" } else { "CPU" }
+                ));
+            }
+
+            if !use_gpu_warp
+                && !dome_lut.matches_params(
+                    ctx.cfg.video_width,
+                    ctx.cfg.video_height,
+                    cur_opt.camera_fov_deg,
+                    cur_opt.lens_k1,
+                    cur_opt.lens_k2,
+                )
+            {
+                dome_lut = DomeWarpLut::new(
+                    ctx.cfg.video_width,
+                    ctx.cfg.video_height,
+                    cur_opt.camera_fov_deg,
+                    cur_opt.lens_k1,
+                    cur_opt.lens_k2,
+                );
+            }
+
+            handle_dvr_lifecycle(ctx);
+
+            let telem_on = ctx.shared.telemetry_enabled_flag.load(Ordering::Relaxed);
+            sync_telemetry_receiver(
+                ctx.cfg,
+                telem_on,
+                ctx.telem_rx_opt,
+                ctx.shared_telem_state,
+                &ctx.shared.monitor,
+            );
+
+            let ht_on = ctx.shared.head_tracking_enabled_flag.load(Ordering::Relaxed);
+            let had_ht = ctx.head_tracker_opt.inner.is_some();
+            sync_head_tracker(ctx.cfg, ht_on, ctx.head_tracker_opt, &ctx.shared.monitor);
+            if !had_ht && ctx.head_tracker_opt.inner.is_some() {
+                first_pose = true;
+            }
+
+            if (ctx.shared.stop_flag.load(Ordering::Relaxed) || ctx.control.is_exit_requested())
+                && !exiting
+            {
+                exiting = true;
+                exit_deadline = Some(Instant::now() + Duration::from_millis(1500));
+                log::info!("[OpenXR] Arrêt demandé, notification du runtime (request_exit)...");
+                if let Some(ref s) = vk_xr.session {
+                    match s.request_exit() {
+                        Ok(()) => {}
+                        Err(xr::sys::Result::ERROR_SESSION_NOT_RUNNING) => {
+                            session_running = false;
+                            break 'xr_loop;
+                        }
+                        Err(e) => {
+                            log::warn!("[OpenXR] Erreur lors de request_exit : {}", e);
+                            break 'xr_loop;
+                        }
+                    }
+                } else {
+                    break 'xr_loop;
+                }
+            }
+
+            if exiting {
+                if let Some(deadline) = exit_deadline {
+                    if Instant::now() > deadline {
+                        log::warn!(
+                            "[OpenXR] Timeout attente transition STOPPING, fin de session forcée."
+                        );
+                        if session_running {
+                            if let Some(ref s) = vk_xr.session {
+                                let _ = s.end();
+                            }
+                            session_running = false;
+                        }
+                        break 'xr_loop;
+                    }
+                }
+            }
+
+            while let Some(event) = instance.poll_event(&mut event_storage)? {
+                use xr::Event::*;
+                match event {
+                    SessionStateChanged(e) => {
+                        log::info!("[OpenXR] Changement d'état session : {:?}", e.state());
+                        match e.state() {
+                            xr::SessionState::READY => {
+                                if !exiting {
+                                    if let Some(ref s) = vk_xr.session {
+                                        s.begin(xr::ViewConfigurationType::PRIMARY_STEREO)?;
+                                        session_running = true;
+                                    }
+                                }
+                            }
+                            xr::SessionState::STOPPING => {
+                                log::info!("[OpenXR] État STOPPING reçu, appel de session.end()...");
+                                if let Some(ref s) = vk_xr.session {
+                                    let _ = s.end();
+                                }
+                                session_running = false;
+                                if exiting {
+                                    break 'xr_loop;
+                                }
+                            }
+                            xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
+                                session_running = false;
+                                break 'xr_loop;
+                            }
+                            _ => {}
+                        }
+                    }
+                    ReferenceSpaceChangePending(_) => {
+                        first_pose = true;
+                    }
+                    InstanceLossPending(_) => {
+                        session_running = false;
+                        break 'xr_loop;
+                    }
+                    _ => {}
+                }
+            }
+
+            if !session_running {
+                if exiting {
+                    break 'xr_loop;
+                }
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+
+            if exiting {
+                let xr_frame_state = vk_xr
+                    .frame_wait
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("FrameWaiter absent"))?
+                    .wait()?;
+                let frame_stream = vk_xr
+                    .frame_stream
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
+                frame_stream.begin()?;
+                frame_stream.end(
+                    xr_frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[],
+                )?;
+                continue;
+            }
+
+            if let (Some(ref mut inputs), Some(s)) =
+                (xr_inputs.as_mut(), vk_xr.session.as_ref())
+            {
+                inputs.poll(s, ctx.control);
+            }
+
+            let xr_frame_state = vk_xr
+                .frame_wait
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("FrameWaiter absent"))?
+                .wait()?;
+            let frame_stream = vk_xr
+                .frame_stream
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
+            frame_stream.begin()?;
+
+            let location =
+                match view_space.locate(&local_space, xr_frame_state.predicted_display_time) {
+                    Ok(loc) => loc,
+                    Err(e) => {
+                        let _ = frame_stream.end(
+                            xr_frame_state.predicted_display_time,
+                            xr::EnvironmentBlendMode::OPAQUE,
+                            &[],
+                        );
+                        return Err(e.into());
+                    }
+                };
+            let mut current_pose = HeadPoseSample::default();
+
+            if location
+                .location_flags
+                .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+            {
+                let q = location.pose.orientation;
+                let quat = Quat::from_xyzw(q.x, q.y, q.z, q.w);
+
+                if let Some(ref mut ht) = ctx.head_tracker_opt.inner {
+                    if first_pose || ctx.shared.recenter_flag.swap(false, Ordering::Relaxed) {
+                        ht.recenter(quat);
+                        first_pose = false;
+                    }
+                    let (trim_pan, trim_tilt) = *ctx.shared.head_trim_deg.lock();
+                    let trim_q = Quat::from_euler(
+                        EulerRot::YXZ,
+                        (-trim_pan).to_radians(),
+                        trim_tilt.to_radians(),
+                        0.0,
+                    );
+                    if let Ok(sample) = ht.send_pose(quat * trim_q) {
+                        current_pose = sample;
+                    }
+                }
+            }
+
+            if !xr_frame_state.should_render {
+                frame_stream.end(
+                    xr_frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[],
+                )?;
+                continue;
+            }
+
+            // 1. Acquisition vidéo O(1) (DMA-BUF zéro-copie prioritaire si actif, sinon swap Vec O(1))
+            let dvr_needs_rgba = ctx
+                .active_dvr
+                .as_ref()
+                .is_some_and(|d| d.mode() == DvrMode::CompositedOsd);
+            let preview_active = ctx.control.is_preview_active();
+            let preview_due = preview_active
+                && last_preview_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
+
+            let want_dmabuf = ctx.cfg.zero_copy_dmabuf
+                && vk_xr.supports_dmabuf()
+                && !dmabuf_rejected
+                && !dvr_needs_rgba
+                && !preview_active;
+
+            let mut has_new_raw_frame = false;
+            let mut has_video_stream = false;
+            let mut taken_dmabuf: Option<DmaBufFrame> = None;
+
+            if let Some(rx) = ctx.video_rx_opt {
+                rx.set_dmabuf_handoff(want_dmabuf);
+                if want_dmabuf {
+                    let (live_d, dmabuf_opt) =
+                        rx.take_latest_dmabuf(last_frame_id, Duration::from_millis(1000));
+                    if live_d {
+                        has_video_stream = true;
+                    }
+                    if let Some(d) = dmabuf_opt {
+                        if d.width == ctx.cfg.video_width && d.height == ctx.cfg.video_height {
+                            last_frame_id = d.frame_id;
+                            raw_frame_format = d.format;
+                            fps_counter += 1;
+                            has_new_raw_frame = true;
+                            taken_dmabuf = Some(d);
+                        }
+                    }
+                }
+                if taken_dmabuf.is_none() {
+                    let (live, taken) = rx.take_latest_frame(
+                        &mut raw_frame_buf,
+                        last_frame_id,
+                        Duration::from_millis(1000),
+                    );
+                    if live {
+                        has_video_stream = true;
+                    }
+                    if let Some(meta) = taken {
+                        if meta.width == ctx.cfg.video_width && meta.height == ctx.cfg.video_height
+                        {
+                            last_frame_id = meta.frame_id;
+                            raw_frame_format = meta.format;
+                            fps_counter += 1;
+                            has_new_raw_frame = true;
+                        }
+                    }
+                }
+            }
+
+            // Mire standby animée à ~20 Hz seulement (pas à 120 Hz)
+            let mut standby_updated = false;
+            if !has_video_stream
+                && last_standby_draw.is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
+            {
+                last_standby_draw = Some(Instant::now());
+                standby_tick = standby_tick.wrapping_add(1);
+                UsbVideoReceiver::render_standby_pattern(
+                    ctx.cfg.video_width,
+                    ctx.cfg.video_height,
+                    standby_tick,
+                    &mut warped_rgba,
+                );
+                let standby_msg = if ctx.cfg.usb_video_mode.eq_ignore_ascii_case("uvc") {
+                    "SIGNAL UVC PERDU - VERIFIER CAPTURE HDMI..."
+                } else {
+                    "SIGNAL VRX PERDU - RECHERCHE FLUX UDP..."
+                };
+                OsdOverlay::draw_text(
+                    &mut warped_rgba,
+                    ctx.cfg.video_width,
+                    ctx.cfg.video_height,
+                    (ctx.cfg.video_width as i32 / 2) - 220,
+                    (ctx.cfg.video_height as i32 / 2) + 70,
+                    standby_msg,
+                    (ctx.cfg.video_height / 360).max(2),
+                    [255, 180, 40, 255],
+                );
+                standby_updated = true;
+            }
+
+            // Convertir en RGBA sur CPU uniquement si nécessaire (repli sans GPU warp, DVR OSD ou preview GPUI)
+            if has_video_stream
+                && taken_dmabuf.is_none()
+                && (!use_gpu_warp || dvr_needs_rgba || preview_due)
+                && has_new_raw_frame
+            {
+                match raw_frame_format {
+                    PixelFormat::Nv12 => {
+                        nv12_to_rgba_or_bgra(
+                            &raw_frame_buf,
+                            ctx.cfg.video_width,
+                            ctx.cfg.video_height,
+                            false,
+                            &mut cpu_rgba_buf,
+                        );
+                        if !use_gpu_warp {
+                            dome_lut.apply(&cpu_rgba_buf, &mut warped_rgba);
+                        } else {
+                            warped_rgba.copy_from_slice(&cpu_rgba_buf);
+                        }
+                    }
+                    PixelFormat::Rgba => {
+                        if !use_gpu_warp {
+                            dome_lut.apply(&raw_frame_buf, &mut warped_rgba);
+                        } else if raw_frame_buf.len() == warped_rgba.len() {
+                            warped_rgba.copy_from_slice(&raw_frame_buf);
+                        }
+                    }
+                }
+            }
+
+            // 2. Mise à jour monitoring, DVR OSD, preview BGRA GPUI & rendu OSD/Menu
+            let vr_menu_data = ctx.control.vr_menu_render_data();
+            let show_standby_bar = vr_menu_data.is_none() && !has_video_stream;
+            let want_osd_overlay = telem_on || vr_menu_data.is_some() || show_standby_bar;
+
+            let (telem_snapshot, hud_ctrl_snapshot, dvr_rec, dvr_secs, extra_osd) =
+                compose_osd_and_publish(
+                    ctx,
+                    telem_on,
+                    active_proj.label(),
+                    current_pose,
+                    has_new_raw_frame,
+                    has_video_stream,
+                    last_frame_id,
+                    &mut fps_counter,
+                    &mut fps_timer,
+                    &mut last_preview_push,
+                    &warped_rgba,
+                    &mut composited_rgba,
+                    !use_osd_layer || dvr_needs_rgba || preview_due,
+                );
+
+            let horizon_roll_rad = if cur_opt.horizon_stabilization && telem_snapshot.is_live() {
+                -telem_snapshot.drone_roll_rad.clamp(-0.75, 0.75)
+            } else {
+                0.0
+            };
+            let enhance = GpuImageEnhanceParams {
+                brightness: cur_opt.brightness,
+                contrast: cur_opt.contrast,
+                gamma: cur_opt.gamma,
+                sharpness: cur_opt.sharpness,
+                horizon_roll_rad,
+                stereo_sbs: cur_opt.stereo_sbs,
+            };
+
+            let mut video_dirty =
+                has_new_raw_frame || standby_updated || !vk_xr.has_uploaded_video;
+            let opt_tuple = (cur_opt.lens_k1, cur_opt.lens_k2, cur_opt.camera_fov_deg, enhance);
+            if opt_tuple != last_uploaded_opt {
+                last_uploaded_opt = opt_tuple;
+                video_dirty = true;
+            }
+
+            // 3. Upload Swapchain Vidéo (DMA-BUF zéro-copie si disponible, sinon Staging double-bufférisé)
+            if video_dirty {
+                let upload_res = if let Some(ref dmabuf) = taken_dmabuf {
+                    match vk_xr.upload_video_dmabuf(
+                        dmabuf,
+                        cur_opt.lens_k1,
+                        cur_opt.lens_k2,
+                        cur_opt.camera_fov_deg,
+                        enhance,
+                    ) {
+                        Ok(()) => {
+                            ctx.shared.monitor.lock().dmabuf_active = true;
+                            Ok(())
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "[VulkanXr] Import DMA-BUF refusé par le pilote ({}), bascule transparente sur staging CPU/GPU.",
+                                e
+                            );
+                            dmabuf_rejected = true;
+                            ctx.shared.monitor.lock().dmabuf_active = false;
+                            if let Some(rx) = ctx.video_rx_opt {
+                                rx.set_dmabuf_handoff(false);
+                            }
+                            Ok(())
+                        }
+                    }
+                } else if has_video_stream && use_gpu_warp {
+                    vk_xr.upload_video_frame(
+                        &raw_frame_buf,
+                        raw_frame_format == PixelFormat::Nv12,
+                        cur_opt.lens_k1,
+                        cur_opt.lens_k2,
+                        cur_opt.camera_fov_deg,
+                        enhance,
+                    )
+                } else if use_osd_layer {
+                    // Couche OSD séparée : la couche vidéo reçoit la trame propre sans aucune copie OSD
+                    vk_xr.upload_video_frame(
+                        &warped_rgba,
+                        false,
+                        0.0,
+                        0.0,
+                        cur_opt.camera_fov_deg,
+                        GpuImageEnhanceParams::default(),
+                    )
+                } else {
+                    let src = if want_osd_overlay {
+                        composited_rgba.as_slice()
+                    } else {
+                        warped_rgba.as_slice()
+                    };
+                    vk_xr.upload_video_frame(
+                        src,
+                        false,
+                        0.0,
+                        0.0,
+                        cur_opt.camera_fov_deg,
+                        GpuImageEnhanceParams::default(),
+                    )
+                };
+                if let Err(upload_err) = upload_res {
+                    if let Some(fs) = vk_xr.frame_stream.as_mut() {
+                        let _ = fs.end(
+                            xr_frame_state.predicted_display_time,
+                            xr::EnvironmentBlendMode::OPAQUE,
+                            &[],
+                        );
+                    }
+                    return Err(upload_err);
+                }
+            }
+
+            // 4. Upload Couche OpenXR OSD / Menu VR dédiée (15–20 Hz max, fond transparent alpha)
+            let osd_layer_active = use_osd_layer && want_osd_overlay;
+            if osd_layer_active {
+                let osd_due = !vk_xr.has_uploaded_osd
+                    || standby_updated
+                    || vr_menu_data.is_some()
+                    || last_osd_upload.is_none_or(|t| t.elapsed() >= Duration::from_millis(50));
+                if osd_due {
+                    last_osd_upload = Some(Instant::now());
+                    osd_layer_rgba.fill(0);
+                    if telem_on {
+                        OsdOverlay::render(
+                            &mut osd_layer_rgba,
+                            ctx.cfg.video_width,
+                            ctx.cfg.video_height,
+                            &telem_snapshot,
+                            &hud_ctrl_snapshot,
+                            current_pose.pan_deg,
+                            current_pose.tilt_deg,
+                            current_pose.roll_deg,
+                            ctx.cfg.max_pan_deg,
+                            ctx.cfg.max_tilt_deg,
+                            active_proj.label(),
+                            dvr_rec,
+                            dvr_secs,
+                            &extra_osd,
+                        );
+                    }
+                    if let Some(ref menu) = vr_menu_data {
+                        OsdOverlay::render_vr_menu(
+                            &mut osd_layer_rgba,
+                            ctx.cfg.video_width,
+                            ctx.cfg.video_height,
+                            menu,
+                        );
+                    } else if show_standby_bar {
+                        OsdOverlay::render_vr_standby_bar(
+                            &mut osd_layer_rgba,
+                            ctx.cfg.video_width,
+                            ctx.cfg.video_height,
+                            has_video_stream,
+                            ctx.control.active_control_source(),
+                            dvr_rec,
+                        );
+                    }
+                    if let Err(osd_err) = vk_xr.upload_osd_rgba(&osd_layer_rgba) {
+                        log::warn!("[OpenXR] Erreur upload couche OSD dédiée : {}", osd_err);
+                    }
+                }
+            }
+
+            // 5. Soumission des couches OpenXR (Layer 0 = Vidéo, Layer 1 optionnelle = OSD Quad net)
+            let swapchain_ref = vk_xr
+                .swapchain
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Swapchain absent"))?;
+            let image_rect = xr::Rect2Di {
+                offset: xr::Offset2Di { x: 0, y: 0 },
+                extent: xr::Extent2Di {
+                    width: ctx.cfg.video_width as i32,
+                    height: ctx.cfg.video_height as i32,
+                },
+            };
+            let sub_image = xr::SwapchainSubImage::new()
+                .swapchain(swapchain_ref)
+                .image_array_index(0)
+                .image_rect(image_rect);
+
+            let safe_distance_m = cur_opt.screen_distance_m.clamp(0.4, 10.0);
+            let safe_width_m = cur_opt.screen_width_m.clamp(0.4, 10.0);
+            let horizontal_fov_rad = cur_opt.camera_fov_deg.clamp(40.0, 180.0).to_radians();
+            let max_vert_rad = std::f32::consts::FRAC_PI_2 - 0.01;
+            let half_vert_fov_rad = ((horizontal_fov_rad / aspect) * 0.5).clamp(0.1, max_vert_rad);
+            let screen_height_m = safe_width_m / aspect;
+
+            // Préparer l'éventuelle couche 1 OSD/Menu transparente (légèrement devant la vidéo)
+            let osd_quad_opt = if osd_layer_active && vk_xr.has_uploaded_osd {
+                vk_xr.osd_swapchain.as_ref().map(|osd_sc| {
+                    let osd_sub = xr::SwapchainSubImage::new()
+                        .swapchain(osd_sc)
+                        .image_array_index(0)
+                        .image_rect(image_rect);
+                    let hud_dist = (safe_distance_m * 0.85).clamp(0.8, 3.0);
+                    let hud_w = hud_dist * 1.45;
+                    let hud_h = hud_w / aspect;
+                    xr::CompositionLayerQuad::new()
+                        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                        .space(&view_space)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .sub_image(osd_sub)
+                        .pose(xr::Posef {
+                            orientation: xr::Quaternionf::IDENTITY,
+                            position: xr::Vector3f {
+                                x: 0.0,
+                                y: 0.0,
+                                z: -hud_dist,
+                            },
+                        })
+                        .size(xr::Extent2Df {
+                            width: hud_w,
+                            height: hud_h,
+                        })
+                })
+            } else {
+                None
+            };
+
+            let frame_stream = vk_xr
+                .frame_stream
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
+
+            if cur_opt.stereo_sbs && ctx.cfg.video_width >= 2 {
+                // Mode Caméra 3D Stéréo Side-by-Side : œil gauche (moitié G) + œil droit (moitié D)
+                let half_w = (ctx.cfg.video_width / 2) as i32;
+                let left_rect = xr::Rect2Di {
+                    offset: xr::Offset2Di { x: 0, y: 0 },
+                    extent: xr::Extent2Di {
+                        width: half_w,
+                        height: ctx.cfg.video_height as i32,
+                    },
+                };
+                let right_rect = xr::Rect2Di {
+                    offset: xr::Offset2Di { x: half_w, y: 0 },
+                    extent: xr::Extent2Di {
+                        width: ctx.cfg.video_width as i32 - half_w,
+                        height: ctx.cfg.video_height as i32,
+                    },
+                };
+                let sub_left = xr::SwapchainSubImage::new()
+                    .swapchain(swapchain_ref)
+                    .image_array_index(0)
+                    .image_rect(left_rect);
+                let sub_right = xr::SwapchainSubImage::new()
+                    .swapchain(swapchain_ref)
+                    .image_array_index(0)
+                    .image_rect(right_rect);
+                let sbs_aspect = (half_w as f32 / ctx.cfg.video_height.max(1) as f32).max(0.5);
+                let sbs_half_vert =
+                    ((horizontal_fov_rad / sbs_aspect) * 0.5).clamp(0.1, max_vert_rad);
+                let sbs_screen_h = safe_width_m / sbs_aspect;
+
+                match active_proj {
+                    ProjectionMode::Dome140 => {
+                        let left_layer = xr::CompositionLayerEquirect2KHR::new()
+                            .space(&view_space)
+                            .eye_visibility(xr::EyeVisibility::LEFT)
+                            .sub_image(sub_left)
+                            .pose(xr::Posef::IDENTITY)
+                            .radius(safe_distance_m)
+                            .central_horizontal_angle(horizontal_fov_rad)
+                            .upper_vertical_angle(sbs_half_vert)
+                            .lower_vertical_angle(-sbs_half_vert);
+                        let right_layer = xr::CompositionLayerEquirect2KHR::new()
+                            .space(&view_space)
+                            .eye_visibility(xr::EyeVisibility::RIGHT)
+                            .sub_image(sub_right)
+                            .pose(xr::Posef::IDENTITY)
+                            .radius(safe_distance_m)
+                            .central_horizontal_angle(horizontal_fov_rad)
+                            .upper_vertical_angle(sbs_half_vert)
+                            .lower_vertical_angle(-sbs_half_vert);
+                        if let Some(ref osd_q) = osd_quad_opt {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&left_layer, &right_layer, osd_q],
+                            )?;
+                        } else {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&left_layer, &right_layer],
+                            )?;
+                        }
+                    }
+                    ProjectionMode::Cylinder140 => {
+                        let left_layer = xr::CompositionLayerCylinderKHR::new()
+                            .space(&view_space)
+                            .eye_visibility(xr::EyeVisibility::LEFT)
+                            .sub_image(sub_left)
+                            .pose(xr::Posef::IDENTITY)
+                            .radius(safe_distance_m)
+                            .central_angle(horizontal_fov_rad)
+                            .aspect_ratio(sbs_aspect);
+                        let right_layer = xr::CompositionLayerCylinderKHR::new()
+                            .space(&view_space)
+                            .eye_visibility(xr::EyeVisibility::RIGHT)
+                            .sub_image(sub_right)
+                            .pose(xr::Posef::IDENTITY)
+                            .radius(safe_distance_m)
+                            .central_angle(horizontal_fov_rad)
+                            .aspect_ratio(sbs_aspect);
+                        if let Some(ref osd_q) = osd_quad_opt {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&left_layer, &right_layer, osd_q],
+                            )?;
+                        } else {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&left_layer, &right_layer],
+                            )?;
+                        }
+                    }
+                    ProjectionMode::FlatQuad => {
+                        let pose = xr::Posef {
+                            orientation: xr::Quaternionf::IDENTITY,
+                            position: xr::Vector3f {
+                                x: 0.0,
+                                y: 0.0,
+                                z: -safe_distance_m,
+                            },
+                        };
+                        let sz = xr::Extent2Df {
+                            width: safe_width_m,
+                            height: sbs_screen_h,
+                        };
+                        let left_layer = xr::CompositionLayerQuad::new()
+                            .space(&view_space)
+                            .eye_visibility(xr::EyeVisibility::LEFT)
+                            .sub_image(sub_left)
+                            .pose(pose)
+                            .size(sz);
+                        let right_layer = xr::CompositionLayerQuad::new()
+                            .space(&view_space)
+                            .eye_visibility(xr::EyeVisibility::RIGHT)
+                            .sub_image(sub_right)
+                            .pose(pose)
+                            .size(sz);
+                        if let Some(ref osd_q) = osd_quad_opt {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&left_layer, &right_layer, osd_q],
+                            )?;
+                        } else {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&left_layer, &right_layer],
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                match active_proj {
+                    ProjectionMode::Dome140 => {
+                        let video_layer = xr::CompositionLayerEquirect2KHR::new()
+                            .space(&view_space)
+                            .eye_visibility(xr::EyeVisibility::BOTH)
+                            .sub_image(sub_image)
+                            .pose(xr::Posef::IDENTITY)
+                            .radius(safe_distance_m)
+                            .central_horizontal_angle(horizontal_fov_rad)
+                            .upper_vertical_angle(half_vert_fov_rad)
+                            .lower_vertical_angle(-half_vert_fov_rad);
+                        if let Some(ref osd_q) = osd_quad_opt {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&video_layer, osd_q],
+                            )?;
+                        } else {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&video_layer],
+                            )?;
+                        }
+                    }
+                    ProjectionMode::Cylinder140 => {
+                        let video_layer = xr::CompositionLayerCylinderKHR::new()
+                            .space(&view_space)
+                            .eye_visibility(xr::EyeVisibility::BOTH)
+                            .sub_image(sub_image)
+                            .pose(xr::Posef::IDENTITY)
+                            .radius(safe_distance_m)
+                            .central_angle(horizontal_fov_rad)
+                            .aspect_ratio(aspect);
+                        if let Some(ref osd_q) = osd_quad_opt {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&video_layer, osd_q],
+                            )?;
+                        } else {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&video_layer],
+                            )?;
+                        }
+                    }
+                    ProjectionMode::FlatQuad => {
+                        let video_layer = xr::CompositionLayerQuad::new()
+                            .space(&view_space)
+                            .eye_visibility(xr::EyeVisibility::BOTH)
+                            .sub_image(sub_image)
+                            .pose(xr::Posef {
+                                orientation: xr::Quaternionf::IDENTITY,
+                                position: xr::Vector3f {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    z: -safe_distance_m,
+                                },
+                            })
+                            .size(xr::Extent2Df {
+                                width: safe_width_m,
+                                height: screen_height_m,
+                            });
+                        if let Some(ref osd_q) = osd_quad_opt {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&video_layer, osd_q],
+                            )?;
+                        } else {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[&video_layer],
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if session_running {
+        log::warn!(
+            "[OpenXR] Sortie de boucle avec session encore active, appel de session.end()..."
+        );
+        if let Some(ref s) = vk_xr.session {
+            let _ = s.end();
+        }
+    }
+
+    drop(xr_inputs);
+    drop(view_space);
+    drop(local_space);
+    drop(vk_xr);
+
+    loop_res
+}
+
+fn resolve_projection(
+    requested: ProjectionMode,
+    ext: &xr::ExtensionSet,
+) -> ProjectionMode {
+    match requested {
+        ProjectionMode::Dome140 if ext.khr_composition_layer_equirect2 => ProjectionMode::Dome140,
+        ProjectionMode::Dome140 if ext.khr_composition_layer_cylinder => {
+            ProjectionMode::Cylinder140
+        }
+        ProjectionMode::Cylinder140 if ext.khr_composition_layer_cylinder => {
+            ProjectionMode::Cylinder140
+        }
+        _ => ProjectionMode::FlatQuad,
+    }
+}
+
+#[allow(dead_code)]
+fn _unused_check(_: OsdExtraOptions) {}
