@@ -69,6 +69,8 @@ impl FpvEngineController {
             control_source_flag: Arc::new(AtomicU8::new(ControlSource::G29.as_u8())),
             controller_vibration_pct: Arc::new(AtomicU8::new(100)),
             controller_invert_steering: Arc::new(AtomicBool::new(false)),
+            controller_throttle_expo_pct: Arc::new(AtomicU8::new(0)),
+            controller_crawl_mode: Arc::new(AtomicBool::new(false)),
             controller_rumble_test: Arc::new(AtomicBool::new(false)),
             gear_speed_limits: Arc::new(Mutex::new(GearSpeedLimits::default())),
             preview_active_flag: Arc::new(AtomicBool::new(true)),
@@ -169,6 +171,12 @@ impl FpvEngineController {
         self.shared
             .controller_invert_steering
             .store(cfg.controller_invert_steering, Ordering::Relaxed);
+        self.shared
+            .controller_throttle_expo_pct
+            .store((cfg.controller_throttle_expo.clamp(0.0, 0.8) * 100.0).round() as u8, Ordering::Relaxed);
+        self.shared
+            .controller_crawl_mode
+            .store(cfg.controller_crawl_mode, Ordering::Relaxed);
         self.shared
             .controller_rumble_test
             .store(false, Ordering::Relaxed);
@@ -726,6 +734,13 @@ pub fn compose_osd_and_publish(
         if !caption.is_empty() {
             if let Some(ref dvr) = *ctx.active_dvr {
                 dvr.push_telemetry_caption(&caption);
+                if telem_snapshot.gps_fix_valid {
+                    dvr.push_gps_point(
+                        telem_snapshot.gps_lat_deg,
+                        telem_snapshot.gps_lon_deg,
+                        telem_snapshot.gps_alt_m,
+                    );
+                }
             }
             ctx.shared.replay_buffer.push_caption(caption);
         }

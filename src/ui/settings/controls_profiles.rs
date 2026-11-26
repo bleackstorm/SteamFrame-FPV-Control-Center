@@ -243,6 +243,52 @@ self.render_settings_card(
                                     ),
                             ))
                             .child(self.render_setting_row(
+                                "Expo Gaz & Mode Précision (Crawler)",
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(
+                                        [
+                                            (0.0f32, "Linéaire (0.0)"),
+                                            (0.25, "Doux (0.25)"),
+                                            (0.50, "Crawler (0.50)"),
+                                            (0.70, "Ultra-fin (0.70)"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (val, lbl))| {
+                                            let active = (self.cfg.controller_throttle_expo - val).abs() < 0.05;
+                                            self.render_selectable_pill(
+                                                SharedString::from(format!("pill_throt_expo_{}", i)),
+                                                lbl,
+                                                active,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.cfg.controller_throttle_expo = val;
+                                                    this.controls.set_throttle_expo(val);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        }),
+                                    )
+                                    .child(self.render_selectable_pill(
+                                        "pill_crawl_mode",
+                                        if self.cfg.controller_crawl_mode {
+                                            "🐢 Précision 50% : ON"
+                                        } else {
+                                            "🐢 Précision 50% : OFF"
+                                        },
+                                        self.cfg.controller_crawl_mode,
+                                        cx.listener(|this, _, _, cx| {
+                                            let next = !this.cfg.controller_crawl_mode;
+                                            this.cfg.controller_crawl_mode = next;
+                                            this.controls.set_crawl_mode(next);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ))
+                            .child(self.render_setting_row(
                                 "Vibrations Haptiques SC (25 Hz)",
                                 div()
                                     .flex()

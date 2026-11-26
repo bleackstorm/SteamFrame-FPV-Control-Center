@@ -38,10 +38,13 @@ pub fn steering_to_crsf(raw_norm: f32, deadzone: f32, expo: f32, invert: bool) -
     (crsf.round() as u16).clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX)
 }
 
-/// Normalise une gâchette [0.0..1.0] avec zone morte et calcule le canal gaz CRSF selon la boîte séquentielle.
-pub fn throttle_to_crsf(
+/// Normalise une gâchette [0.0..1.0] avec zone morte, courbe expo cubique [0.0..0.8] et multiplicateur
+/// de vitesse (ex. 0.5 en mode Précision/Rampant), puis calcule le canal gaz CRSF selon la boîte séquentielle.
+pub fn throttle_to_crsf_curved(
     throttle_norm: f32,
     deadzone: f32,
+    expo: f32,
+    speed_scale: f32,
     armed: bool,
     gear: i8,
     limits: GearSpeedLimits,
@@ -60,25 +63,47 @@ pub fn throttle_to_crsf(
     } else {
         ((clamped - dz) / (1.0 - dz)).clamp(0.0, 1.0)
     };
-    let pct = (active * 100.0).round() as u8;
+    let e = if expo.is_finite() {
+        expo.clamp(0.0, 0.8)
+    } else {
+        0.0
+    };
+    let scale = if speed_scale.is_finite() {
+        speed_scale.clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    let curved = (active * (1.0 - e + e * active * active) * scale).clamp(0.0, 1.0);
+    let pct = (curved * 100.0).round() as u8;
 
-    if !armed || active <= 0.0 || gear == 0 {
+    if !armed || curved <= 0.0 || gear == 0 {
         return (pct, CRSF_CHANNEL_MID);
     }
 
     let s = limits.sanitized();
     let crsf = if gear == -1 {
         let span = s.reverse_min as f32 - s.reverse_max as f32;
-        (s.reverse_min as f32 - active * span).round() as u16
+        (s.reverse_min as f32 - curved * span).round() as u16
     } else if (1..=3).contains(&gear) {
         let max_v = s.forward_max[(gear - 1) as usize];
         let span = max_v as f32 - s.forward_min as f32;
-        (s.forward_min as f32 + active * span).round() as u16
+        (s.forward_min as f32 + curved * span).round() as u16
     } else {
         CRSF_CHANNEL_MID
     };
 
     (pct, crsf.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MAX))
+}
+
+/// Normalise une gâchette [0.0..1.0] avec zone morte et calcule le canal gaz CRSF selon la boîte séquentielle.
+pub fn throttle_to_crsf(
+    throttle_norm: f32,
+    deadzone: f32,
+    armed: bool,
+    gear: i8,
+    limits: GearSpeedLimits,
+) -> (u8, u16) {
+    throttle_to_crsf_curved(throttle_norm, deadzone, 0.0, 1.0, armed, gear, limits)
 }
 
 /// Normalise la gâchette frein [0.0..1.0] et convertit en CRSF (992..1811).
@@ -141,4 +166,25 @@ pub fn encode_rc_frame(
         if armed { 1 } else { 0 },
         gear.clamp(-1, 3),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttle_expo_and_crawl_mode_soften_curve() {
+        let limits = GearSpeedLimits::default();
+        let (pct_lin, crsf_lin) = throttle_to_crsf_curved(0.5, 0.0, 0.0, 1.0, true, 3, limits);
+        let (pct_expo, crsf_expo) = throttle_to_crsf_curved(0.5, 0.0, 0.5, 1.0, true, 3, limits);
+        let (pct_crawl, crsf_crawl) = throttle_to_crsf_curved(1.0, 0.0, 0.0, 0.5, true, 3, limits);
+
+        assert_eq!(pct_lin, 50);
+        // Avec expo 0.5 à mi-course : 0.5 * (0.5 + 0.5 * 0.25) = 0.3125 -> 31 %
+        assert_eq!(pct_expo, 31);
+        assert!(crsf_expo < crsf_lin);
+        // Mode Précision (50 %) plein gaz -> moitié de la course
+        assert_eq!(pct_crawl, 50);
+        assert_eq!(crsf_crawl, crsf_lin);
+    }
 }

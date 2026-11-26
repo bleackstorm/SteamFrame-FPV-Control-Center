@@ -1,10 +1,13 @@
 /target
 target/
 *.log
+*.log.old
 steamframe_fpv.log
+steamframe_fpv.log.old
 *.bin
 dist/
 recordings/
+graphify-out/
 .DS_Store
 __pycache__/
 *.pyc

@@ -87,6 +87,9 @@ pub struct SteamFrameGpuiApp {
     latest_controller: SteamControllerState,
     control_switch_error: String,
     profile_feedback: String,
+    ping_result_text: Arc<Mutex<String>>,
+    ping_busy: Arc<AtomicBool>,
+    gps_copy_feedback: String,
     monitor_source_override: Option<ControlSource>,
     log_entries: Vec<LogEntry>,
     log_err_count: usize,
@@ -165,6 +168,9 @@ impl SteamFrameGpuiApp {
             latest_controller: SteamControllerState::default(),
             control_switch_error: String::new(),
             profile_feedback: String::new(),
+            ping_result_text: Arc::new(Mutex::new("Non testé".to_string())),
+            ping_busy: Arc::new(AtomicBool::new(false)),
+            gps_copy_feedback: String::new(),
             monitor_source_override: None,
             log_entries: Vec::new(),
             log_err_count: 0,
@@ -769,7 +775,7 @@ impl Render for SteamFrameGpuiApp {
                     .child(match self.active_tab {
                         ActiveTab::Cockpit => self.render_cockpit_view(cx).into_any_element(),
                         ActiveTab::Settings => self.render_settings_view(cx).into_any_element(),
-                        ActiveTab::Telemetry => self.render_telemetry_view().into_any_element(),
+                        ActiveTab::Telemetry => self.render_telemetry_view(cx).into_any_element(),
                         ActiveTab::Logs => self.render_logs_view(cx).into_any_element(),
                     }),
             )

@@ -137,6 +137,8 @@ pub struct EngineSharedState {
     pub control_source_flag: Arc<AtomicU8>,
     pub controller_vibration_pct: Arc<AtomicU8>,
     pub controller_invert_steering: Arc<AtomicBool>,
+    pub controller_throttle_expo_pct: Arc<AtomicU8>,
+    pub controller_crawl_mode: Arc<AtomicBool>,
     pub controller_rumble_test: Arc<AtomicBool>,
     pub gear_speed_limits: Arc<Mutex<GearSpeedLimits>>,
     pub preview_active_flag: Arc<AtomicBool>,

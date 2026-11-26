@@ -2,10 +2,13 @@ use super::theme::*;
 use super::SteamFrameGpuiApp;
 use crate::controller::ControlSource;
 use crate::engine::SubsystemStatus;
-use gpui::{div, prelude::*, px, rgb, IntoElement};
+use crate::g29_bridge::G29BridgeReceiver;
+use gpui::{div, prelude::*, px, rgb, rgba, ClipboardItem, Context, IntoElement};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 impl SteamFrameGpuiApp {
-    pub(super) fn render_telemetry_view(&self) -> impl IntoElement {
+    pub(super) fn render_telemetry_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let telem_live = self.latest_telem.is_live();
         let eff_cells = self.latest_telem.effective_cells(self.cfg.battery_cells);
         let cell_v_opt = self.latest_telem.cell_voltage_v(self.cfg.battery_cells);
@@ -89,6 +92,35 @@ impl SteamFrameGpuiApp {
             format!("{} sats (pas de fix)", self.latest_telem.gps_sats)
         } else {
             "Aucun fix GPS".to_string()
+        };
+
+        let ping_text = self.ping_result_text.lock().clone();
+        let last_gps_info = self.latest_telem.last_valid_gps.map(|(lat, lon, alt, sats)| {
+            let from_home = self
+                .latest_telem
+                .last_known_gps_from_home()
+                .map(|(dist_m, brg)| format!(" • Depuis Home : {:.0} m (cap {:.0}°)", dist_m, brg))
+                .unwrap_or_default();
+            let maps_url = self
+                .latest_telem
+                .last_known_gps_maps_url()
+                .unwrap_or_default();
+            (
+                format!(
+                    "{:.6}, {:.6} ({} sats, alt {:.0} m){}",
+                    lat, lon, sats, alt, from_home
+                ),
+                maps_url,
+            )
+        });
+        let attitude_str = if telem_live {
+            format!(
+                "Pitch {:+.1}° • Roll {:+.1}°",
+                self.latest_telem.drone_pitch_rad.to_degrees(),
+                self.latest_telem.drone_roll_rad.to_degrees()
+            )
+        } else {
+            "Hors ligne".to_string()
         };
 
         div()
@@ -297,9 +329,121 @@ impl SteamFrameGpuiApp {
                                     format!("{:.1} Mo", self.replay_buffered_bytes as f64 / (1024.0 * 1024.0))
                                 },
                             ))
-                            .child(self.render_stat_row("Dernière émission :", if self.latest_pose.last_send_ok { "Succès (OK)" } else { "En attente" })),
+                            .child(self.render_stat_row("Inclinomètre :", &attitude_str))
+                            .child(self.render_stat_row("Dernière émission :", if self.latest_pose.last_send_ok { "Succès (OK)" } else { "En attente" }))
+                            .child(self.render_stat_row("Ping Radxa/RP2350 :", &ping_text))
+                            .child(
+                                div()
+                                    .id("btn_ping_radxa")
+                                    .mt_1()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .bg(rgba(0x00e5ff1a))
+                                    .border_1()
+                                    .border_color(rgb(COLOR_CYAN))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(COLOR_CYAN))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.ping_busy.swap(true, Ordering::AcqRel) {
+                                            return;
+                                        }
+                                        *this.ping_result_text.lock() = "Ping en cours...".to_string();
+                                        let target_ip = this.cfg.radxa_vrx_ip.clone();
+                                        let target_port = this.cfg.g29_udp_port;
+                                        let res_slot = Arc::clone(&this.ping_result_text);
+                                        let busy = Arc::clone(&this.ping_busy);
+                                        std::thread::spawn(move || {
+                                            let msg = match G29BridgeReceiver::ping_radxa_relay(
+                                                &target_ip,
+                                                target_port,
+                                            ) {
+                                                Ok((rtt_ms, uart_ok)) => format!(
+                                                    "RTT {:.1} ms • RP2350 {}",
+                                                    rtt_ms,
+                                                    if uart_ok { "UART OK" } else { "UART ABSENT" }
+                                                ),
+                                                Err(e) => format!("Injoignable ({})", e),
+                                            };
+                                            *res_slot.lock() = msg;
+                                            busy.store(false, Ordering::Release);
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("🏓 Tester Ping Radxa / RP2350"),
+                            ),
                     ),
             )
+            // Panneau Mode « Véhicule Perdu » (Dernier GPS valide figé + copie lien Google Maps)
+            .when_some(last_gps_info, |el, (coords_line, maps_url)| {
+                let is_lost = !telem_live;
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .bg(if is_lost { rgb(0x2a1215) } else { rgb(COLOR_SURFACE_ELEVATED) })
+                        .border_1()
+                        .border_color(if is_lost { rgb(COLOR_RED) } else { rgb(COLOR_BORDER_SUBTLE) })
+                        .rounded_xl()
+                        .p_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(if is_lost { rgb(COLOR_RED) } else { rgb(COLOR_GREEN) })
+                                        .child(if is_lost {
+                                            "🆘 MODE VÉHICULE PERDU — DERNIER GPS CONNU"
+                                        } else {
+                                            "📍 Dernière Position GPS Valide (Sauvegarde Véhicule Perdu)"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(COLOR_TEXT_MAIN))
+                                        .child(coords_line),
+                                )
+                                .when(!self.gps_copy_feedback.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(COLOR_CYAN))
+                                            .child(self.gps_copy_feedback.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("btn_copy_gps_maps")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgba(0x10b98122))
+                                .border_1()
+                                .border_color(rgb(COLOR_GREEN))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(COLOR_GREEN))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(maps_url.clone()));
+                                    this.gps_copy_feedback =
+                                        format!("Lien copié dans le presse-papiers : {}", maps_url);
+                                    cx.notify();
+                                }))
+                                .child("📋 Copier Google Maps"),
+                        ),
+                )
+            })
     }
 
     fn render_stat_box(&self, title: &str, value: &str, sub: &str, color: u32) -> impl IntoElement {
