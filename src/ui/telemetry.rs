@@ -149,8 +149,11 @@ impl SteamFrameGpuiApp {
                         "🎥 LIEN VIDÉO",
                         &format!("{:.1} FPS", self.video_fps),
                         &format!(
-                            "Jitter {:.1} ms • Drop {} • {}",
-                            self.video_jitter_ms, self.video_dropped_frames, self.video_decoder_name
+                            "Jitter {:.1} ms • PC {:.1} ms (mot. {:.1} ms) • Drop {}",
+                            self.video_jitter_ms,
+                            self.video_pc_latency_ms,
+                            self.video_engine_latency_ms,
+                            self.video_dropped_frames
                         ),
                         if self.video_fps > 1.0 { COLOR_CYAN } else { COLOR_TEXT_MUTED },
                     ))

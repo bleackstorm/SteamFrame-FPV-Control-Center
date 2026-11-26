@@ -252,6 +252,10 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false)]
     pub zero_copy_dmabuf: bool,
 
+    /// Active le traceur de latence GStreamer natif (`GST_TRACERS=latency`) dans les logs
+    #[arg(long, default_value_t = false)]
+    pub gst_latency_trace: bool,
+
     /// Chemin du fichier journal d'erreurs et de diagnostic
     #[arg(long, default_value = "steamframe_fpv.log")]
     pub log_file: String,

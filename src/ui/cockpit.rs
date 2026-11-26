@@ -125,7 +125,12 @@ impl SteamFrameGpuiApp {
                             .rounded_md()
                             .text_xs()
                             .text_color(rgb(COLOR_TEXT_MUTED))
-                            .child(format!("{} trames", self.video_frames_total)),
+                            .child(format!(
+                                "{} trames • PC {:.1} ms (moteur {:.1} ms)",
+                                self.video_frames_total,
+                                self.video_pc_latency_ms,
+                                self.video_engine_latency_ms
+                            )),
                     ),
             )
             // 2.3 Overlay Supérieur Droit (VR & Format)
@@ -187,6 +192,35 @@ impl SteamFrameGpuiApp {
                     )
                     .child(
                         div()
+                            .id("btn_toggle_g2g")
+                            .px_2p5()
+                            .py_1()
+                            .bg(rgba(0x0a101abb))
+                            .border_1()
+                            .border_color(if self.glass_to_glass_test {
+                                rgb(COLOR_CYAN)
+                            } else {
+                                rgb(COLOR_BORDER_SUBTLE)
+                            })
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(if self.glass_to_glass_test {
+                                rgb(COLOR_CYAN)
+                            } else {
+                                rgb(COLOR_TEXT_MUTED)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.glass_to_glass_test = !this.glass_to_glass_test;
+                                if this.glass_to_glass_test {
+                                    this.glass_to_glass_t0 = std::time::Instant::now();
+                                }
+                                cx.notify();
+                            }))
+                            .child("⏱️ Chrono G2G"),
+                    )
+                    .child(
+                        div()
                             .id("btn_toggle_hud")
                             .px_2p5()
                             .py_1()
@@ -208,6 +242,41 @@ impl SteamFrameGpuiApp {
                             }),
                     ),
             )
+            // 2.3b Chrono haute précision pour mesure Glass-to-Glass (filmer l'écran avec la caméra FPV)
+            .when(self.glass_to_glass_test, |el| {
+                let elapsed_ms = self.glass_to_glass_t0.elapsed().as_millis();
+                let secs = elapsed_ms / 1000;
+                let ms = elapsed_ms % 1000;
+                el.child(
+                    div()
+                        .absolute()
+                        .top_12()
+                        .left_3()
+                        .px_4()
+                        .py_2()
+                        .bg(rgb(0x000000))
+                        .border_2()
+                        .border_color(rgb(COLOR_CYAN))
+                        .rounded_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(COLOR_CYAN))
+                                .child("⏱️ TEST GLASS-TO-GLASS (pointer la caméra FPV ici)"),
+                        )
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(0xffffff))
+                                .child(format!("{:04}.{:03} s", secs, ms)),
+                        ),
+                )
+            })
             // 2.4 Bandeau Flottant Inférieur (HUD Télémetrie & Suivi Tête discret)
             .child(if self.show_hud_overlay {
                 div()
