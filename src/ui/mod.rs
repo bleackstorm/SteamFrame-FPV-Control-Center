@@ -484,40 +484,17 @@ impl SteamFrameGpuiApp {
             ch,
             ip
         );
-        let remote_cmd = format!(
-            "ok=0; \
-             if [ -f /etc/wifibroadcast.cfg ]; then sed -i 's/^wifi_channel.*/wifi_channel = {ch}/' /etc/wifibroadcast.cfg && ok=1; fi; \
-             for iface in wlan0 wlx*; do if [ -d \"/sys/class/net/$iface\" ]; then iw dev \"$iface\" set channel {ch} HT20 2>/dev/null && ok=1; fi; done; \
-             [ \"$ok\" -eq 1 ]"
-        );
         let busy = Arc::clone(&self.subprocess_busy);
         std::thread::spawn(move || {
-            let res = Command::new("ssh")
-                .args([
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "ConnectTimeout=2",
-                    "-o",
-                    "StrictHostKeyChecking=accept-new",
-                    "--",
-                    &format!("root@{}", ip),
-                    &remote_cmd,
-                ])
-                .output();
+            let res = crate::engine::apply_radxa_wifi_channel_ssh(ch, ip);
             busy.store(false, Ordering::Release);
             match res {
-                Ok(out) if out.status.success() => {
+                Ok(()) => {
                     log::info!("[Radxa Zero 3W] Canal 5.8GHz configuré avec succès sur {}", ip);
                 }
-                Ok(out) => {
-                    log::warn!(
-                        "[Radxa Zero 3W] SSH retour exit={} : {}",
-                        out.status,
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
+                Err(err_msg) => {
+                    log::warn!("[Radxa Zero 3W] Échec commande SSH ({})", err_msg);
                 }
-                Err(e) => log::error!("[Radxa Zero 3W] Échec commande SSH : {}", e),
             }
         });
     }
