@@ -78,9 +78,13 @@ pub struct SteamFrameGpuiApp {
     dmabuf_active: bool,
     video_fps: f32,
     video_jitter_ms: f32,
+    video_engine_latency_ms: f32,
+    video_pc_latency_ms: f32,
     video_dropped_frames: u64,
     video_decoder_name: String,
     video_frames_total: u64,
+    glass_to_glass_test: bool,
+    glass_to_glass_t0: Instant,
     latest_pose: HeadPoseSample,
     latest_telem: TelemetryState,
     latest_g29: G29State,
@@ -159,9 +163,13 @@ impl SteamFrameGpuiApp {
             dmabuf_active: false,
             video_fps: 0.0,
             video_jitter_ms: 0.0,
+            video_engine_latency_ms: 0.0,
+            video_pc_latency_ms: 0.0,
             video_dropped_frames: 0,
             video_decoder_name: "auto".to_string(),
             video_frames_total: 0,
+            glass_to_glass_test: false,
+            glass_to_glass_t0: Instant::now(),
             latest_pose: HeadPoseSample::default(),
             latest_telem: TelemetryState::default(),
             latest_g29: G29State::default(),
@@ -257,11 +265,13 @@ impl SteamFrameGpuiApp {
             }
             if (self.video_fps - mon.video_fps).abs() > 0.1
                 || (self.video_jitter_ms - mon.video_jitter_ms).abs() > 0.1
+                || (self.video_engine_latency_ms - mon.video_engine_latency_ms).abs() > 0.2
                 || self.video_dropped_frames != mon.video_dropped_frames
                 || self.video_decoder_name != mon.video_decoder_name
             {
                 self.video_fps = mon.video_fps;
                 self.video_jitter_ms = mon.video_jitter_ms;
+                self.video_engine_latency_ms = mon.video_engine_latency_ms;
                 self.video_dropped_frames = mon.video_dropped_frames;
                 self.video_decoder_name = mon.video_decoder_name.clone();
                 changed = true;
@@ -321,13 +331,18 @@ impl SteamFrameGpuiApp {
             self.latest_controller = mon.latest_controller.clone();
 
             // Récupération directe du tampon BGRA pré-converti par le worker (zéro swizzle UI)
-            let frame_data: Option<(u32, u32, Arc<Vec<u8>>)> = if self.active_tab == ActiveTab::Cockpit
+            let frame_data: Option<(u32, u32, Arc<Vec<u8>>, Option<Instant>)> = if self.active_tab == ActiveTab::Cockpit
                 && mon.preview_frame_seq != self.last_frame_seq
                 && !mon.preview_bgra.is_empty()
                 && mon.preview_width > 0
                 && mon.preview_height > 0
             {
-                Some((mon.preview_width, mon.preview_height, Arc::clone(&mon.preview_bgra)))
+                Some((
+                    mon.preview_width,
+                    mon.preview_height,
+                    Arc::clone(&mon.preview_bgra),
+                    mon.preview_received_at,
+                ))
             } else {
                 None
             };
@@ -346,7 +361,7 @@ impl SteamFrameGpuiApp {
         }
 
         // 2. Upload RenderImage GPU direct (pixels déjà en BGRA — plus de swizzle CPU sur thread UI)
-        if let Some((w, h, bgra_arc)) = new_frame_data {
+        if let Some((w, h, bgra_arc, recv_at_opt)) = new_frame_data {
             let bgra_buf = match Arc::try_unwrap(bgra_arc) {
                 Ok(v) => v,
                 Err(shared) => (*shared).clone(),
@@ -360,6 +375,14 @@ impl SteamFrameGpuiApp {
                 }
                 self.current_render_image = Some(new_render_image);
                 self.last_frame_seq = preview_frame_seq;
+                if let Some(recv_at) = recv_at_opt {
+                    let pc_ms = recv_at.elapsed().as_secs_f32() * 1000.0;
+                    self.video_pc_latency_ms = if self.video_pc_latency_ms <= 0.01 {
+                        pc_ms
+                    } else {
+                        self.video_pc_latency_ms * 0.8 + pc_ms * 0.2
+                    };
+                }
                 changed = true;
 
                 while self.images_to_drop.len() > 2 {
@@ -391,6 +414,10 @@ impl SteamFrameGpuiApp {
                 self.mock_last_send = Some(Instant::now());
                 changed = true;
             }
+        }
+
+        if self.glass_to_glass_test && self.active_tab == ActiveTab::Cockpit {
+            changed = true;
         }
 
         changed
