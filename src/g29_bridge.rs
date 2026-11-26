@@ -240,6 +240,38 @@ impl G29BridgeReceiver {
         Ok(())
     }
 
+    /// Ping applicatif UDP vers le relais Radxa Zero 3W (`$PING,<seq>` -> `$PONG,<seq>,<uart_ok>`).
+    /// Retourne `(rtt_ms, rp2350_uart_connected)`.
+    pub fn ping_radxa_relay(target_ip: &str, target_port: u16) -> Result<(f32, bool)> {
+        let socket = UdpSocket::bind("0.0.0.0:0")?;
+        socket.set_read_timeout(Some(Duration::from_millis(450)))?;
+        let target = format!("{}:{}", target_ip.trim(), target_port);
+        let seq: u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64 % 1_000_000)
+            .unwrap_or(1);
+        let payload = format!("$PING,{}\n", seq);
+        let t0 = Instant::now();
+        socket.send_to(payload.as_bytes(), &target)?;
+        let mut buf = [0u8; 128];
+        let (len, _) = socket.recv_from(&mut buf)?;
+        let rtt_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let reply = std::str::from_utf8(&buf[..len])?.trim();
+        let rest = reply
+            .strip_prefix("$PONG,")
+            .ok_or_else(|| anyhow::anyhow!("Réponse inattendue : {}", reply))?;
+        let mut parts = rest.split(',');
+        let rx_seq = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| anyhow::anyhow!("Séquence PONG invalide : {}", reply))?;
+        if rx_seq != seq {
+            anyhow::bail!("Séquence PONG discordante ({} != {})", rx_seq, seq);
+        }
+        let uart_ok = parts.next().map(|s| s.trim() == "1").unwrap_or(false);
+        Ok((rtt_ms, uart_ok))
+    }
+
     pub fn is_peer_allowed(src_ip: std::net::IpAddr, allowed_peers: &[std::net::IpAddr]) -> bool {
         src_ip.is_loopback() || allowed_peers.is_empty() || allowed_peers.contains(&src_ip)
     }
@@ -724,5 +756,24 @@ mod tests {
         G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
         assert!(ctrl.is_exit_requested());
         assert!(!ctrl.is_vr_menu_open());
+    }
+
+    #[test]
+    fn test_ping_radxa_relay_roundtrip() {
+        let server = UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+        let port = server.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (len, src) = server.recv_from(&mut buf).unwrap();
+            let req = std::str::from_utf8(&buf[..len]).unwrap().trim();
+            let seq = req.strip_prefix("$PING,").unwrap();
+            let pong = format!("$PONG,{},1\n", seq);
+            server.send_to(pong.as_bytes(), src).unwrap();
+        });
+        let (rtt_ms, uart_ok) = G29BridgeReceiver::ping_radxa_relay("127.0.0.1", port)
+            .expect("ping should succeed");
+        handle.join().unwrap();
+        assert!((0.0..250.0).contains(&rtt_ms));
+        assert!(uart_ok);
     }
 }

@@ -69,6 +69,8 @@ impl FpvEngineController {
             control_source_flag: Arc::new(AtomicU8::new(ControlSource::G29.as_u8())),
             controller_vibration_pct: Arc::new(AtomicU8::new(100)),
             controller_invert_steering: Arc::new(AtomicBool::new(false)),
+            controller_throttle_expo_pct: Arc::new(AtomicU8::new(0)),
+            controller_crawl_mode: Arc::new(AtomicBool::new(false)),
             controller_rumble_test: Arc::new(AtomicBool::new(false)),
             gear_speed_limits: Arc::new(Mutex::new(GearSpeedLimits::default())),
             preview_active_flag: Arc::new(AtomicBool::new(true)),
@@ -169,6 +171,12 @@ impl FpvEngineController {
         self.shared
             .controller_invert_steering
             .store(cfg.controller_invert_steering, Ordering::Relaxed);
+        self.shared
+            .controller_throttle_expo_pct
+            .store((cfg.controller_throttle_expo.clamp(0.0, 0.8) * 100.0).round() as u8, Ordering::Relaxed);
+        self.shared
+            .controller_crawl_mode
+            .store(cfg.controller_crawl_mode, Ordering::Relaxed);
         self.shared
             .controller_rumble_test
             .store(false, Ordering::Relaxed);
@@ -659,6 +667,7 @@ pub fn compose_osd_and_publish(
     has_new_raw_frame: bool,
     has_video_stream: bool,
     last_frame_id: u64,
+    frame_received_at: Option<Instant>,
     fps_counter: &mut u32,
     fps_timer: &mut Instant,
     last_preview_push: &mut Option<Instant>,
@@ -726,6 +735,13 @@ pub fn compose_osd_and_publish(
         if !caption.is_empty() {
             if let Some(ref dvr) = *ctx.active_dvr {
                 dvr.push_telemetry_caption(&caption);
+                if telem_snapshot.gps_fix_valid {
+                    dvr.push_gps_point(
+                        telem_snapshot.gps_lat_deg,
+                        telem_snapshot.gps_lon_deg,
+                        telem_snapshot.gps_alt_m,
+                    );
+                }
             }
             ctx.shared.replay_buffer.push_caption(caption);
         }
@@ -786,8 +802,10 @@ pub fn compose_osd_and_publish(
     let push_preview = ctx.control.is_preview_active()
         && last_preview_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
 
-    if push_preview || fps_timer.elapsed() >= Duration::from_secs(1) {
-        sync_video_status(ctx.cfg, ctx.video_rx_opt, &ctx.shared.monitor);
+    if push_preview || fps_timer.elapsed() >= Duration::from_secs(1) || frame_received_at.is_some() {
+        if push_preview || fps_timer.elapsed() >= Duration::from_secs(1) {
+            sync_video_status(ctx.cfg, ctx.video_rx_opt, &ctx.shared.monitor);
+        }
         let preview_arc = if push_preview {
             *last_preview_push = Some(Instant::now());
             // Conversion directe RGBA -> BGRA sur le worker (zéro swizzle/clone sur le thread UI GPUI)
@@ -797,6 +815,14 @@ pub fn compose_osd_and_publish(
             None
         };
         let mut mon = ctx.shared.monitor.lock();
+        if let Some(recv_at) = frame_received_at {
+            let eng_ms = recv_at.elapsed().as_secs_f32() * 1000.0;
+            mon.video_engine_latency_ms = if mon.video_engine_latency_ms <= 0.01 {
+                eng_ms
+            } else {
+                mon.video_engine_latency_ms * 0.8 + eng_ms * 0.2
+            };
+        }
         if fps_timer.elapsed() >= Duration::from_secs(1) {
             if has_video_stream {
                 mon.video_fps = *fps_counter as f32 / fps_timer.elapsed().as_secs_f32();
@@ -825,6 +851,7 @@ pub fn compose_osd_and_publish(
             mon.preview_width = ctx.cfg.video_width;
             mon.preview_height = ctx.cfg.video_height;
             mon.preview_bgra = arc;
+            mon.preview_received_at = frame_received_at;
             mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
         }
     }

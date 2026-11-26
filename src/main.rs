@@ -45,6 +45,14 @@ fn install_signal_handlers() {
 fn main() -> Result<()> {
     install_signal_handlers();
     let mut cfg = AppConfig::parse_with_saved();
+    if cfg.gst_latency_trace {
+        if std::env::var_os("GST_TRACERS").is_none() {
+            std::env::set_var("GST_TRACERS", "latency(flags=pipeline+element)");
+        }
+        if std::env::var_os("GST_DEBUG").is_none() {
+            std::env::set_var("GST_DEBUG", "GST_TRACER:7");
+        }
+    }
     let log_buffer = GuiLogger::init(&cfg.log_file);
 
     let mode_label = if cfg.vr_only {
