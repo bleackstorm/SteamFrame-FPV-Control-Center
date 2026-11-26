@@ -382,14 +382,14 @@ pub fn compile_warp_shader_spirv() -> Result<Vec<u32>> {
 
 /// Pipeline Vulkan Compute autonome : conversion NV12/RGBA + dé-distorsion bilinéaire +
 /// amélioration d'image (CAS/luminosité/contraste/gamma/horizon/SBS) vers une image `DEVICE_LOCAL`.
-/// Possède 2 descriptor sets permanents (slots staging) + 1 descriptor set dynamique pour DMA-BUF.
+/// Possède 2 descriptor sets permanents (slots staging) + 2 descriptor sets dynamiques pour DMA-BUF (double-bufférisés).
 pub struct VulkanWarpPipeline {
     pub descriptor_set_layout: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub pipeline: vk::Pipeline,
     pub descriptor_pool: vk::DescriptorPool,
     pub descriptor_sets: [vk::DescriptorSet; 2],
-    pub external_descriptor_set: vk::DescriptorSet,
+    pub external_descriptor_sets: [vk::DescriptorSet; 2],
     pub output_image: vk::Image,
     pub output_memory: vk::DeviceMemory,
     pub output_view: vk::ImageView,
@@ -542,19 +542,20 @@ impl VulkanWarpPipeline {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 3,
+                descriptor_count: 4,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: 3,
+                descriptor_count: 4,
             },
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(3)
+            .max_sets(4)
             .pool_sizes(&pool_sizes);
         let descriptor_pool = unsafe { vk_device.create_descriptor_pool(&pool_info, None)? };
 
         let set_layouts = [
+            descriptor_set_layout,
             descriptor_set_layout,
             descriptor_set_layout,
             descriptor_set_layout,
@@ -564,7 +565,7 @@ impl VulkanWarpPipeline {
             .set_layouts(&set_layouts);
         let sets_vec = unsafe { vk_device.allocate_descriptor_sets(&alloc_sets)? };
         let descriptor_sets = [sets_vec[0], sets_vec[1]];
-        let external_descriptor_set = sets_vec[2];
+        let external_descriptor_sets = [sets_vec[2], sets_vec[3]];
 
         for (i, &ds) in descriptor_sets.iter().enumerate() {
             let buf_info = [vk::DescriptorBufferInfo {
@@ -592,18 +593,25 @@ impl VulkanWarpPipeline {
             unsafe { vk_device.update_descriptor_sets(&writes, &[]) };
         }
 
-        // Initialise le binding image de sortie sur le 3e descriptor set (DMA-BUF)
+        // Initialise le binding image de sortie sur les 2 descriptor sets externes (DMA-BUF double-bufférisé)
         let ext_img_desc = [vk::DescriptorImageInfo {
             sampler: vk::Sampler::null(),
             image_view: output_view,
             image_layout: vk::ImageLayout::GENERAL,
         }];
-        let ext_write = [vk::WriteDescriptorSet::default()
-            .dst_set(external_descriptor_set)
-            .dst_binding(1)
-            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-            .image_info(&ext_img_desc)];
-        unsafe { vk_device.update_descriptor_sets(&ext_write, &[]) };
+        let ext_writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(external_descriptor_sets[0])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&ext_img_desc),
+            vk::WriteDescriptorSet::default()
+                .dst_set(external_descriptor_sets[1])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&ext_img_desc),
+        ];
+        unsafe { vk_device.update_descriptor_sets(&ext_writes, &[]) };
 
         log::info!(
             "[VulkanWarp] Compute shader GPU initialisé ({}x{}, SPIR-V {} mots, CAS/Horizon/SBS/DMA-BUF prêts).",
@@ -618,7 +626,7 @@ impl VulkanWarpPipeline {
             pipeline,
             descriptor_pool,
             descriptor_sets,
-            external_descriptor_set,
+            external_descriptor_sets,
             output_image,
             output_memory,
             output_view,
@@ -627,13 +635,14 @@ impl VulkanWarpPipeline {
         })
     }
 
-    /// Lie un `VkBuffer` externe (import DMA-BUF) sur le 3e descriptor set avant dispatch.
+    /// Lie un `VkBuffer` externe (import DMA-BUF) sur le descriptor set du slot `slot_idx` avant dispatch.
     ///
     /// # Safety
-    /// Le buffer doit rester vivant jusqu'à complétion de la fence du command buffer.
+    /// Le buffer doit rester vivant jusqu'à complétion de la fence du command buffer de ce slot.
     pub unsafe fn bind_external_buffer(
         &self,
         vk_device: &ash::Device,
+        slot_idx: usize,
         external_buffer: vk::Buffer,
         size: u64,
     ) {
@@ -643,7 +652,7 @@ impl VulkanWarpPipeline {
             range: size,
         }];
         let writes = [vk::WriteDescriptorSet::default()
-            .dst_set(self.external_descriptor_set)
+            .dst_set(self.external_descriptor_sets[slot_idx % 2])
             .dst_binding(0)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(&buf_info)];
@@ -671,21 +680,22 @@ impl VulkanWarpPipeline {
         );
     }
 
-    /// Enregistre la passe Compute à partir d'un descriptor set externe (ex. DMA-BUF zéro-copie).
+    /// Enregistre la passe Compute à partir d'un descriptor set externe (ex. DMA-BUF zéro-copie) pour `slot_idx`.
     ///
     /// # Safety
-    /// `cmd` doit être en état recording et `external_descriptor_set` doit pointer vers un buffer valide.
+    /// `cmd` doit être en état recording et `external_descriptor_sets[slot_idx % 2]` doit pointer vers un buffer valide.
     pub unsafe fn record_warp_and_copy_external(
         &self,
         vk_device: &ash::Device,
         cmd: vk::CommandBuffer,
+        slot_idx: usize,
         target_image: vk::Image,
         push: &GpuWarpPushConstants,
     ) {
         self.record_warp_and_copy_with_ds(
             vk_device,
             cmd,
-            self.external_descriptor_set,
+            self.external_descriptor_sets[slot_idx % 2],
             target_image,
             push,
         );
