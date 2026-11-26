@@ -773,7 +773,7 @@ mod tests {
         let (rtt_ms, uart_ok) = G29BridgeReceiver::ping_radxa_relay("127.0.0.1", port)
             .expect("ping should succeed");
         handle.join().unwrap();
-        assert!(rtt_ms >= 0.0 && rtt_ms < 250.0);
+        assert!((0.0..250.0).contains(&rtt_ms));
         assert!(uart_ok);
     }
 }

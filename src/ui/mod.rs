@@ -331,7 +331,7 @@ impl SteamFrameGpuiApp {
             self.latest_controller = mon.latest_controller.clone();
 
             // Récupération directe du tampon BGRA pré-converti par le worker (zéro swizzle UI)
-            let frame_data: Option<(u32, u32, Arc<Vec<u8>>, Option<Instant>)> = if self.active_tab == ActiveTab::Cockpit
+            let frame_data = if self.active_tab == ActiveTab::Cockpit
                 && mon.preview_frame_seq != self.last_frame_seq
                 && !mon.preview_bgra.is_empty()
                 && mon.preview_width > 0
