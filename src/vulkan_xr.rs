@@ -4,7 +4,7 @@ use anyhow::{anyhow, Context, Result};
 use ash::vk::{self, Handle};
 use openxr as xr;
 use std::ffi::{CStr, CString};
-use std::os::fd::IntoRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd};
 
 /// Un slot de staging double-bufférisé : tampon HOST_VISIBLE + command buffer + fence dédiée.
 /// La fence est créée SIGNALED et attendue au DÉBUT de la frame N+2, permettant un recouvrement CPU/GPU complet.
@@ -621,11 +621,23 @@ impl VulkanXrContext {
             let ext_buf = self.vk_device.create_buffer(&buf_info, None)?;
 
             let mem_reqs = self.vk_device.get_buffer_memory_requirements(ext_buf);
+            let ext_fd_dev =
+                ash::khr::external_memory_fd::Device::new(&self.vk_instance, &self.vk_device);
+            let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+            if let Err(e) = ext_fd_dev.get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                dup_fd.as_raw_fd(),
+                &mut fd_props,
+            ) {
+                self.vk_device.destroy_buffer(ext_buf, None);
+                return Err(e.into());
+            }
+            let compat_bits = mem_reqs.memory_type_bits & fd_props.memory_type_bits;
             let mem_props = self
                 .vk_instance
                 .get_physical_device_memory_properties(self.phys_device);
             let mem_type = (0..mem_props.memory_type_count)
-                .find(|&i| (mem_reqs.memory_type_bits & (1 << i)) != 0)
+                .find(|&i| (compat_bits & (1 << i)) != 0)
                 .ok_or_else(|| {
                     self.vk_device.destroy_buffer(ext_buf, None);
                     anyhow!("Aucun type mémoire Vulkan compatible DMA-BUF")
@@ -657,7 +669,6 @@ impl VulkanXrContext {
                 return Err(e.into());
             }
 
-            self.vk_device.reset_fences(&[slot.fence])?;
             self.vk_device
                 .reset_command_buffer(slot.command_buffer, vk::CommandBufferResetFlags::empty())?;
             let begin_info = vk::CommandBufferBeginInfo::default()
@@ -666,7 +677,7 @@ impl VulkanXrContext {
                 .begin_command_buffer(slot.command_buffer, &begin_info)?;
 
             if let Some(ref wp) = self.warp_pipeline {
-                wp.bind_external_buffer(&self.vk_device, ext_buf, dmabuf.size as u64);
+                wp.bind_external_buffer(&self.vk_device, slot_idx, ext_buf, dmabuf.size as u64);
                 let push = GpuWarpPushConstants::with_strides(
                     self.width,
                     self.height,
@@ -683,12 +694,14 @@ impl VulkanXrContext {
                 wp.record_warp_and_copy_external(
                     &self.vk_device,
                     slot.command_buffer,
+                    slot_idx,
                     target_image,
                     &push,
                 );
             }
 
             self.vk_device.end_command_buffer(slot.command_buffer)?;
+            self.vk_device.reset_fences(&[slot.fence])?;
             let cmd_buffers = [slot.command_buffer];
             let submit_info = [vk::SubmitInfo::default().command_buffers(&cmd_buffers)];
             if let Err(e) = self.vk_device.queue_submit(self.queue, &submit_info, slot.fence) {
@@ -760,7 +773,6 @@ impl VulkanXrContext {
                 self.vk_device.destroy_buffer(old_buf, None);
                 self.vk_device.free_memory(old_mem, None);
             }
-            self.vk_device.reset_fences(&[slot.fence])?;
 
             if use_compute {
                 // Copie linéaire directe dans le staging (NV12 = 1,5 octet/px, ou RGBA) ; le shader gère YUV/BGRA/Warp
@@ -831,6 +843,7 @@ impl VulkanXrContext {
             }
 
             self.vk_device.end_command_buffer(slot.command_buffer)?;
+            self.vk_device.reset_fences(&[slot.fence])?;
             let cmd_buffers = [slot.command_buffer];
             let submit_info = [vk::SubmitInfo::default().command_buffers(&cmd_buffers)];
             self.vk_device
@@ -888,7 +901,6 @@ impl VulkanXrContext {
         let vk_res: Result<()> = (|| unsafe {
             self.vk_device
                 .wait_for_fences(&[slot.fence], true, u64::MAX)?;
-            self.vk_device.reset_fences(&[slot.fence])?;
 
             if swap_rb {
                 let dst = std::slice::from_raw_parts_mut(slot.mapped_ptr, slot.size);
@@ -927,6 +939,7 @@ impl VulkanXrContext {
             );
 
             self.vk_device.end_command_buffer(slot.command_buffer)?;
+            self.vk_device.reset_fences(&[slot.fence])?;
             let cmd_buffers = [slot.command_buffer];
             let submit_info = [vk::SubmitInfo::default().command_buffers(&cmd_buffers)];
             self.vk_device
