@@ -1,4 +1,4 @@
-use super::state::TelemetryState;
+use super::TelemetryState;
 use super::StackStr;
 use crate::controller::ControlSource;
 use crate::g29_bridge::G29State;

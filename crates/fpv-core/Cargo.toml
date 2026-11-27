@@ -1,0 +1,11 @@
+[package]
+name = "fpv-core"
+version = "0.4.0"
+edition = "2021"
+description = "Cœur Rust multiplateforme (Linux / SteamOS / Android) pour SteamFrame FPV : télémétrie CRSF/MAVLink, pont G29/Nomad, réception vidéo UDP RTP/Annex-B, Replay 30s et sous-titres SRT/GPX"
+
+[dependencies]
+anyhow = "1.0"
+glam = "0.29"
+log = "0.4"
+parking_lot = "0.12"

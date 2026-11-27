@@ -1,10 +1,7 @@
 mod osd;
-mod parser;
-mod state;
 
+pub use fpv_core::telemetry::{TelemetryReceiver, TelemetryState};
 pub use osd::{OsdExtraOptions, OsdOverlay, VrMenuPage, VrMenuRenderData};
-pub use parser::TelemetryReceiver;
-pub use state::TelemetryState;
 
 /// Tampon de formatage rapide sur la pile pour éliminer toute allocation sur le tas dans l'OSD
 pub(super) struct StackStr<const N: usize> {

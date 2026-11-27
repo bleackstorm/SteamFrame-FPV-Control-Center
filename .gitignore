@@ -11,3 +11,9 @@ graphify-out/
 .DS_Store
 __pycache__/
 *.pyc
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/local.properties
+android/.kotlin/
