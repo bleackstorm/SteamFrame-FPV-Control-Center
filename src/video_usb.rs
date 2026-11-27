@@ -98,12 +98,16 @@ pub struct FrameMailbox {
     ready_meta: Option<TakenFrameMeta>,
     spare_buf: Vec<u8>,
     dmabuf_ready: Option<DmaBufFrame>,
+    /// Horodatage de la dernière trame publiée (conservé même après consommation par l'UI/VR
+    /// pour éviter les faux positifs "Signal vidéo perdu" entre deux trames).
+    last_received_at: Option<Instant>,
 }
 
 impl FrameMailbox {
     /// Publie un buffer rempli hors verrou en l'échangeant en O(1) contre `spare_buf`.
     fn publish(&mut self, incoming: &mut Vec<u8>, meta: TakenFrameMeta) {
         std::mem::swap(&mut self.ready_buf, incoming);
+        self.last_received_at = Some(meta.received_at);
         self.ready_meta = Some(meta);
         self.dmabuf_ready = None;
         // Maintenir `incoming` prêt avec le tampon précédent réutilisable
@@ -114,6 +118,7 @@ impl FrameMailbox {
 
     /// Publie une trame DMA-BUF zéro-copie (sans aucune copie pixel côté CPU).
     fn publish_dmabuf(&mut self, dmabuf: DmaBufFrame) {
+        self.last_received_at = Some(dmabuf.received_at);
         self.dmabuf_ready = Some(dmabuf);
     }
 
@@ -123,10 +128,10 @@ impl FrameMailbox {
         last_frame_id: u64,
         max_age: Duration,
     ) -> (bool, Option<DmaBufFrame>) {
+        let is_live = self.is_live(max_age);
         let Some(ref d) = self.dmabuf_ready else {
-            return (false, None);
+            return (is_live, None);
         };
-        let is_live = d.received_at.elapsed() < max_age;
         if !is_live || d.frame_id == last_frame_id {
             return (is_live, None);
         }
@@ -141,10 +146,10 @@ impl FrameMailbox {
         last_frame_id: u64,
         max_age: Duration,
     ) -> (bool, Option<TakenFrameMeta>) {
+        let is_live = self.is_live(max_age);
         let Some(meta) = self.ready_meta else {
-            return (false, None);
+            return (is_live, None);
         };
-        let is_live = meta.received_at.elapsed() < max_age;
         if !is_live || meta.frame_id == last_frame_id {
             return (is_live, None);
         }
@@ -154,12 +159,8 @@ impl FrameMailbox {
     }
 
     pub fn is_live(&self, max_age: Duration) -> bool {
-        self.ready_meta
-            .is_some_and(|m| m.received_at.elapsed() < max_age)
-            || self
-                .dmabuf_ready
-                .as_ref()
-                .is_some_and(|d| d.received_at.elapsed() < max_age)
+        self.last_received_at
+            .is_some_and(|t| t.elapsed() < max_age)
     }
 }
 
@@ -459,14 +460,14 @@ fn select_best_decoder(is_h264: bool, allow_hw: bool) -> (&'static str, &'static
         let candidates: &[(&str, &str)] = if is_h264 {
             &[
                 ("v4l2h264dec", "v4l2h264dec"),
-                ("vah264dec", "vah264dec"),
-                ("vaapih264dec", "vaapih264dec"),
+                ("vah264dec", "vah264dec compliance=flexible"),
+                ("vaapih264dec", "vaapih264dec low-latency=true"),
             ]
         } else {
             &[
                 ("v4l2h265dec", "v4l2h265dec"),
                 ("vah265dec", "vah265dec"),
-                ("vaapih265dec", "vaapih265dec"),
+                ("vaapih265dec", "vaapih265dec low-latency=true"),
             ]
         };
         for &(factory_name, elem_desc) in candidates {
@@ -478,12 +479,12 @@ fn select_best_decoder(is_h264: bool, allow_hw: bool) -> (&'static str, &'static
     if is_h264 {
         (
             "avdec_h264",
-            "avdec_h264 max-threads=2 discard-corrupted-frames=true",
+            "avdec_h264 max-threads=2 thread-type=slice output-corrupt=true",
         )
     } else {
         (
             "avdec_h265",
-            "avdec_h265 max-threads=2 discard-corrupted-frames=true",
+            "avdec_h265 max-threads=2 thread-type=slice output-corrupt=true",
         )
     }
 }
@@ -509,9 +510,9 @@ fn pipeline_description_with_decoder(p: &PipelineParams, decoder_desc: &str) -> 
         "h265parse name=nal_parser"
     };
     let stream_caps = if is_h264 {
-        "video/x-h264,stream-format=byte-stream"
+        "video/x-h264,stream-format=byte-stream,alignment=au"
     } else {
-        "video/x-h265,stream-format=byte-stream"
+        "video/x-h265,stream-format=byte-stream,alignment=au"
     };
     let codec_name = if is_h264 { "H264" } else { "H265" };
     let depay = if is_h264 { "rtph264depay" } else { "rtph265depay" };
@@ -1205,6 +1206,11 @@ mod tests {
         assert_eq!(taken.unwrap().frame_id, 1);
         assert_eq!(consumer.len(), 64);
         assert_eq!(consumer[0], 42);
+        // Après consommation, le flux doit rester "live" tant que max_age n'est pas dépassé
+        assert!(mb.is_live(Duration::from_secs(1)));
+        let (live2, taken2) = mb.take_if_newer(&mut consumer, 1, Duration::from_secs(1));
+        assert!(live2);
+        assert!(taken2.is_none());
     }
 
     #[test]

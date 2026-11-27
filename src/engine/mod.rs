@@ -800,8 +800,17 @@ pub fn compose_osd_and_publish(
         }
     }
 
+    // En mode Bureau (sans OpenXR), pousser chaque nouvelle trame immédiatement (<= 4 ms)
+    // pour éliminer le bridage artificiel à 30 Hz (33 ms). En VR OpenXR, garder 33 ms pour
+    // ne pas voler de bande passante GPU au casque.
+    let preview_min_interval = if render_cpu_osd {
+        Duration::from_millis(4)
+    } else {
+        Duration::from_millis(33)
+    };
     let push_preview = ctx.control.is_preview_active()
-        && last_preview_push.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
+        && (has_new_raw_frame || !has_video_stream)
+        && last_preview_push.is_none_or(|t| t.elapsed() >= preview_min_interval);
 
     if push_preview || fps_timer.elapsed() >= Duration::from_secs(1) || frame_received_at.is_some() {
         if push_preview || fps_timer.elapsed() >= Duration::from_secs(1) {

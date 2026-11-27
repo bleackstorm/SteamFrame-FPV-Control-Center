@@ -1,6 +1,11 @@
 package com.steamframe.fpv
 
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Bundle
+import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -20,6 +25,8 @@ import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private lateinit var decoder: LowLatencyVideoDecoder
+    private lateinit var connectivityManager: ConnectivityManager
+    private var ethCallback: ConnectivityManager.NetworkCallback? = null
     private var nativeHandle: Long = 0L
     private var currentSurface: Surface? = null
 
@@ -65,6 +72,8 @@ class MainActivity : ComponentActivity() {
         hideSystemBars()
 
         decoder = LowLatencyVideoDecoder(applicationContext)
+        connectivityManager = getSystemService(ConnectivityManager::class.java)
+        bindEthernetNetwork()
         restartNativeEngine()
 
         setContent {
@@ -175,7 +184,47 @@ class MainActivity : ComponentActivity() {
         }.start()
     }
 
+    private fun bindEthernetNetwork() {
+        try {
+            // Sur Android 12+, une interface Ethernet USB sans Internet n'est pas routée par défaut :
+            // on force le processus sur TRANSPORT_ETHERNET pour que les sockets UDP Rust joignent 192.168.1.1 même Wi-Fi allumé.
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val ok = connectivityManager.bindProcessToNetwork(network)
+                    Log.i("SteamFrameFPV", "Ethernet USB lié au processus (bindProcessToNetwork=$ok)")
+                    runOnUiThread {
+                        pingStatus = if (ok) "ETH USB OK" else "ETH bind fail"
+                        restartNativeEngine()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    connectivityManager.bindProcessToNetwork(null)
+                    Log.i("SteamFrameFPV", "Ethernet USB déconnecté")
+                    runOnUiThread {
+                        pingStatus = "ETH déconnecté"
+                    }
+                }
+            }
+            ethCallback = cb
+            connectivityManager.requestNetwork(req, cb)
+        } catch (e: Exception) {
+            Log.w("SteamFrameFPV", "Impossible de lier TRANSPORT_ETHERNET : ${e.message}")
+        }
+    }
+
     override fun onDestroy() {
+        ethCallback?.let {
+            try {
+                connectivityManager.unregisterNetworkCallback(it)
+            } catch (_: Exception) {
+            }
+        }
+        connectivityManager.bindProcessToNetwork(null)
         stopNativeEngine()
         decoder.release()
         super.onDestroy()
