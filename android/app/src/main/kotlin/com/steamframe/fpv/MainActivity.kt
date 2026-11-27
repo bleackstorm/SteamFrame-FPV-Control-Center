@@ -27,7 +27,7 @@ class MainActivity : ComponentActivity() {
     private var osdEnabled by mutableStateOf(true)
     private var dvrRecording by mutableStateOf(false)
     private var codecName by mutableStateOf("h264")
-    private var transportName by mutableStateOf("rtp")
+    private var transportName by mutableStateOf("raw")
     private var pingStatus by mutableStateOf("")
 
     private val radxaIp = "192.168.1.1"
