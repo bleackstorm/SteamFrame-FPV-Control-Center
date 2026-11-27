@@ -421,6 +421,34 @@ impl AnnexBFramer {
             cur_sc_len = next_sc_len;
         }
     }
+
+    /// Émet immédiatement le dernier NAL en attente (ex. paquet de fin de burst `< 1024` octets
+    /// sous RubyFPV ou silence UDP >= 2 ms) afin d'éliminer 1 frame entière (+16,7 ms à 60 fps)
+    /// de latence d'attente du start code suivant.
+    pub fn flush_pending<F>(&mut self, pts_us: u64, mut emit: F) -> bool
+    where
+        F: FnMut(VideoNalUnit),
+    {
+        let Some((pos, sc_len)) = Self::find_start_code(&self.buf, 0) else {
+            return false;
+        };
+        if pos > 0 {
+            self.buf.drain(..pos);
+        }
+        if self.buf.len() <= sc_len {
+            return false;
+        }
+        let nal_hdr = self.buf[sc_len];
+        let (is_keyframe, is_codec_config) = classify_nal(self.codec, nal_hdr);
+        let data = std::mem::take(&mut self.buf);
+        emit(VideoNalUnit {
+            data,
+            pts_us,
+            is_keyframe,
+            is_codec_config,
+        });
+        true
+    }
 }
 
 /// Récepteur vidéo UDP pur Rust (port `5600` par défaut) destiné au décodeur matériel Android (`MediaCodec`).
@@ -443,7 +471,13 @@ impl UdpVideoReceiver {
     {
         let addr = format!("{}:{}", bind_ip, port);
         let socket = UdpSocket::bind(&addr)?;
-        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+        // En mode Raw Annex-B (RubyFPV), un timeout de 2 ms permet de flusher immédiatement
+        // la dernière trame dès la fin d'un burst UDP sans attendre le start code suivant.
+        let read_timeout = match transport {
+            StreamTransport::Raw => Duration::from_millis(2),
+            StreamTransport::Rtp => Duration::from_millis(50),
+        };
+        socket.set_read_timeout(Some(read_timeout))?;
         log::info!(
             "[UDP Video] En écoute sur {} ({:?}, {:?})",
             addr,
@@ -510,6 +544,11 @@ impl UdpVideoReceiver {
                                         pts_us,
                                         &mut emit_and_track,
                                     );
+                                    // RubyFPV découpe en paquets de 1024 octets (`video_usb: 1 5600 1024`) :
+                                    // un paquet plus court marque la fin immédiate de la trame.
+                                    if len < 1024 {
+                                        annex_b_framer.flush_pending(pts_us, &mut emit_and_track);
+                                    }
                                 }
                             }
 
@@ -518,7 +557,30 @@ impl UdpVideoReceiver {
                             m.dropped_packets = depacketizer.dropped_packets;
                             m.signal_live = true;
                         }
-                        _ => {}
+                        _ => {
+                            if transport == StreamTransport::Raw {
+                                let now = Instant::now();
+                                let pts_us = start_time.elapsed().as_micros() as u64;
+                                annex_b_framer.flush_pending(pts_us, |nal| {
+                                    if !nal.is_codec_config {
+                                        fps_frames = fps_frames.saturating_add(1);
+                                        if let Some(prev_f) = last_frame_at {
+                                            let dt_ms =
+                                                now.duration_since(prev_f).as_secs_f32() * 1000.0;
+                                            if dt_ms > 1.0 && dt_ms < 250.0 {
+                                                expected_interval_ms =
+                                                    expected_interval_ms * 0.9 + dt_ms * 0.1;
+                                                let diff = (dt_ms - expected_interval_ms).abs();
+                                                jitter_ms_ewma =
+                                                    jitter_ms_ewma * 0.85 + diff * 0.15;
+                                            }
+                                        }
+                                        last_frame_at = Some(now);
+                                    }
+                                    on_nal(nal);
+                                });
+                            }
+                        }
                     }
 
                     let win_elapsed = fps_window_start.elapsed();
@@ -651,5 +713,10 @@ mod tests {
         assert_eq!(out[0].data, vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E]);
         assert!(out[1].is_keyframe);
         assert_eq!(out[1].data, vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB]);
+        // Le dernier NAL (P-frame 0x41) est émis immédiatement via flush_pending
+        assert!(framer.flush_pending(2000, |n| out.push(n)));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2].data, vec![0, 0, 0, 1, 0x41]);
+        assert!(!framer.flush_pending(2000, |n| out.push(n)));
     }
 }
