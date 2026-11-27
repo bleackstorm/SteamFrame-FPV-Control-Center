@@ -1114,7 +1114,7 @@ pub fn run_gpui_app(cfg: AppConfig, log_buffer: Arc<Mutex<LogBuffer>>) -> Result
                 window
                     .spawn(cx, async move |cx| {
                         loop {
-                            Timer::after(Duration::from_millis(16)).await;
+                            Timer::after(Duration::from_millis(8)).await;
                             let should_continue = cx
                                 .update(|window, cx| {
                                     if let Some(view) = weak_view.upgrade() {
