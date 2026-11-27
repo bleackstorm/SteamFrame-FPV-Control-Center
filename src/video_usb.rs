@@ -460,14 +460,14 @@ fn select_best_decoder(is_h264: bool, allow_hw: bool) -> (&'static str, &'static
         let candidates: &[(&str, &str)] = if is_h264 {
             &[
                 ("v4l2h264dec", "v4l2h264dec"),
-                ("vah264dec", "vah264dec"),
-                ("vaapih264dec", "vaapih264dec"),
+                ("vah264dec", "vah264dec compliance=flexible"),
+                ("vaapih264dec", "vaapih264dec low-latency=true"),
             ]
         } else {
             &[
                 ("v4l2h265dec", "v4l2h265dec"),
                 ("vah265dec", "vah265dec"),
-                ("vaapih265dec", "vaapih265dec"),
+                ("vaapih265dec", "vaapih265dec low-latency=true"),
             ]
         };
         for &(factory_name, elem_desc) in candidates {
@@ -479,12 +479,12 @@ fn select_best_decoder(is_h264: bool, allow_hw: bool) -> (&'static str, &'static
     if is_h264 {
         (
             "avdec_h264",
-            "avdec_h264 max-threads=2 discard-corrupted-frames=true",
+            "avdec_h264 max-threads=2 thread-type=slice output-corrupt=true",
         )
     } else {
         (
             "avdec_h265",
-            "avdec_h265 max-threads=2 discard-corrupted-frames=true",
+            "avdec_h265 max-threads=2 thread-type=slice output-corrupt=true",
         )
     }
 }
@@ -510,9 +510,9 @@ fn pipeline_description_with_decoder(p: &PipelineParams, decoder_desc: &str) -> 
         "h265parse name=nal_parser"
     };
     let stream_caps = if is_h264 {
-        "video/x-h264,stream-format=byte-stream"
+        "video/x-h264,stream-format=byte-stream,alignment=au"
     } else {
-        "video/x-h265,stream-format=byte-stream"
+        "video/x-h265,stream-format=byte-stream,alignment=au"
     };
     let codec_name = if is_h264 { "H264" } else { "H265" };
     let depay = if is_h264 { "rtph264depay" } else { "rtph265depay" };
