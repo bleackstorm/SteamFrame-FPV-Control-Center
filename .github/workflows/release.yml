@@ -98,9 +98,44 @@ jobs:
           name: firmware-rp2350
           path: dist/firmware/*.uf2
 
+  build-android-arm64:
+    name: Build Android APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Ensure Android SDK 36 & Build Tools
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" >/dev/null
+      - name: Build Rust native library (arm64-v8a)
+        run: |
+          mkdir -p android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a --platform 31 -o android/app/src/main/jniLibs build -p fpv-android-ffi --release
+      - name: Build & package Android APK
+        run: |
+          (cd android && ./gradlew assembleDebug)
+          mkdir -p dist/android
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+            "dist/android/steamframe-fpv-${GITHUB_REF_NAME}-android-arm64.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: steamframe-fpv-android-arm64
+          path: dist/android/*.apk
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-linux-x86_64, build-linux-arm64, build-firmware-rp2350]
+    needs: [build-linux-x86_64, build-linux-arm64, build-firmware-rp2350, build-android-arm64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
