@@ -247,9 +247,9 @@ impl TelemetryReceiver {
                 }
             }
             109 => {
-                // MAVLink RADIO_STATUS: 255 = valeur inconnue
+                // MAVLink RADIO_STATUS: 0 ou 255 = valeur inconnue / non renseignée (évite d'écraser le LQ CRSF ELRS par 0 %)
                 let rssi = padded[4];
-                if rssi != u8::MAX {
+                if rssi > 0 && rssi != u8::MAX {
                     st.link_quality_pct = rssi.min(100);
                 }
                 let remrssi = padded[5];

@@ -98,19 +98,43 @@ class LowLatencyVideoDecoder(private val context: Context) {
         return MediaCodec.createDecoderByType(mime)
     }
 
-    private fun initCodecLocked(targetSurface: Surface) {
-        try {
-            val mc = createBestLowLatencyDecoder(mimeType)
-            val format = MediaFormat.createVideoFormat(mimeType, 1280, 720).apply {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                setInteger(MediaFormat.KEY_PRIORITY, 0) // Temps réel
-                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+    private fun configureDecoder(targetSurface: Surface, useVendorLowLatency: Boolean): MediaCodec {
+        val mc = if (useVendorLowLatency) {
+            createBestLowLatencyDecoder(mimeType)
+        } else {
+            MediaCodec.createDecoderByType(mimeType)
+        }
+        val format = MediaFormat.createVideoFormat(mimeType, 1280, 720).apply {
+            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 0) // Temps réel
+            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            if (useVendorLowLatency) {
                 // Clés matérielles Qualcomm (Snapdragon 8 Gen 1 / Tab S8 Ultra) : zéro buffering + sortie en ordre de décodage
                 setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                 setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
             }
+        }
+        try {
             mc.configure(format, targetSurface, null, 0)
             mc.start()
+            return mc
+        } catch (e: Exception) {
+            try {
+                mc.release()
+            } catch (_: Exception) {
+            }
+            throw e
+        }
+    }
+
+    private fun initCodecLocked(targetSurface: Surface) {
+        try {
+            val mc = try {
+                configureDecoder(targetSurface, useVendorLowLatency = true)
+            } catch (e: Exception) {
+                Log.w(TAG, "Config vendor low-latency rejetée (${e.message}), repli MediaCodec standard")
+                configureDecoder(targetSurface, useVendorLowLatency = false)
+            }
             codec = mc
             codecConfigured = true
             awaitingKeyframe = true
