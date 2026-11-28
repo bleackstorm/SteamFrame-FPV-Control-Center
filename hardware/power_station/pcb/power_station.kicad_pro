@@ -1,0 +1,58 @@
+{
+  "board": {
+    "3dviewports": [],
+    "design_settings": {
+      "defaults": {
+        "board_outline_line_width": 0.1,
+        "copper_line_width": 0.25,
+        "silk_line_width": 0.15
+      },
+      "rules": {
+        "min_clearance": 0.25,
+        "min_track_width": 0.25,
+        "min_via_annular_width": 0.15,
+        "min_via_diameter": 0.6
+      }
+    },
+    "layer_presets": []
+  },
+  "meta": {
+    "filename": "power_station.kicad_pro",
+    "version": 1
+  },
+  "net_settings": {
+    "classes": [
+      {
+        "clearance": 0.3,
+        "name": "Default",
+        "track_width": 0.3,
+        "via_diameter": 0.6,
+        "via_drill": 0.3
+      },
+      {
+        "clearance": 0.4,
+        "name": "Power",
+        "track_width": 2.5,
+        "via_diameter": 1.2,
+        "via_drill": 0.6
+      }
+    ],
+    "netclass_assignments": {
+      "+24V_IN": [
+        "Power"
+      ],
+      "+24V_FUSED": [
+        "Power"
+      ],
+      "+24V_SW": [
+        "Power"
+      ],
+      "+12V_VRX": [
+        "Power"
+      ],
+      "GND": [
+        "Power"
+      ]
+    }
+  }
+}
