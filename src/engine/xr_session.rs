@@ -1,4 +1,4 @@
-use crate::dome_projection::{DomeWarpLut, ProjectionMode};
+use crate::dome_projection::{DomeWarpLut, ProjectionMode, VrLockMode};
 use crate::dvr::DvrMode;
 use crate::engine::{
     compose_osd_and_publish, handle_dvr_lifecycle, sync_head_tracker, sync_telemetry_receiver,
@@ -10,7 +10,7 @@ use crate::video_usb::{nv12_to_rgba_or_bgra, DmaBufFrame, PixelFormat, UsbVideoR
 use crate::vulkan_warp::GpuImageEnhanceParams;
 use crate::vulkan_xr::VulkanXrContext;
 use anyhow::{Context, Result};
-use glam::{EulerRot, Quat};
+use glam::{EulerRot, Quat, Vec3};
 use openxr as xr;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -300,6 +300,8 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
     let mut fps_timer = Instant::now();
     let mut last_frame_id: u64 = 0;
     let mut last_proj_label = initial_proj.label();
+    let mut spatial_anchor = SpatialAnchorState::default();
+    let mut last_spatial_tick: Option<Instant> = None;
 
     let loop_res: Result<()> = (|| {
         'xr_loop: while (!ctx.shared.stop_flag.load(Ordering::Relaxed)
@@ -493,16 +495,35 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                     }
                 };
             let mut current_pose = HeadPoseSample::default();
+            let now_spatial = Instant::now();
+            let spatial_dt = last_spatial_tick
+                .map(|t| now_spatial.saturating_duration_since(t).as_secs_f32())
+                .unwrap_or(1.0 / 90.0);
+            last_spatial_tick = Some(now_spatial);
 
-            if location
+            let orientation_valid = location
                 .location_flags
-                .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
-            {
+                .contains(xr::SpaceLocationFlags::ORIENTATION_VALID);
+            let position_valid = location
+                .location_flags
+                .contains(xr::SpaceLocationFlags::POSITION_VALID);
+
+            let recenter_now = ctx.shared.recenter_flag.swap(false, Ordering::AcqRel);
+            let head_pose_local = if orientation_valid {
                 let q = location.pose.orientation;
-                let quat = Quat::from_xyzw(q.x, q.y, q.z, q.w);
+                let quat = Quat::from_xyzw(q.x, q.y, q.z, q.w).normalize();
+                let pos = if position_valid {
+                    Vec3::new(
+                        location.pose.position.x,
+                        location.pose.position.y,
+                        location.pose.position.z,
+                    )
+                } else {
+                    Vec3::ZERO
+                };
 
                 if let Some(ref mut ht) = ctx.head_tracker_opt.inner {
-                    if first_pose || ctx.shared.recenter_flag.swap(false, Ordering::Relaxed) {
+                    if first_pose || recenter_now {
                         ht.recenter(quat);
                         first_pose = false;
                     }
@@ -517,7 +538,18 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                         current_pose = sample;
                     }
                 }
-            }
+                Some((quat, pos))
+            } else {
+                None
+            };
+
+            let layer_pose = spatial_anchor.update(
+                cur_opt.vr_lock_mode,
+                cur_opt.vr_hud_smoothing,
+                head_pose_local,
+                recenter_now,
+                spatial_dt,
+            );
 
             if !xr_frame_state.should_render {
                 frame_stream.end(
@@ -843,6 +875,12 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
             let max_vert_rad = std::f32::consts::FRAC_PI_2 - 0.01;
             let half_vert_fov_rad = ((horizontal_fov_rad / aspect) * 0.5).clamp(0.1, max_vert_rad);
             let screen_height_m = safe_width_m / aspect;
+            let layer_space = if layer_pose.use_local_space {
+                &local_space
+            } else {
+                &view_space
+            };
+            let video_center_pose = layer_pose.center_pose();
 
             // Préparer l'éventuelle couche 1 OSD/Menu transparente (légèrement devant la vidéo)
             let osd_quad_opt = if osd_layer_active && vk_xr.has_uploaded_osd {
@@ -856,17 +894,10 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                     let hud_h = hud_w / aspect;
                     xr::CompositionLayerQuad::new()
                         .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
-                        .space(&view_space)
+                        .space(layer_space)
                         .eye_visibility(xr::EyeVisibility::BOTH)
                         .sub_image(osd_sub)
-                        .pose(xr::Posef {
-                            orientation: xr::Quaternionf::IDENTITY,
-                            position: xr::Vector3f {
-                                x: 0.0,
-                                y: 0.0,
-                                z: -hud_dist,
-                            },
-                        })
+                        .pose(layer_pose.quad_pose(hud_dist))
                         .size(xr::Extent2Df {
                             width: hud_w,
                             height: hud_h,
@@ -914,19 +945,19 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                 match active_proj {
                     ProjectionMode::Dome140 => {
                         let left_layer = xr::CompositionLayerEquirect2KHR::new()
-                            .space(&view_space)
+                            .space(layer_space)
                             .eye_visibility(xr::EyeVisibility::LEFT)
                             .sub_image(sub_left)
-                            .pose(xr::Posef::IDENTITY)
+                            .pose(video_center_pose)
                             .radius(safe_distance_m)
                             .central_horizontal_angle(horizontal_fov_rad)
                             .upper_vertical_angle(sbs_half_vert)
                             .lower_vertical_angle(-sbs_half_vert);
                         let right_layer = xr::CompositionLayerEquirect2KHR::new()
-                            .space(&view_space)
+                            .space(layer_space)
                             .eye_visibility(xr::EyeVisibility::RIGHT)
                             .sub_image(sub_right)
-                            .pose(xr::Posef::IDENTITY)
+                            .pose(video_center_pose)
                             .radius(safe_distance_m)
                             .central_horizontal_angle(horizontal_fov_rad)
                             .upper_vertical_angle(sbs_half_vert)
@@ -947,18 +978,18 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                     }
                     ProjectionMode::Cylinder140 => {
                         let left_layer = xr::CompositionLayerCylinderKHR::new()
-                            .space(&view_space)
+                            .space(layer_space)
                             .eye_visibility(xr::EyeVisibility::LEFT)
                             .sub_image(sub_left)
-                            .pose(xr::Posef::IDENTITY)
+                            .pose(video_center_pose)
                             .radius(safe_distance_m)
                             .central_angle(horizontal_fov_rad)
                             .aspect_ratio(sbs_aspect);
                         let right_layer = xr::CompositionLayerCylinderKHR::new()
-                            .space(&view_space)
+                            .space(layer_space)
                             .eye_visibility(xr::EyeVisibility::RIGHT)
                             .sub_image(sub_right)
-                            .pose(xr::Posef::IDENTITY)
+                            .pose(video_center_pose)
                             .radius(safe_distance_m)
                             .central_angle(horizontal_fov_rad)
                             .aspect_ratio(sbs_aspect);
@@ -977,26 +1008,19 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                         }
                     }
                     ProjectionMode::FlatQuad => {
-                        let pose = xr::Posef {
-                            orientation: xr::Quaternionf::IDENTITY,
-                            position: xr::Vector3f {
-                                x: 0.0,
-                                y: 0.0,
-                                z: -safe_distance_m,
-                            },
-                        };
+                        let pose = layer_pose.quad_pose(safe_distance_m);
                         let sz = xr::Extent2Df {
                             width: safe_width_m,
                             height: sbs_screen_h,
                         };
                         let left_layer = xr::CompositionLayerQuad::new()
-                            .space(&view_space)
+                            .space(layer_space)
                             .eye_visibility(xr::EyeVisibility::LEFT)
                             .sub_image(sub_left)
                             .pose(pose)
                             .size(sz);
                         let right_layer = xr::CompositionLayerQuad::new()
-                            .space(&view_space)
+                            .space(layer_space)
                             .eye_visibility(xr::EyeVisibility::RIGHT)
                             .sub_image(sub_right)
                             .pose(pose)
@@ -1020,10 +1044,10 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                 match active_proj {
                     ProjectionMode::Dome140 => {
                         let video_layer = xr::CompositionLayerEquirect2KHR::new()
-                            .space(&view_space)
+                            .space(layer_space)
                             .eye_visibility(xr::EyeVisibility::BOTH)
                             .sub_image(sub_image)
-                            .pose(xr::Posef::IDENTITY)
+                            .pose(video_center_pose)
                             .radius(safe_distance_m)
                             .central_horizontal_angle(horizontal_fov_rad)
                             .upper_vertical_angle(half_vert_fov_rad)
@@ -1044,10 +1068,10 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                     }
                     ProjectionMode::Cylinder140 => {
                         let video_layer = xr::CompositionLayerCylinderKHR::new()
-                            .space(&view_space)
+                            .space(layer_space)
                             .eye_visibility(xr::EyeVisibility::BOTH)
                             .sub_image(sub_image)
-                            .pose(xr::Posef::IDENTITY)
+                            .pose(video_center_pose)
                             .radius(safe_distance_m)
                             .central_angle(horizontal_fov_rad)
                             .aspect_ratio(aspect);
@@ -1067,17 +1091,10 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                     }
                     ProjectionMode::FlatQuad => {
                         let video_layer = xr::CompositionLayerQuad::new()
-                            .space(&view_space)
+                            .space(layer_space)
                             .eye_visibility(xr::EyeVisibility::BOTH)
                             .sub_image(sub_image)
-                            .pose(xr::Posef {
-                                orientation: xr::Quaternionf::IDENTITY,
-                                position: xr::Vector3f {
-                                    x: 0.0,
-                                    y: 0.0,
-                                    z: -safe_distance_m,
-                                },
-                            })
+                            .pose(layer_pose.quad_pose(safe_distance_m))
                             .size(xr::Extent2Df {
                                 width: safe_width_m,
                                 height: screen_height_m,
@@ -1137,3 +1154,194 @@ fn resolve_projection(
 
 #[allow(dead_code)]
 fn _unused_check(_: OsdExtraOptions) {}
+
+/// Extrait uniquement la rotation horizontale (Yaw autour de +Y, pitch=0, roll=0)
+/// pour maintenir l'horizon parfaitement de niveau en mode World-Locked (`LOCAL`).
+pub(crate) fn yaw_only_quat(q: Quat) -> Quat {
+    let fwd = q * Vec3::NEG_Z;
+    let horiz = Vec3::new(fwd.x, 0.0, fwd.z);
+    if horiz.length_squared() > 1e-6 {
+        let yaw = (-horiz.x).atan2(-horiz.z);
+        Quat::from_rotation_y(yaw)
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Pose d'ancrage calculée pour soumettre les couches OpenXR (Vidéo + OSD / Menu VR).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LayerFramePose {
+    pub use_local_space: bool,
+    pub orientation: Quat,
+    pub position: Vec3,
+}
+
+impl LayerFramePose {
+    pub const VIEW_IDENTITY: Self = Self {
+        use_local_space: false,
+        orientation: Quat::IDENTITY,
+        position: Vec3::ZERO,
+    };
+
+    /// Pose du centre de la sphère / du cylindre dans l'espace cible.
+    pub fn center_pose(self) -> xr::Posef {
+        xr::Posef {
+            orientation: xr::Quaternionf {
+                x: self.orientation.x,
+                y: self.orientation.y,
+                z: self.orientation.z,
+                w: self.orientation.w,
+            },
+            position: xr::Vector3f {
+                x: self.position.x,
+                y: self.position.y,
+                z: self.position.z,
+            },
+        }
+    }
+
+    /// Pose d'un Quad placé à `distance_m` devant l'origine de ce repère (axe `-Z` local).
+    pub fn quad_pose(self, distance_m: f32) -> xr::Posef {
+        let p = self.position + self.orientation * Vec3::new(0.0, 0.0, -distance_m);
+        xr::Posef {
+            orientation: xr::Quaternionf {
+                x: self.orientation.x,
+                y: self.orientation.y,
+                z: self.orientation.z,
+                w: self.orientation.w,
+            },
+            position: xr::Vector3f {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+            },
+        }
+    }
+}
+
+/// État persistant d'ancrage spatial (`Head`, `World` Yaw-only, `Smooth` SLERP).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpatialAnchorState {
+    last_mode: Option<VrLockMode>,
+    world_anchor: Option<(Quat, Vec3)>,
+    smooth_pose: Option<(Quat, Vec3)>,
+}
+
+impl SpatialAnchorState {
+    pub fn update(
+        &mut self,
+        mode: VrLockMode,
+        smoothing: f32,
+        head_pose_local: Option<(Quat, Vec3)>,
+        recenter_now: bool,
+        dt_secs: f32,
+    ) -> LayerFramePose {
+        let mode_changed = self.last_mode != Some(mode);
+        self.last_mode = Some(mode);
+
+        match mode {
+            VrLockMode::Head => LayerFramePose::VIEW_IDENTITY,
+            VrLockMode::World => {
+                if let Some((head_ori, head_pos)) = head_pose_local {
+                    if mode_changed || recenter_now || self.world_anchor.is_none() {
+                        self.world_anchor = Some((yaw_only_quat(head_ori), head_pos));
+                    }
+                }
+                if let Some((ori, pos)) = self.world_anchor {
+                    LayerFramePose {
+                        use_local_space: true,
+                        orientation: ori,
+                        position: pos,
+                    }
+                } else {
+                    LayerFramePose::VIEW_IDENTITY
+                }
+            }
+            VrLockMode::Smooth => {
+                if let Some((head_ori, head_pos)) = head_pose_local {
+                    let s = smoothing.clamp(0.0, 1.0);
+                    if mode_changed || recenter_now || self.smooth_pose.is_none() || s <= 0.001 {
+                        self.smooth_pose = Some((head_ori, head_pos));
+                    } else if let Some((cur_ori, cur_pos)) = self.smooth_pose {
+                        let dt = dt_secs.clamp(0.001, 0.1);
+                        let tau = 0.02 + s * s * 0.48;
+                        let alpha = (1.0 - (-dt / tau).exp()).clamp(0.0, 1.0);
+                        let next_ori = cur_ori.slerp(head_ori, alpha).normalize();
+                        let next_pos = cur_pos.lerp(head_pos, alpha);
+                        self.smooth_pose = Some((next_ori, next_pos));
+                    }
+                }
+                if let Some((ori, pos)) = self.smooth_pose {
+                    LayerFramePose {
+                        use_local_space: true,
+                        orientation: ori,
+                        position: pos,
+                    }
+                } else {
+                    LayerFramePose::VIEW_IDENTITY
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::FRAC_PI_2;
+
+    #[test]
+    fn test_yaw_only_quat_keeps_horizon_level() {
+        // Tête tournée à 90° gauche + 25° vers le haut + 15° de roulis
+        let tilted = Quat::from_euler(
+            EulerRot::YXZ,
+            FRAC_PI_2,
+            25.0_f32.to_radians(),
+            15.0_f32.to_radians(),
+        );
+        let yq = yaw_only_quat(tilted);
+        let fwd = yq * Vec3::NEG_Z;
+        let up = yq * Vec3::Y;
+        assert!(fwd.y.abs() < 1e-4, "horizon doit rester horizontal: {:?}", fwd);
+        assert!((fwd.x - (-1.0)).abs() < 1e-3, "yaw 90° gauche attendu: {:?}", fwd);
+        assert!((up - Vec3::Y).length() < 1e-4, "vecteur haut inchangé: {:?}", up);
+    }
+
+    #[test]
+    fn test_spatial_anchor_world_captures_on_enter_and_recenter() {
+        let mut st = SpatialAnchorState::default();
+        let head1 = (
+            Quat::from_rotation_y(FRAC_PI_2),
+            Vec3::new(0.1, 1.5, -0.2),
+        );
+        let p1 = st.update(VrLockMode::World, 0.35, Some(head1), false, 0.011);
+        assert!(p1.use_local_space);
+        assert!((p1.position - head1.1).length() < 1e-5);
+
+        // Tourner la tête ne doit PAS bouger l'ancre en mode World
+        let head2 = (Quat::IDENTITY, Vec3::new(0.5, 1.6, 0.0));
+        let p2 = st.update(VrLockMode::World, 0.35, Some(head2), false, 0.011);
+        assert!((p2.position - head1.1).length() < 1e-5);
+        assert!((p2.orientation.dot(p1.orientation)).abs() > 0.9999);
+
+        // Tare HT recentre immédiatement sur head2
+        let p3 = st.update(VrLockMode::World, 0.35, Some(head2), true, 0.011);
+        assert!((p3.position - head2.1).length() < 1e-5);
+        assert!((p3.orientation * Vec3::NEG_Z - Vec3::NEG_Z).length() < 1e-4);
+    }
+
+    #[test]
+    fn test_spatial_anchor_smooth_interpolates_gradually() {
+        let mut st = SpatialAnchorState::default();
+        let start = (Quat::IDENTITY, Vec3::ZERO);
+        let target = (Quat::from_rotation_y(FRAC_PI_2), Vec3::new(1.0, 0.0, 0.0));
+
+        let p0 = st.update(VrLockMode::Smooth, 0.6, Some(start), false, 0.011);
+        assert!(p0.use_local_space);
+        let p1 = st.update(VrLockMode::Smooth, 0.6, Some(target), false, 0.016);
+        // Doit avoir avancé partiellement (ni figé, ni téléporté)
+        assert!(p1.position.x > 0.01 && p1.position.x < 0.95);
+        let fwd1 = p1.orientation * Vec3::NEG_Z;
+        assert!(fwd1.x < -0.01 && fwd1.z < -0.01);
+    }
+}

@@ -4,20 +4,34 @@ pub use fpv_core::telemetry::{TelemetryReceiver, TelemetryState};
 pub use osd::{OsdExtraOptions, OsdOverlay, VrMenuPage, VrMenuRenderData};
 
 /// Tampon de formatage rapide sur la pile pour éliminer toute allocation sur le tas dans l'OSD
-pub(super) struct StackStr<const N: usize> {
+#[derive(Debug, Clone, Copy)]
+pub struct StackStr<const N: usize> {
     buf: [u8; N],
     len: usize,
 }
 
 impl<const N: usize> StackStr<N> {
     #[inline]
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self { buf: [0u8; N], len: 0 }
     }
 
     #[inline]
-    pub(super) fn as_str(&self) -> &str {
+    pub fn from_truncated(s: &str) -> Self {
+        let mut out = Self::new();
+        let _ = std::fmt::Write::write_str(&mut out, s);
+        out
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> Default for StackStr<N> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -61,10 +75,13 @@ mod tests {
         let mut menu = VrMenuRenderData {
             page: VrMenuPage::Main,
             selected_idx: 0,
+            profile_name: StackStr::from_truncated("Buggy 4S"),
             control_source: ControlSource::SteamController,
             head_tracking_on: true,
             telemetry_osd_on: true,
             projection_label: "DOME 140",
+            vr_lock_label: "WORLD",
+            vr_hud_smoothing_pct: 35,
             screen_distance_m: 1.6,
             lens_k1: -0.14,
             camera_fov_deg: 140.0,
@@ -73,7 +90,7 @@ mod tests {
             vibration_pct: 100,
             wifi_channel: 161,
             quit_confirm_pending: false,
-            feedback_msg: Some(("TARE HT OK", false)),
+            feedback_msg: Some((StackStr::from_truncated("TARE HT OK"), false)),
         };
         OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
         let center_idx = ((720 / 2) * 1280 + (1280 / 2)) * 4;
