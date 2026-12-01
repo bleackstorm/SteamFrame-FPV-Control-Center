@@ -36,15 +36,15 @@ pub(super) const INPUT_PROP_ACCELEROMETER: usize = 6;
 pub(super) const VALVE_VENDOR_ID: u16 = 0x28de;
 pub(super) const O_NONBLOCK_FLAG: i32 = 0x800; // O_NONBLOCK sur Linux x86_64 et aarch64
 
-// Plages de gaz progressives identiques au firmware RP2350 (g29_crsf.ino) — WLToys 144010
-pub(super) const GAZ_AVANT_MIN: u16 = 1105;
+// Plages de gaz progressives identiques au firmware RP2350 (g29_crsf.ino)
+pub(super) const GAZ_AVANT_MIN: u16 = 1065;
 pub(super) const GAZ_AVANT_MAX_PAR_VITESSE: [u16; 3] = [
-    1160, // 1ère vitesse (Manœuvre)
-    1250, // 2ème vitesse (Normale)
-    1400, // 3ème vitesse (Rapide)
+    1100, // 1ère vitesse (Manœuvre)
+    1150, // 2ème vitesse (Normale)
+    1220, // 3ème vitesse (Rapide)
 ];
-pub(super) const GAZ_ARRIERE_MIN: u16 = 875;
-pub(super) const GAZ_ARRIERE_MAX: u16 = 750;
+pub(super) const GAZ_ARRIERE_MIN: u16 = 905;
+pub(super) const GAZ_ARRIERE_MAX: u16 = 800;
 
 /// Bornes CRSF configurables de la boîte séquentielle (marche avant 1/2/3 et marche arrière R).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
