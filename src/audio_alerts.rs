@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -123,7 +123,8 @@ pub fn synthesize_alert_pcm_s16le(kind: AudioAlertKind, volume_pct: u8) -> Vec<u
         .iter()
         .map(|seg| ((seg.duration_ms as u64 * AUDIO_SAMPLE_RATE as u64) / 1000) as usize)
         .sum();
-    let mut bytes = Vec::with_capacity(total_samples * 2);
+    let tail_silence = ((AUDIO_SAMPLE_RATE as usize) * 10) / 1000; // 10 ms anti-clic en fin de salve
+    let mut bytes = Vec::with_capacity((total_samples + tail_silence) * 2);
     let fade_samples = ((AUDIO_SAMPLE_RATE as usize) * 5) / 1000; // 5 ms attack/release
 
     for seg in pattern {
@@ -147,6 +148,7 @@ pub fn synthesize_alert_pcm_s16le(kind: AudioAlertKind, volume_pct: u8) -> Vec<u
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
     }
+    bytes.resize(bytes.len() + tail_silence * 2, 0);
     bytes
 }
 
@@ -177,7 +179,7 @@ pub struct AudioAlertEngine {
     enabled: Arc<AtomicBool>,
     volume_pct: Arc<AtomicU8>,
     tracker: Mutex<AlertTracker>,
-    tx: Mutex<Option<SyncSender<(AudioAlertKind, u8)>>>,
+    tx: OnceLock<SyncSender<(AudioAlertKind, u8)>>,
 }
 
 impl AudioAlertEngine {
@@ -186,7 +188,7 @@ impl AudioAlertEngine {
             enabled: Arc::new(AtomicBool::new(initial_enabled)),
             volume_pct: Arc::new(AtomicU8::new(initial_volume_pct.min(100))),
             tracker: Mutex::new(AlertTracker::default()),
-            tx: Mutex::new(None),
+            tx: OnceLock::new(),
         }
     }
 
@@ -223,10 +225,16 @@ impl AudioAlertEngine {
                 return;
             }
         }
-        self.ensure_worker_started();
-        if let Some(ref sender) = *self.tx.lock() {
-            let _ = sender.try_send((kind, vol));
-        }
+        let sender = self.tx.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<(AudioAlertKind, u8)>(8);
+            let _ = thread::Builder::new()
+                .name("audio-alerts".to_string())
+                .spawn(move || {
+                    audio_worker_loop(rx);
+                });
+            tx
+        });
+        let _ = sender.try_send((kind, vol));
     }
 
     /// Évalue les transitions d'armement et les seuils télémétriques (batterie LiPo + LQ < 50 %)
@@ -271,22 +279,6 @@ impl AudioAlertEngine {
                 self.trigger(AudioAlertKind::LinkQualityLow);
             }
         }
-    }
-
-    fn ensure_worker_started(&self) {
-        let mut guard = self.tx.lock();
-        if guard.is_some() {
-            return;
-        }
-        let (tx, rx) = mpsc::sync_channel::<(AudioAlertKind, u8)>(8);
-        *guard = Some(tx);
-        drop(guard);
-
-        let _ = thread::Builder::new()
-            .name("audio-alerts".to_string())
-            .spawn(move || {
-                audio_worker_loop(rx);
-            });
     }
 }
 
@@ -334,7 +326,9 @@ fn audio_worker_loop(rx: mpsc::Receiver<(AudioAlertKind, u8)>) {
         if pcm.is_empty() {
             continue;
         }
-        let mut buf = gst::Buffer::with_size(pcm.len()).unwrap_or_else(|_| gst::Buffer::new());
+        let Ok(mut buf) = gst::Buffer::with_size(pcm.len()) else {
+            continue;
+        };
         if let Some(buf_ref) = buf.get_mut() {
             if let Ok(mut map) = buf_ref.map_writable() {
                 map.as_mut_slice().copy_from_slice(&pcm);
