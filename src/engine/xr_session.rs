@@ -511,13 +511,21 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
             let recenter_now = ctx.shared.recenter_flag.swap(false, Ordering::AcqRel);
             let head_pose_local = if orientation_valid {
                 let q = location.pose.orientation;
-                let quat = Quat::from_xyzw(q.x, q.y, q.z, q.w).normalize();
+                let quat = safe_normalize_quat(
+                    Quat::from_xyzw(q.x, q.y, q.z, q.w),
+                    Quat::IDENTITY,
+                );
                 let pos = if position_valid {
-                    Vec3::new(
+                    let candidate = Vec3::new(
                         location.pose.position.x,
                         location.pose.position.y,
                         location.pose.position.z,
-                    )
+                    );
+                    if candidate.is_finite() {
+                        candidate
+                    } else {
+                        Vec3::ZERO
+                    }
                 } else {
                     Vec3::ZERO
                 };
@@ -1155,6 +1163,16 @@ fn resolve_projection(
 #[allow(dead_code)]
 fn _unused_check(_: OsdExtraOptions) {}
 
+/// Normalise un quaternion en protégeant contre les quaternions nuls ou non-finis (`NaN`/`Inf`).
+#[inline]
+fn safe_normalize_quat(q: Quat, fallback: Quat) -> Quat {
+    if q.is_finite() && q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        fallback
+    }
+}
+
 /// Extrait uniquement la rotation horizontale (Yaw autour de +Y, pitch=0, roll=0)
 /// pour maintenir l'horizon parfaitement de niveau en mode World-Locked (`LOCAL`).
 pub(crate) fn yaw_only_quat(q: Quat) -> Quat {
@@ -1225,6 +1243,7 @@ pub(crate) struct SpatialAnchorState {
     last_mode: Option<VrLockMode>,
     world_anchor: Option<(Quat, Vec3)>,
     smooth_pose: Option<(Quat, Vec3)>,
+    pending_recenter: bool,
 }
 
 impl SpatialAnchorState {
@@ -1238,13 +1257,20 @@ impl SpatialAnchorState {
     ) -> LayerFramePose {
         let mode_changed = self.last_mode != Some(mode);
         self.last_mode = Some(mode);
+        if recenter_now {
+            self.pending_recenter = true;
+        }
 
         match mode {
-            VrLockMode::Head => LayerFramePose::VIEW_IDENTITY,
+            VrLockMode::Head => {
+                self.pending_recenter = false;
+                LayerFramePose::VIEW_IDENTITY
+            }
             VrLockMode::World => {
                 if let Some((head_ori, head_pos)) = head_pose_local {
-                    if mode_changed || recenter_now || self.world_anchor.is_none() {
+                    if mode_changed || self.pending_recenter || self.world_anchor.is_none() {
                         self.world_anchor = Some((yaw_only_quat(head_ori), head_pos));
+                        self.pending_recenter = false;
                     }
                 }
                 if let Some((ori, pos)) = self.world_anchor {
@@ -1259,14 +1285,28 @@ impl SpatialAnchorState {
             }
             VrLockMode::Smooth => {
                 if let Some((head_ori, head_pos)) = head_pose_local {
-                    let s = smoothing.clamp(0.0, 1.0);
-                    if mode_changed || recenter_now || self.smooth_pose.is_none() || s <= 0.001 {
+                    let s = if smoothing.is_finite() {
+                        smoothing.clamp(0.0, 1.0)
+                    } else {
+                        0.35
+                    };
+                    if mode_changed
+                        || self.pending_recenter
+                        || self.smooth_pose.is_none()
+                        || s <= 0.001
+                    {
                         self.smooth_pose = Some((head_ori, head_pos));
+                        self.pending_recenter = false;
                     } else if let Some((cur_ori, cur_pos)) = self.smooth_pose {
-                        let dt = dt_secs.clamp(0.001, 0.1);
+                        let dt = if dt_secs.is_finite() {
+                            dt_secs.clamp(0.001, 0.1)
+                        } else {
+                            1.0 / 90.0
+                        };
                         let tau = 0.02 + s * s * 0.48;
                         let alpha = (1.0 - (-dt / tau).exp()).clamp(0.0, 1.0);
-                        let next_ori = cur_ori.slerp(head_ori, alpha).normalize();
+                        let next_ori =
+                            safe_normalize_quat(cur_ori.slerp(head_ori, alpha), head_ori);
                         let next_pos = cur_pos.lerp(head_pos, alpha);
                         self.smooth_pose = Some((next_ori, next_pos));
                     }

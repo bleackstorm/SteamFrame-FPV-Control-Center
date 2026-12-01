@@ -737,6 +737,9 @@ impl EngineControlHandle {
             (VrMenuPage::Advanced, 8) => {
                 if is_activate {
                     let next = !self.shared.audio_alerts.is_enabled();
+                    if next && self.shared.audio_alerts.volume_pct() == 0 {
+                        self.shared.audio_alerts.set_volume_pct(70);
+                    }
                     self.set_audio_alerts_enabled(next);
                     if next {
                         self.trigger_audio_test_beep();

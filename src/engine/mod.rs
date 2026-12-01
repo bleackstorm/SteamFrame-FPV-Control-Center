@@ -664,7 +664,7 @@ fn sync_controller_status(
     if active_src == ControlSource::SteamController {
         let hub_failsafe = !g29_snapshot.is_live() || g29_snapshot.failsafe;
         let mut hud = ctrl_state.to_hud_g29_state(hub_failsafe);
-        hud.vrx = g29_snapshot.vrx.clone();
+        hud.vrx = g29_snapshot.vrx;
         hud
     } else {
         g29_snapshot.clone()
