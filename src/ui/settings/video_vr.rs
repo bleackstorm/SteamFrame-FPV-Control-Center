@@ -76,6 +76,45 @@ self.render_settings_card(
                                         }),
                                     )),
                             ))
+                            // Mode d'ancrage spatial VR (Head / World / Smooth)
+                            .child(self.render_setting_row(
+                                "Ancrage Spatial VR (Vidéo + OSD)",
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(self.render_selectable_pill(
+                                        "pill_lock_head",
+                                        "Head (VIEW)",
+                                        !self.cfg.vr_lock_mode.eq_ignore_ascii_case("world")
+                                            && !self.cfg.vr_lock_mode.eq_ignore_ascii_case("smooth"),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cfg.vr_lock_mode = "head".into();
+                                            this.sync_optical_params();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.render_selectable_pill(
+                                        "pill_lock_world",
+                                        "World (LOCAL Yaw)",
+                                        self.cfg.vr_lock_mode.eq_ignore_ascii_case("world"),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cfg.vr_lock_mode = "world".into();
+                                            this.sync_optical_params();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.render_selectable_pill(
+                                        "pill_lock_smooth",
+                                        "Smooth (SLERP)",
+                                        self.cfg.vr_lock_mode.eq_ignore_ascii_case("smooth"),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cfg.vr_lock_mode = "smooth".into();
+                                            this.sync_optical_params();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ))
                             // Champ de vision, Lentille k1/k2 et Distance virtuelle (réglables à chaud en VR)
                             .child(self.render_setting_row(
                                 "Optique & Écran VR (Réglage à chaud)",
@@ -133,6 +172,23 @@ self.render_settings_card(
                                                 .round()
                                                 / 10.0)
                                                 .clamp(0.8, 4.0);
+                                        },
+                                        cx,
+                                    ))
+                                    .child(self.render_optical_stepper_row(
+                                        "opt_smooth",
+                                        "Amorti Smooth",
+                                        format!(
+                                            "{:.0}%",
+                                            self.cfg.vr_hud_smoothing.clamp(0.0, 1.0) * 100.0
+                                        ),
+                                        |cfg, step| {
+                                            cfg.vr_hud_smoothing = (((cfg.vr_hud_smoothing
+                                                + step * 0.05)
+                                                * 100.0)
+                                                .round()
+                                                / 100.0)
+                                                .clamp(0.0, 1.0);
                                         },
                                         cx,
                                     )),

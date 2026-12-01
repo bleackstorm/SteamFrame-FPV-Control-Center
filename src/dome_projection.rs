@@ -27,6 +27,50 @@ impl ProjectionMode {
     }
 }
 
+/// Mode d'ancrage spatial des couches VR (Vidéo + OSD / Menu VR).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VrLockMode {
+    /// Verrouillé sur la tête (`VIEW`) — suit instantanément les mouvements.
+    #[default]
+    Head,
+    /// Ancré dans l'espace (`LOCAL`) — orientation Yaw uniquement, horizon droit, recentré sur Tare HT.
+    World,
+    /// Suivi amorti (`LOCAL` + SLERP) — réduit les micro-vibrations et la cinétose.
+    Smooth,
+}
+
+impl VrLockMode {
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "world" | "local" => Self::World,
+            "smooth" | "slerp" => Self::Smooth,
+            _ => Self::Head,
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Head => "head",
+            Self::World => "world",
+            Self::Smooth => "smooth",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Head => "HEAD",
+            Self::World => "WORLD",
+            Self::Smooth => "SMOOTH",
+        }
+    }
+
+    pub fn cycle(self, step: i32) -> Self {
+        const MODES: [VrLockMode; 3] = [VrLockMode::Head, VrLockMode::World, VrLockMode::Smooth];
+        let idx = MODES.iter().position(|&m| m == self).unwrap_or(0) as isize;
+        MODES[(idx + step as isize).rem_euclid(MODES.len() as isize) as usize]
+    }
+}
+
 /// Table de correspondance (LUT) précalculée pour corriger la distorsion en barillet
 /// de la lentille M12 140° de l'Eachine Sphere Link et la projeter sur le dôme VR.
 pub struct DomeWarpLut {
