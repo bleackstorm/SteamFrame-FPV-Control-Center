@@ -264,6 +264,14 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false)]
     pub gst_latency_trace: bool,
 
+    /// Active les alertes sonores dans le casque (batterie, LQ < 50%, armement, DVR)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub audio_alerts_enabled: bool,
+
+    /// Volume des alertes sonores dans le casque (0 = muet, 1..=100%)
+    #[arg(long, default_value_t = 70)]
+    pub audio_volume_pct: u8,
+
     /// Chemin du fichier journal d'erreurs et de diagnostic
     #[arg(long, default_value = "steamframe_fpv.log")]
     pub log_file: String,
@@ -660,7 +668,9 @@ impl AppConfig {
              video_sharpness = {:.3}\n\
              horizon_stabilization = {}\n\
              stereo_sbs = {}\n\
-             zero_copy_dmabuf = {}\n",
+             zero_copy_dmabuf = {}\n\
+             audio_alerts_enabled = {}\n\
+             audio_volume_pct = {}\n",
             esc(&self.usb_video_mode),
             esc(&self.uvc_device),
             esc(&self.usb_bind_ip),
@@ -721,6 +731,8 @@ impl AppConfig {
             self.horizon_stabilization,
             self.stereo_sbs,
             self.zero_copy_dmabuf,
+            self.audio_alerts_enabled,
+            self.audio_volume_pct,
         )
     }
 
@@ -870,6 +882,8 @@ impl AppConfig {
         load_parse!(horizon_stabilization);
         load_parse!(stereo_sbs);
         load_parse!(zero_copy_dmabuf);
+        load_parse!(audio_alerts_enabled);
+        load_parse!(audio_volume_pct);
 
         // Sécurité bornes numériques
         self.video_width = self.video_width.clamp(320, 3840);
@@ -879,6 +893,7 @@ impl AppConfig {
         self.screen_distance_m = self.screen_distance_m.clamp(0.5, 5.0);
         self.vr_hud_smoothing = self.vr_hud_smoothing.clamp(0.0, 1.0);
         self.controller_vibration = self.controller_vibration.min(100);
+        self.audio_volume_pct = self.audio_volume_pct.min(100);
         self.controller_throttle_expo = self.controller_throttle_expo.clamp(0.0, 0.8);
         self.battery_cells = self.battery_cells.min(6);
         self.battery_warn_cell_v = self.battery_warn_cell_v.clamp(3.0, 4.2);

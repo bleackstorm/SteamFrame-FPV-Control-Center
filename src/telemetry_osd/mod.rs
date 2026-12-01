@@ -88,6 +88,8 @@ mod tests {
             dvr_recording: false,
             gear_3_max: 1220,
             vibration_pct: 100,
+            audio_alerts_on: true,
+            audio_volume_pct: 70,
             wifi_channel: 161,
             quit_confirm_pending: false,
             feedback_msg: Some((StackStr::from_truncated("TARE HT OK"), false)),

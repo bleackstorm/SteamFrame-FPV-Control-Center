@@ -1,5 +1,6 @@
 use super::radxa_ssh::spawn_apply_radxa_channel;
 use super::types::{DvrConfig, EngineSharedState, LiveOpticalParams};
+use crate::audio_alerts::AudioAlertKind;
 use crate::config::{AppConfig, VehicleProfile};
 use crate::controller::{ControlSource, GearSpeedLimits};
 use crate::dome_projection::{ProjectionMode, VrLockMode};
@@ -77,6 +78,8 @@ impl EngineControlHandle {
                 cfg.battery_cells = bat_cells;
                 cfg.battery_warn_cell_v = bat_warn;
                 cfg.battery_crit_cell_v = bat_crit;
+                cfg.audio_alerts_enabled = self.shared.audio_alerts.is_enabled();
+                cfg.audio_volume_pct = self.shared.audio_alerts.volume_pct();
                 Some(cfg.clone())
             } else {
                 None
@@ -731,6 +734,24 @@ impl EngineControlHandle {
                 let next = (cur + step * 10).clamp(0, 100) as u8;
                 self.set_controller_vibration_pct(next);
             }
+            (VrMenuPage::Advanced, 8) => {
+                if is_activate {
+                    let next = !self.shared.audio_alerts.is_enabled();
+                    self.set_audio_alerts_enabled(next);
+                    if next {
+                        self.trigger_audio_test_beep();
+                    }
+                    self.shared
+                        .vr_menu_state
+                        .lock()
+                        .set_feedback(if next { "AUDIO : ON" } else { "AUDIO : OFF" }, false);
+                } else {
+                    let cur = self.shared.audio_alerts.volume_pct() as i32;
+                    let next = (cur + step * 10).clamp(0, 100) as u8;
+                    self.shared.audio_alerts.set_enabled(next > 0);
+                    self.set_audio_volume_pct(next);
+                }
+            }
             (VrMenuPage::Advanced, _) => {
                 if is_activate {
                     let (ch, ip_str) = {
@@ -792,6 +813,8 @@ impl EngineControlHandle {
                 .controller_vibration_pct
                 .load(Ordering::Relaxed)
                 .min(100),
+            audio_alerts_on: self.shared.audio_alerts.is_enabled(),
+            audio_volume_pct: self.shared.audio_alerts.volume_pct(),
             wifi_channel,
             quit_confirm_pending,
             feedback_msg,
@@ -825,6 +848,20 @@ impl EngineControlHandle {
         self.shared
             .replay_save_requested
             .store(true, Ordering::Release);
+    }
+
+    pub fn set_audio_alerts_enabled(&self, enabled: bool) {
+        self.shared.audio_alerts.set_enabled(enabled);
+        self.persist_live_config();
+    }
+
+    pub fn set_audio_volume_pct(&self, pct: u8) {
+        self.shared.audio_alerts.set_volume_pct(pct.min(100));
+        self.persist_live_config();
+    }
+
+    pub fn trigger_audio_test_beep(&self) {
+        self.shared.audio_alerts.trigger(AudioAlertKind::TestBeep);
     }
 }
 
