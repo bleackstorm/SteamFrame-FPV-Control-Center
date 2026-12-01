@@ -816,12 +816,12 @@ mod tests {
         assert_eq!(throttle_to_crsf(1.0, 0.05, false, 2, def), (100, CRSF_CHANNEL_MID));
         // Point mort N : toujours au neutre
         assert_eq!(throttle_to_crsf(1.0, 0.05, true, 0, def), (100, CRSF_CHANNEL_MID));
-        // 1ère vitesse plein gaz -> 1100
-        assert_eq!(throttle_to_crsf(1.0, 0.05, true, 1, def), (100, 1100));
-        // 3ème vitesse plein gaz -> 1220
-        assert_eq!(throttle_to_crsf(1.0, 0.05, true, 3, def), (100, 1220));
-        // Marche arrière plein gaz -> 800
-        assert_eq!(throttle_to_crsf(1.0, 0.05, true, -1, def), (100, 800));
+        // 1ère vitesse plein gaz -> 1160
+        assert_eq!(throttle_to_crsf(1.0, 0.05, true, 1, def), (100, 1160));
+        // 3ème vitesse plein gaz -> 1400
+        assert_eq!(throttle_to_crsf(1.0, 0.05, true, 3, def), (100, 1400));
+        // Marche arrière plein gaz -> 750
+        assert_eq!(throttle_to_crsf(1.0, 0.05, true, -1, def), (100, 750));
         // Valeurs personnalisées
         let custom = GearSpeedLimits {
             forward_min: 1080,
@@ -856,7 +856,7 @@ mod tests {
         );
         check_crc(
             encode_gears_command(GearSpeedLimits::default()),
-            "$GEARS,1065,1100,1150,1220,905,800",
+            "$GEARS,1105,1160,1250,1400,875,750",
         );
     }
 

@@ -491,7 +491,7 @@ self.render_settings_card(
                                                         this.reset_gear_speed_limits();
                                                         cx.notify();
                                                     }))
-                                                    .child("↺ Valeurs par défaut (1065 / 1100-1150-1220 / 905-800)"),
+                                                    .child("↺ Valeurs par défaut (1105 / 1160-1250-1400 / 875-750)"),
                                             ),
                                     ),
                             ))
