@@ -12,6 +12,7 @@ pub use types::{
 };
 pub use vr_menu::VrMenuState;
 
+use crate::audio_alerts::{AudioAlertEngine, AudioAlertKind};
 use crate::config::AppConfig;
 use crate::controller::{
     ControlSource, GearSpeedLimits, SteamControllerConfig, SteamControllerWorker,
@@ -86,6 +87,7 @@ impl FpvEngineController {
             replay_buffer: Arc::new(ReplayRingBuffer::default()),
             replay_save_requested: Arc::new(AtomicBool::new(false)),
             battery_params: Arc::new(Mutex::new((0, 3.5, 3.3))),
+            audio_alerts: Arc::new(AudioAlertEngine::new(true, 70)),
         });
 
         Self {
@@ -188,6 +190,8 @@ impl FpvEngineController {
             cfg.battery_warn_cell_v,
             cfg.battery_crit_cell_v,
         );
+        self.shared.audio_alerts.set_enabled(cfg.audio_alerts_enabled);
+        self.shared.audio_alerts.set_volume_pct(cfg.audio_volume_pct);
         *self.shared.persisted_cfg.lock() = Some(cfg.clone());
         *self.shared.gear_speed_limits.lock() = GearSpeedLimits {
             forward_min: cfg.gaz_avant_min,
@@ -486,6 +490,7 @@ pub fn handle_dvr_lifecycle(ctx: &mut EngineWorkerRefs<'_>) {
                         }
                     }
                     ctx.shared.dvr_recording_flag.store(true, Ordering::Release);
+                    ctx.shared.audio_alerts.trigger(AudioAlertKind::DvrStart);
                     let mut mon = ctx.shared.monitor.lock();
                     mon.dvr_recording = true;
                     mon.dvr_file_path = recorder.file_path().to_string_lossy().to_string();
@@ -518,6 +523,7 @@ pub fn handle_dvr_lifecycle(ctx: &mut EngineWorkerRefs<'_>) {
                 ctx.shared
                     .dvr_recording_flag
                     .store(false, Ordering::Release);
+                ctx.shared.audio_alerts.trigger(AudioAlertKind::DvrStop);
                 {
                     let mut mon = ctx.shared.monitor.lock();
                     mon.dvr_recording = false;
@@ -560,6 +566,7 @@ pub fn handle_dvr_lifecycle(ctx: &mut EngineWorkerRefs<'_>) {
         let codec = ctx.cfg.codec.clone();
         let replay_buf = Arc::clone(&ctx.shared.replay_buffer);
         let monitor = Arc::clone(&ctx.shared.monitor);
+        let audio = Arc::clone(&ctx.shared.audio_alerts);
         monitor.lock().replay_status_text = "Export Replay 30s en cours...".to_string();
         if let Ok(h) = thread::Builder::new()
             .name("dvr-instant-replay".into())
@@ -571,6 +578,7 @@ pub fn handle_dvr_lifecycle(ctx: &mut EngineWorkerRefs<'_>) {
                         .unwrap_or_default();
                     monitor.lock().replay_status_text =
                         format!("Replay OK : {} ({:.1}s, {} pkts)", fname, dur_s, pkts);
+                    audio.trigger(AudioAlertKind::ReplaySaved);
                 }
                 Err(e) => {
                     log::warn!("[Replay] Impossible d'exporter l'Instant Replay : {}", e);
@@ -721,6 +729,18 @@ pub fn compose_osd_and_publish(
         )
     };
     let (bat_cells, bat_warn, bat_crit) = *ctx.shared.battery_params.lock();
+    ctx.shared.audio_alerts.evaluate_live_alerts(
+        hud_ctrl_snapshot.armed,
+        telem_snapshot.is_live(),
+        telem_snapshot.cell_voltage_v(bat_cells),
+        bat_warn,
+        bat_crit,
+        if telem_snapshot.is_live() {
+            Some(telem_snapshot.link_quality_pct)
+        } else {
+            None
+        },
+    );
     let extra_osd = OsdExtraOptions {
         battery_cells: bat_cells,
         battery_warn_cell_v: bat_warn,

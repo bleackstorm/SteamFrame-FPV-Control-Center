@@ -1,4 +1,5 @@
 use super::vr_menu::VrMenuState;
+use crate::audio_alerts::AudioAlertEngine;
 use crate::config::AppConfig;
 use crate::controller::{ControlSource, GearSpeedLimits, SteamControllerState};
 use crate::dome_projection::{ProjectionMode, VrLockMode};
@@ -159,6 +160,8 @@ pub struct EngineSharedState {
     pub replay_save_requested: Arc<AtomicBool>,
     /// Paramètres batterie live : `(cells, warn_cell_v, crit_cell_v)`
     pub battery_params: Arc<Mutex<(u8, f32, f32)>>,
+    /// Moteur d'alertes audio PCM non-bloquant (GStreamer `appsrc ! autoaudiosink`)
+    pub audio_alerts: Arc<AudioAlertEngine>,
 }
 
 

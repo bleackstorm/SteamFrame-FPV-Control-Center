@@ -363,6 +363,99 @@ self.render_settings_card(
                                     .text_xs()
                                     .text_color(rgb(COLOR_TEXT_MAIN))
                                     .child(format!("0.0.0.0:{}", self.cfg.telemetry_udp_port)),
+                            ))
+                            .child(self.render_setting_row(
+                                "Alertes Audio Casque (Batterie / LQ / Armement / DVR)",
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.render_selectable_pill(
+                                        "pill_audio_on",
+                                        "🔊 Activées",
+                                        self.cfg.audio_alerts_enabled,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cfg.audio_alerts_enabled = true;
+                                            this.controls.set_audio_alerts_enabled(true);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.render_selectable_pill(
+                                        "pill_audio_off",
+                                        "🔇 Muet",
+                                        !self.cfg.audio_alerts_enabled,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.cfg.audio_alerts_enabled = false;
+                                            this.controls.set_audio_alerts_enabled(false);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("btn_audio_vol_down")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(COLOR_SURFACE_ELEVATED))
+                                            .border_1()
+                                            .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(COLOR_TEXT_MAIN))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = this.cfg.audio_volume_pct.saturating_sub(10);
+                                                this.cfg.audio_volume_pct = next;
+                                                this.controls.set_audio_volume_pct(next);
+                                                cx.notify();
+                                            }))
+                                            .child("-10%"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(COLOR_CYAN))
+                                            .child(format!("{}%", self.cfg.audio_volume_pct)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn_audio_vol_up")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(COLOR_SURFACE_ELEVATED))
+                                            .border_1()
+                                            .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(COLOR_TEXT_MAIN))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = (this.cfg.audio_volume_pct + 10).min(100);
+                                                this.cfg.audio_volume_pct = next;
+                                                this.controls.set_audio_volume_pct(next);
+                                                cx.notify();
+                                            }))
+                                            .child("+10%"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn_audio_test_beep")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(COLOR_CYAN))
+                                            .text_color(rgb(0x000000))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, _cx| {
+                                                this.controls.trigger_audio_test_beep();
+                                            }))
+                                            .child("🔔 Tester Bip"),
+                                    ),
                             )),
                     )
     }
