@@ -233,6 +233,40 @@ impl SteamFrameGpuiApp {
                                 COLOR_ORANGE
                             },
                         )
+                    })
+                    .child({
+                        let vrx = &self.latest_g29.vrx;
+                        let (vrx_val, vrx_sub, vrx_col) = if !vrx.is_live() {
+                            (
+                                "HORS LIGNE".to_string(),
+                                "En attente $VRX Radxa...".to_string(),
+                                COLOR_TEXT_MUTED,
+                            )
+                        } else {
+                            let temp_txt = if vrx.temp_c >= 0.0 {
+                                format!("{:.1}°C", vrx.temp_c)
+                            } else {
+                                "N/A".to_string()
+                            };
+                            let col = if vrx.is_overheating() || vrx.fec_lost > 0 {
+                                COLOR_RED
+                            } else if vrx.temp_c >= 65.0 {
+                                COLOR_ORANGE
+                            } else {
+                                COLOR_CYAN
+                            };
+                            (
+                                format!("{} • {}/{} dBm", temp_txt, vrx.rssi_a_dbm, vrx.rssi_b_dbm),
+                                format!(
+                                    "FEC R:{} L:{} • {:.1} Mbps",
+                                    vrx.fec_recovered,
+                                    vrx.fec_lost,
+                                    vrx.bitrate_kbps as f32 / 1000.0
+                                ),
+                                col,
+                            )
+                        };
+                        self.render_stat_box("📡 VRX RADXA / WFB", &vrx_val, &vrx_sub, vrx_col)
                     }),
             )
             // Double Panneau : Suivi de Tête & Radio

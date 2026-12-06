@@ -8,18 +8,22 @@ via l'interface USB Gadget RNDIS (usb0) sans aucune dépendance externe (stdlib 
 import errno
 import fcntl
 import glob
+import json
 import os
 import select
 import socket
 import sys
 import termios
 import time
-from typing import Optional
+from typing import Any, Optional
 
 BAUD_RATE = termios.B460800
 BIND_IP = os.environ.get("STEAMFRAME_BIND_IP", "192.168.1.1")
 CASQUE_IP = os.environ.get("STEAMFRAME_CASQUE_IP", "192.168.1.10")
 UDP_PORT = int(os.environ.get("STEAMFRAME_G29_PORT", "14552"))
+WFB_STATS_PORT = int(os.environ.get("WFB_STATS_PORT", "8003"))
+VRX_PUBLISH_INTERVAL_S = 0.5
+THERMAL_ZONE_PATH = "/sys/class/thermal/thermal_zone0/temp"
 MAX_SERIAL_RX_BUF = 4096
 MAX_SERIAL_TX_BUF = 4096
 
@@ -159,6 +163,148 @@ def extract_outbound_serial_lines(serial_rx_buf: bytearray, max_buf: int = MAX_S
     return out
 
 
+def read_soc_temp_c(path: str = THERMAL_ZONE_PATH) -> float:
+    """Lit la température du SoC Radxa (en °C) depuis sysfs, ou -1.0 si indisponible."""
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            raw = f.read().strip()
+        val = float(raw)
+        return val / 1000.0 if val > 200.0 else val
+    except (OSError, ValueError):
+        return -1.0
+
+
+def parse_wfb_json_line(raw_line: str) -> Optional[dict[str, int]]:
+    """Extrait RSSI antennes, FEC réparés/perdus et débit kbps depuis une ligne JSON `wfb_rx`."""
+    try:
+        obj: Any = json.loads(raw_line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("type") not in (None, "rx"):
+        return None
+
+    rssi_vals: list[int] = []
+    ant_stats = obj.get("rx_ant_stats")
+    if isinstance(ant_stats, dict):
+        for entry in ant_stats.values():
+            if isinstance(entry, list) and len(entry) >= 3:
+                try:
+                    rssi_vals.append(int(entry[2]))
+                except (TypeError, ValueError):
+                    pass
+            elif isinstance(entry, dict) and "rssi_avg" in entry:
+                try:
+                    rssi_vals.append(int(entry["rssi_avg"]))
+                except (TypeError, ValueError):
+                    pass
+    rssi_a = rssi_vals[0] if len(rssi_vals) >= 1 else int(obj.get("rssi_a", -127))
+    rssi_b = rssi_vals[1] if len(rssi_vals) >= 2 else int(obj.get("rssi_b", -127))
+
+    packets = obj.get("packets")
+    fec_rec = 0
+    fec_lost = 0
+    kbps = 0
+    if isinstance(packets, dict):
+        def _delta(key: str) -> int:
+            v = packets.get(key)
+            if isinstance(v, list) and v:
+                return int(v[0])
+            if isinstance(v, (int, float)):
+                return int(v)
+            return 0
+
+        fec_rec = max(0, _delta("fec_rec"))
+        fec_lost = max(0, _delta("lost"))
+        incoming_bytes = max(0, _delta("incoming_bytes") or _delta("out_bytes"))
+        kbps = (incoming_bytes * 8) // 1000
+    else:
+        fec_rec = max(0, int(obj.get("fec_rec", 0)))
+        fec_lost = max(0, int(obj.get("fec_lost", 0)))
+        kbps = max(0, int(obj.get("kbps", 0)))
+
+    return {
+        "rssi_a": max(-127, min(0, rssi_a)),
+        "rssi_b": max(-127, min(0, rssi_b)),
+        "fec_rec": fec_rec,
+        "fec_lost": fec_lost,
+        "kbps": kbps,
+    }
+
+
+def format_vrx_line(
+    temp_c: float,
+    rssi_a: int,
+    rssi_b: int,
+    fec_rec: int,
+    fec_lost: int,
+    kbps: int,
+) -> bytes:
+    return f"$VRX,{temp_c:.1f},{rssi_a},{rssi_b},{fec_rec},{fec_lost},{kbps}\n".encode("ascii")
+
+
+class WfbStatsPoller:
+    """Client TCP non-bloquant vers l'API stats JSON locale de `wfb_rx` (port 8003)."""
+
+    def __init__(self, port: int = WFB_STATS_PORT) -> None:
+        self.port = port
+        self.sock: Optional[socket.socket] = None
+        self.buf = ""
+        self.last_connect_try = 0.0
+        self.latest: dict[str, int] = {
+            "rssi_a": -127,
+            "rssi_b": -127,
+            "fec_rec": 0,
+            "fec_lost": 0,
+            "kbps": 0,
+        }
+
+    def _close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            self.buf = ""
+
+    def poll(self, now: float) -> dict[str, int]:
+        if self.sock is None:
+            if now - self.last_connect_try >= 2.0:
+                self.last_connect_try = now
+                try:
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.setblocking(False)
+                    err = s.connect_ex(("127.0.0.1", self.port))
+                    if err in (0, errno.EINPROGRESS, errno.EALREADY):
+                        self.sock = s
+                    else:
+                        s.close()
+                except OSError:
+                    pass
+            return self.latest
+
+        try:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                self._close()
+                return self.latest
+            self.buf += chunk.decode("utf-8", errors="ignore")
+            if len(self.buf) > 16384:
+                self.buf = self.buf[-4096:]
+            while "\n" in self.buf:
+                line, self.buf = self.buf.split("\n", 1)
+                parsed = parse_wfb_json_line(line.strip())
+                if parsed is not None:
+                    self.latest = parsed
+        except BlockingIOError:
+            pass
+        except OSError:
+            self._close()
+        return self.latest
+
+
 def main() -> None:
     sock, bound_ip = bind_udp_socket()
     print(
@@ -172,6 +318,8 @@ def main() -> None:
     last_casque_addr = (CASQUE_IP, UDP_PORT)
     last_udp_err_log = 0.0
     last_serial_scan = 0.0
+    last_vrx_publish = 0.0
+    wfb_poller = WfbStatsPoller()
 
     while True:
         if serial_fd is None:
@@ -264,6 +412,25 @@ def main() -> None:
                     close_serial(serial_fd)
                     serial_fd = None
                     print("[radxa_g29_relay] Liaison RP2350 perdue, attente reconnexion...", flush=True)
+
+        # 4. Publication périodique (2 Hz) des stats VRX Radxa ($VRX : température SoC + wfb_rx)
+        now_vrx = time.monotonic()
+        if now_vrx - last_vrx_publish >= VRX_PUBLISH_INTERVAL_S:
+            last_vrx_publish = now_vrx
+            stats = wfb_poller.poll(now_vrx)
+            temp_c = read_soc_temp_c()
+            vrx_line = format_vrx_line(
+                temp_c,
+                stats["rssi_a"],
+                stats["rssi_b"],
+                stats["fec_rec"],
+                stats["fec_lost"],
+                stats["kbps"],
+            )
+            try:
+                sock.sendto(vrx_line, last_casque_addr)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

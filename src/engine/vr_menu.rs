@@ -1,3 +1,4 @@
+use crate::config::VehicleProfile;
 use crate::telemetry_osd::VrMenuPage;
 use std::time::{Duration, Instant};
 
@@ -8,10 +9,12 @@ pub struct VrMenuState {
     pub open: bool,
     pub page: VrMenuPage,
     pub selected_idx: usize,
+    pub profiles: Vec<VehicleProfile>,
+    pub profile_idx: usize,
     pub wifi_channel: u16,
     pub radxa_vrx_ip: String,
     pub quit_confirm_until: Option<Instant>,
-    pub feedback: Option<(&'static str, bool, Instant)>,
+    pub feedback: Option<(String, bool, Instant)>,
 }
 
 impl Default for VrMenuState {
@@ -20,6 +23,8 @@ impl Default for VrMenuState {
             open: false,
             page: VrMenuPage::Main,
             selected_idx: 0,
+            profiles: VehicleProfile::builtin_presets(),
+            profile_idx: 0,
             wifi_channel: 161,
             radxa_vrx_ip: "192.168.1.1".to_string(),
             quit_confirm_until: None,
@@ -29,15 +34,54 @@ impl Default for VrMenuState {
 }
 
 impl VrMenuState {
-    pub fn set_feedback(&mut self, msg: &'static str, is_err: bool) {
-        self.feedback = Some((msg, is_err, Instant::now() + Duration::from_millis(2000)));
+    pub fn set_feedback(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.feedback = Some((msg.into(), is_err, Instant::now() + Duration::from_millis(2000)));
     }
 
-    pub fn active_feedback(&self) -> Option<(&'static str, bool)> {
-        match self.feedback {
-            Some((msg, is_err, until)) if Instant::now() < until => Some((msg, is_err)),
+    pub fn active_feedback(&self) -> Option<(&str, bool)> {
+        match &self.feedback {
+            Some((msg, is_err, until)) if Instant::now() < *until => Some((msg.as_str(), *is_err)),
             _ => None,
         }
+    }
+
+    pub fn refresh_profiles(&mut self, active_name: &str) {
+        let all = VehicleProfile::list_all();
+        if !all.is_empty() {
+            self.profiles = all;
+        }
+        if !active_name.is_empty() {
+            if let Some(pos) = self
+                .profiles
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(active_name))
+            {
+                self.profile_idx = pos;
+                return;
+            }
+        }
+        if self.profile_idx >= self.profiles.len() {
+            self.profile_idx = 0;
+        }
+    }
+
+    pub fn selected_profile(&self) -> Option<&VehicleProfile> {
+        self.profiles.get(self.profile_idx)
+    }
+
+    pub fn selected_profile_name(&self) -> &str {
+        self.selected_profile()
+            .map(|p| p.name.as_str())
+            .unwrap_or("DEFAUT")
+    }
+
+    pub fn cycle_profile(&mut self, step: i32) {
+        if self.profiles.is_empty() {
+            return;
+        }
+        let len = self.profiles.len() as isize;
+        self.profile_idx = (self.profile_idx as isize + step as isize).rem_euclid(len) as usize;
+        self.set_feedback("A/CROIX POUR APPLIQUER", false);
     }
 
     pub fn quit_confirm_pending(&self) -> bool {
@@ -65,7 +109,7 @@ impl VrMenuState {
         self.quit_confirm_until = None;
         if self.page == VrMenuPage::Advanced {
             self.page = VrMenuPage::Main;
-            self.selected_idx = 6;
+            self.selected_idx = 7;
             self.feedback = None;
             true
         } else {
@@ -112,13 +156,13 @@ mod tests {
         st.move_selection(1);
         assert_eq!(st.selected_idx, 0);
 
-        // Sous-menu Avancé -> Retour revient sur Main(6) sans fermer
+        // Sous-menu Avancé -> Retour revient sur Main(7) sans fermer
         st.page = VrMenuPage::Advanced;
         st.selected_idx = 2;
         assert!(st.back());
         assert!(st.open);
         assert_eq!(st.page, VrMenuPage::Main);
-        assert_eq!(st.selected_idx, 6);
+        assert_eq!(st.selected_idx, 7);
 
         // Second back ferme le menu
         assert!(!st.back());
@@ -135,5 +179,21 @@ mod tests {
         assert_eq!(st.wifi_channel, 36);
         st.cycle_wifi_channel(-1);
         assert_eq!(st.wifi_channel, 165);
+    }
+
+    #[test]
+    fn test_vr_menu_profile_cycle_and_refresh() {
+        let mut st = VrMenuState::default();
+        assert!(!st.profiles.is_empty());
+        let count = st.profiles.len();
+        let first = st.selected_profile_name().to_string();
+        st.cycle_profile(1);
+        assert_eq!(st.profile_idx, 1 % count);
+        assert!(st.active_feedback().is_some());
+        st.cycle_profile(-1);
+        assert_eq!(st.selected_profile_name(), first);
+
+        st.refresh_profiles("Buggy 4S");
+        assert_eq!(st.selected_profile_name(), "Buggy 4S");
     }
 }

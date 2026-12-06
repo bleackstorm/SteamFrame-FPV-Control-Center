@@ -2,7 +2,7 @@ use super::super::theme::*;
 use super::super::SteamFrameGpuiApp;
 use crate::config::AppConfig;
 use crate::controller::GearSpeedLimits;
-use crate::dome_projection::ProjectionMode;
+use crate::dome_projection::{ProjectionMode, VrLockMode};
 use crate::engine::LiveOpticalParams;
 use crate::nomad_elrs::NomadHeadTracker;
 use gpui::{div, prelude::*, px, rgb, App, Context, ElementId, IntoElement, Window};
@@ -148,6 +148,8 @@ impl SteamFrameGpuiApp {
     pub(super) fn sync_optical_params(&self) {
         self.controls.update_optical_params(LiveOpticalParams {
             projection_mode: ProjectionMode::from_str(&self.cfg.projection_mode),
+            vr_lock_mode: VrLockMode::from_str(&self.cfg.vr_lock_mode),
+            vr_hud_smoothing: self.cfg.vr_hud_smoothing.clamp(0.0, 1.0),
             camera_fov_deg: self.cfg.camera_fov_deg,
             lens_k1: self.cfg.lens_k1,
             lens_k2: self.cfg.lens_k2,

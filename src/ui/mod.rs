@@ -304,6 +304,7 @@ impl SteamFrameGpuiApp {
             self.latest_telem = mon.latest_telemetry.clone();
             if self.latest_g29.connected != mon.latest_g29.connected
                 || self.latest_g29.last_button != mon.latest_g29.last_button
+                || self.latest_g29.vrx.packets_received != mon.latest_g29.vrx.packets_received
                 || (self.active_tab == ActiveTab::Settings
                     && self.latest_g29.packets_received != mon.latest_g29.packets_received)
             {
