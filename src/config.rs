@@ -257,7 +257,7 @@ pub struct AppConfig {
     pub stereo_sbs: bool,
 
     /// Active la négociation zéro-copie DMA-BUF entre décodeur matériel GStreamer et Vulkan
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub zero_copy_dmabuf: bool,
 
     /// Active le traceur de latence GStreamer natif (`GST_TRACERS=latency`) dans les logs

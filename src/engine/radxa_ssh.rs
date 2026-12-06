@@ -10,6 +10,7 @@ pub fn apply_radxa_wifi_channel_ssh(ch: u16, ip: std::net::IpAddr) -> std::resul
     let remote_cmd = format!(
         "ok=0; \
          if [ -f /etc/wifibroadcast.cfg ]; then sed -i 's/^wifi_channel.*/wifi_channel = {ch}/' /etc/wifibroadcast.cfg && ok=1; fi; \
+         if [ -f /etc/wfb.conf ]; then sed -i 's/^channel=.*/channel={ch}/' /etc/wfb.conf && ok=1; fi; \
          for iface in wlan0 wlx*; do if [ -d \"/sys/class/net/$iface\" ]; then iw dev \"$iface\" set channel {ch} HT20 2>/dev/null && ok=1; fi; done; \
          [ \"$ok\" -eq 1 ]"
     );
