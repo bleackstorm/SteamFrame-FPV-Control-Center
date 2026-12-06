@@ -480,15 +480,15 @@ fn select_best_decoder(is_h264: bool, allow_hw: bool) -> (&'static str, &'static
     if allow_hw {
         let candidates: &[(&str, &str)] = if is_h264 {
             &[
-                ("v4l2h264dec", "v4l2h264dec"),
-                ("vah264dec", "vah264dec compliance=flexible"),
-                ("vaapih264dec", "vaapih264dec low-latency=true"),
+                ("v4l2h264dec", "v4l2h264dec qos=false"),
+                ("vah264dec", "vah264dec compliance=flexible qos=false"),
+                ("vaapih264dec", "vaapih264dec low-latency=true qos=false"),
             ]
         } else {
             &[
-                ("v4l2h265dec", "v4l2h265dec"),
-                ("vah265dec", "vah265dec"),
-                ("vaapih265dec", "vaapih265dec low-latency=true"),
+                ("v4l2h265dec", "v4l2h265dec qos=false"),
+                ("vah265dec", "vah265dec qos=false"),
+                ("vaapih265dec", "vaapih265dec low-latency=true qos=false"),
             ]
         };
         for &(factory_name, elem_desc) in candidates {
@@ -500,12 +500,12 @@ fn select_best_decoder(is_h264: bool, allow_hw: bool) -> (&'static str, &'static
     if is_h264 {
         (
             "avdec_h264",
-            "avdec_h264 max-threads=2 thread-type=slice output-corrupt=true",
+            "avdec_h264 max-threads=2 thread-type=slice output-corrupt=true qos=false",
         )
     } else {
         (
             "avdec_h265",
-            "avdec_h265 max-threads=2 thread-type=slice output-corrupt=true",
+            "avdec_h265 max-threads=2 thread-type=slice output-corrupt=true qos=false",
         )
     }
 }
@@ -538,10 +538,13 @@ fn pipeline_description_with_decoder(p: &PipelineParams, decoder_desc: &str) -> 
     let codec_name = if is_h264 { "H264" } else { "H265" };
     let depay = if is_h264 { "rtph264depay" } else { "rtph265depay" };
 
+    // En lien USB-C RNDIS local (Radxa -> Steam Frame, RTT < 1 ms, sans réordonnancement),
+    // on évite `rtpjitterbuffer` pour éliminer son horloge/tampon interne et laisser
+    // `rtph264depay`/`rtph265depay` pousser chaque AU dès le bit Marker RTP (M=1).
+    // Note : on omet `payload=96` car OpenIPC Majestic utilise PT=96 (H.264) ou PT=97 (H.265).
     let depay_and_parse = if p.stream_transport.eq_ignore_ascii_case("rtp") {
         format!(
-            "application/x-rtp,media=video,clock-rate=90000,encoding-name={codec_name},payload=96 ! \
-             rtpjitterbuffer latency=0 drop-on-latency=true ! \
+            "application/x-rtp,media=video,clock-rate=90000,encoding-name={codec_name} ! \
              {depay} ! {parser} config-interval=-1 ! {stream_caps}"
         )
     } else {
@@ -1193,10 +1196,11 @@ mod tests {
     #[test]
     fn test_pipeline_description_rtp_h265() {
         let p = params("rndis", "H265", "rtp", PixelFormat::Rgba);
-        let d = pipeline_description_with_decoder(&p, "vah265dec");
+        let d = pipeline_description_with_decoder(&p, "vah265dec qos=false");
         assert!(d.contains("encoding-name=H265"));
+        assert!(!d.contains("rtpjitterbuffer"));
         assert!(d.contains("rtph265depay ! h265parse"));
-        assert!(d.contains("vah265dec"));
+        assert!(d.contains("vah265dec qos=false"));
     }
 
     #[test]
