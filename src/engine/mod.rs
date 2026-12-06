@@ -12,11 +12,12 @@ pub use types::{
 };
 pub use vr_menu::VrMenuState;
 
+use crate::audio_alerts::{AudioAlertEngine, AudioAlertKind};
 use crate::config::AppConfig;
 use crate::controller::{
     ControlSource, GearSpeedLimits, SteamControllerConfig, SteamControllerWorker,
 };
-use crate::dome_projection::ProjectionMode;
+use crate::dome_projection::{ProjectionMode, VrLockMode};
 use crate::dvr::{DvrContainer, DvrMode, DvrRecorder, ReplayRingBuffer};
 use crate::g29_bridge::{G29BridgeReceiver, G29State};
 use crate::nomad_elrs::{HeadPoseSample, NomadHeadTracker, NomadProtocol};
@@ -43,6 +44,8 @@ impl FpvEngineController {
             screen_distance_m: 1.6,
             screen_width_m: 3.2,
             projection_mode: ProjectionMode::Dome140,
+            vr_lock_mode: VrLockMode::Head,
+            vr_hud_smoothing: 0.35,
             brightness: 0.0,
             contrast: 1.0,
             gamma: 1.0,
@@ -84,6 +87,7 @@ impl FpvEngineController {
             replay_buffer: Arc::new(ReplayRingBuffer::default()),
             replay_save_requested: Arc::new(AtomicBool::new(false)),
             battery_params: Arc::new(Mutex::new((0, 3.5, 3.3))),
+            audio_alerts: Arc::new(AudioAlertEngine::new(true, 70)),
         });
 
         Self {
@@ -186,6 +190,8 @@ impl FpvEngineController {
             cfg.battery_warn_cell_v,
             cfg.battery_crit_cell_v,
         );
+        self.shared.audio_alerts.set_enabled(cfg.audio_alerts_enabled);
+        self.shared.audio_alerts.set_volume_pct(cfg.audio_volume_pct);
         *self.shared.persisted_cfg.lock() = Some(cfg.clone());
         *self.shared.gear_speed_limits.lock() = GearSpeedLimits {
             forward_min: cfg.gaz_avant_min,
@@ -202,6 +208,8 @@ impl FpvEngineController {
             screen_distance_m: cfg.screen_distance_m,
             screen_width_m: cfg.screen_width_m,
             projection_mode: ProjectionMode::from_str(&cfg.projection_mode),
+            vr_lock_mode: VrLockMode::from_str(&cfg.vr_lock_mode),
+            vr_hud_smoothing: cfg.vr_hud_smoothing.clamp(0.0, 1.0),
             brightness: cfg.video_brightness,
             contrast: cfg.video_contrast,
             gamma: cfg.video_gamma,
@@ -482,6 +490,7 @@ pub fn handle_dvr_lifecycle(ctx: &mut EngineWorkerRefs<'_>) {
                         }
                     }
                     ctx.shared.dvr_recording_flag.store(true, Ordering::Release);
+                    ctx.shared.audio_alerts.trigger(AudioAlertKind::DvrStart);
                     let mut mon = ctx.shared.monitor.lock();
                     mon.dvr_recording = true;
                     mon.dvr_file_path = recorder.file_path().to_string_lossy().to_string();
@@ -514,6 +523,7 @@ pub fn handle_dvr_lifecycle(ctx: &mut EngineWorkerRefs<'_>) {
                 ctx.shared
                     .dvr_recording_flag
                     .store(false, Ordering::Release);
+                ctx.shared.audio_alerts.trigger(AudioAlertKind::DvrStop);
                 {
                     let mut mon = ctx.shared.monitor.lock();
                     mon.dvr_recording = false;
@@ -556,6 +566,7 @@ pub fn handle_dvr_lifecycle(ctx: &mut EngineWorkerRefs<'_>) {
         let codec = ctx.cfg.codec.clone();
         let replay_buf = Arc::clone(&ctx.shared.replay_buffer);
         let monitor = Arc::clone(&ctx.shared.monitor);
+        let audio = Arc::clone(&ctx.shared.audio_alerts);
         monitor.lock().replay_status_text = "Export Replay 30s en cours...".to_string();
         if let Ok(h) = thread::Builder::new()
             .name("dvr-instant-replay".into())
@@ -567,6 +578,7 @@ pub fn handle_dvr_lifecycle(ctx: &mut EngineWorkerRefs<'_>) {
                         .unwrap_or_default();
                     monitor.lock().replay_status_text =
                         format!("Replay OK : {} ({:.1}s, {} pkts)", fname, dur_s, pkts);
+                    audio.trigger(AudioAlertKind::ReplaySaved);
                 }
                 Err(e) => {
                     log::warn!("[Replay] Impossible d'exporter l'Instant Replay : {}", e);
@@ -651,7 +663,9 @@ fn sync_controller_status(
 
     if active_src == ControlSource::SteamController {
         let hub_failsafe = !g29_snapshot.is_live() || g29_snapshot.failsafe;
-        ctrl_state.to_hud_g29_state(hub_failsafe)
+        let mut hud = ctrl_state.to_hud_g29_state(hub_failsafe);
+        hud.vrx = g29_snapshot.vrx;
+        hud
     } else {
         g29_snapshot.clone()
     }
@@ -717,6 +731,18 @@ pub fn compose_osd_and_publish(
         )
     };
     let (bat_cells, bat_warn, bat_crit) = *ctx.shared.battery_params.lock();
+    ctx.shared.audio_alerts.evaluate_live_alerts(
+        hud_ctrl_snapshot.armed,
+        telem_snapshot.is_live(),
+        telem_snapshot.cell_voltage_v(bat_cells),
+        bat_warn,
+        bat_crit,
+        if telem_snapshot.is_live() {
+            Some(telem_snapshot.link_quality_pct)
+        } else {
+            None
+        },
+    );
     let extra_osd = OsdExtraOptions {
         battery_cells: bat_cells,
         battery_warn_cell_v: bat_warn,

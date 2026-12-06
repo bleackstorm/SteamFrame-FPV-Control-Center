@@ -1,7 +1,8 @@
 use super::vr_menu::VrMenuState;
+use crate::audio_alerts::AudioAlertEngine;
 use crate::config::AppConfig;
 use crate::controller::{ControlSource, GearSpeedLimits, SteamControllerState};
-use crate::dome_projection::ProjectionMode;
+use crate::dome_projection::{ProjectionMode, VrLockMode};
 use crate::dvr::{DvrContainer, DvrMode, ReplayRingBuffer};
 use crate::g29_bridge::G29State;
 use crate::nomad_elrs::HeadPoseSample;
@@ -30,6 +31,8 @@ pub struct LiveOpticalParams {
     pub screen_distance_m: f32,
     pub screen_width_m: f32,
     pub projection_mode: ProjectionMode,
+    pub vr_lock_mode: VrLockMode,
+    pub vr_hud_smoothing: f32,
     pub brightness: f32,
     pub contrast: f32,
     pub gamma: f32,
@@ -157,6 +160,8 @@ pub struct EngineSharedState {
     pub replay_save_requested: Arc<AtomicBool>,
     /// Paramètres batterie live : `(cells, warn_cell_v, crit_cell_v)`
     pub battery_params: Arc<Mutex<(u8, f32, f32)>>,
+    /// Moteur d'alertes audio PCM non-bloquant (GStreamer `appsrc ! autoaudiosink`)
+    pub audio_alerts: Arc<AudioAlertEngine>,
 }
 
 

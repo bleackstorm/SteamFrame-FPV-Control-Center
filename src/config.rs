@@ -120,6 +120,14 @@ pub struct AppConfig {
     #[arg(long, default_value = "dome")]
     pub projection_mode: String,
 
+    /// Mode d'ancrage spatial VR : "head" (VIEW), "world" (LOCAL ancré Yaw), ou "smooth" (suivi amorti SLERP)
+    #[arg(long, default_value = "head")]
+    pub vr_lock_mode: String,
+
+    /// Facteur d'amortissement du suivi en mode "smooth" (0.0 = quasi instantané, 1.0 = très amorti)
+    #[arg(long, default_value_t = 0.35)]
+    pub vr_hud_smoothing: f32,
+
     /// Champ de vision horizontal (FOV en degrés) de la caméra Eachine Sphere Link
     #[arg(long, default_value_t = 140.0)]
     pub camera_fov_deg: f32,
@@ -249,12 +257,20 @@ pub struct AppConfig {
     pub stereo_sbs: bool,
 
     /// Active la négociation zéro-copie DMA-BUF entre décodeur matériel GStreamer et Vulkan
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub zero_copy_dmabuf: bool,
 
     /// Active le traceur de latence GStreamer natif (`GST_TRACERS=latency`) dans les logs
     #[arg(long, default_value_t = false)]
     pub gst_latency_trace: bool,
+
+    /// Active les alertes sonores dans le casque (batterie, LQ < 50%, armement, DVR)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub audio_alerts_enabled: bool,
+
+    /// Volume des alertes sonores dans le casque (0 = muet, 1..=100%)
+    #[arg(long, default_value_t = 70)]
+    pub audio_volume_pct: u8,
 
     /// Chemin du fichier journal d'erreurs et de diagnostic
     #[arg(long, default_value = "steamframe_fpv.log")]
@@ -276,6 +292,7 @@ pub struct VehicleProfile {
     pub gaz_arriere_min: u16,
     pub gear_reverse_max: u16,
     pub projection_mode: String,
+    pub vr_lock_mode: String,
     pub camera_fov_deg: f32,
     pub lens_k1: f32,
     pub screen_distance_m: f32,
@@ -298,6 +315,7 @@ impl VehicleProfile {
                 gaz_arriere_min: 875,
                 gear_reverse_max: 750,
                 projection_mode: "dome".to_string(),
+                vr_lock_mode: "head".to_string(),
                 camera_fov_deg: 140.0,
                 lens_k1: -0.14,
                 screen_distance_m: 1.6,
@@ -316,6 +334,7 @@ impl VehicleProfile {
                 gaz_arriere_min: 915,
                 gear_reverse_max: 840,
                 projection_mode: "dome".to_string(),
+                vr_lock_mode: "head".to_string(),
                 camera_fov_deg: 140.0,
                 lens_k1: -0.14,
                 screen_distance_m: 1.6,
@@ -334,6 +353,7 @@ impl VehicleProfile {
                 gaz_arriere_min: 905,
                 gear_reverse_max: 780,
                 projection_mode: "dome".to_string(),
+                vr_lock_mode: "head".to_string(),
                 camera_fov_deg: 140.0,
                 lens_k1: -0.14,
                 screen_distance_m: 1.6,
@@ -352,6 +372,7 @@ impl VehicleProfile {
                 gaz_arriere_min: 905,
                 gear_reverse_max: 800,
                 projection_mode: "cylinder".to_string(),
+                vr_lock_mode: "head".to_string(),
                 camera_fov_deg: 150.0,
                 lens_k1: -0.10,
                 screen_distance_m: 1.8,
@@ -374,6 +395,7 @@ impl VehicleProfile {
             gaz_arriere_min: cfg.gaz_arriere_min,
             gear_reverse_max: cfg.gear_reverse_max,
             projection_mode: cfg.projection_mode.clone(),
+            vr_lock_mode: cfg.vr_lock_mode.clone(),
             camera_fov_deg: cfg.camera_fov_deg,
             lens_k1: cfg.lens_k1,
             screen_distance_m: cfg.screen_distance_m,
@@ -394,6 +416,7 @@ impl VehicleProfile {
         cfg.gaz_arriere_min = self.gaz_arriere_min;
         cfg.gear_reverse_max = self.gear_reverse_max;
         cfg.projection_mode = self.projection_mode.clone();
+        cfg.vr_lock_mode = self.vr_lock_mode.clone();
         cfg.camera_fov_deg = self.camera_fov_deg;
         cfg.lens_k1 = self.lens_k1;
         cfg.screen_distance_m = self.screen_distance_m;
@@ -438,6 +461,7 @@ impl VehicleProfile {
              gaz_arriere_min = {}\n\
              gear_reverse_max = {}\n\
              projection_mode = \"{}\"\n\
+             vr_lock_mode = \"{}\"\n\
              camera_fov_deg = {:.2}\n\
              lens_k1 = {:.4}\n\
              screen_distance_m = {:.3}\n\
@@ -454,6 +478,7 @@ impl VehicleProfile {
             self.gaz_arriere_min,
             self.gear_reverse_max,
             self.projection_mode,
+            self.vr_lock_mode,
             self.camera_fov_deg,
             self.lens_k1,
             self.screen_distance_m,
@@ -477,6 +502,7 @@ impl VehicleProfile {
         if let Some(v) = map.get("gaz_arriere_min").and_then(|s| s.parse().ok()) { base.gaz_arriere_min = v; }
         if let Some(v) = map.get("gear_reverse_max").and_then(|s| s.parse().ok()) { base.gear_reverse_max = v; }
         if let Some(v) = map.get("projection_mode") { base.projection_mode = v.clone(); }
+        if let Some(v) = map.get("vr_lock_mode") { base.vr_lock_mode = v.clone(); }
         if let Some(v) = map.get("camera_fov_deg").and_then(|s| s.parse().ok()) { base.camera_fov_deg = v; }
         if let Some(v) = map.get("lens_k1").and_then(|s| s.parse().ok()) { base.lens_k1 = v; }
         if let Some(v) = map.get("screen_distance_m").and_then(|s| s.parse().ok()) { base.screen_distance_m = v; }
@@ -595,6 +621,8 @@ impl AppConfig {
              video_width = {}\n\
              video_height = {}\n\n\
              projection_mode = \"{}\"\n\
+             vr_lock_mode = \"{}\"\n\
+             vr_hud_smoothing = {:.3}\n\
              camera_fov_deg = {:.2}\n\
              lens_k1 = {:.4}\n\
              lens_k2 = {:.4}\n\
@@ -640,7 +668,9 @@ impl AppConfig {
              video_sharpness = {:.3}\n\
              horizon_stabilization = {}\n\
              stereo_sbs = {}\n\
-             zero_copy_dmabuf = {}\n",
+             zero_copy_dmabuf = {}\n\
+             audio_alerts_enabled = {}\n\
+             audio_volume_pct = {}\n",
             esc(&self.usb_video_mode),
             esc(&self.uvc_device),
             esc(&self.usb_bind_ip),
@@ -653,6 +683,8 @@ impl AppConfig {
             self.video_width,
             self.video_height,
             esc(&self.projection_mode),
+            esc(&self.vr_lock_mode),
+            self.vr_hud_smoothing,
             self.camera_fov_deg,
             self.lens_k1,
             self.lens_k2,
@@ -699,6 +731,8 @@ impl AppConfig {
             self.horizon_stabilization,
             self.stereo_sbs,
             self.zero_copy_dmabuf,
+            self.audio_alerts_enabled,
+            self.audio_volume_pct,
         )
     }
 
@@ -796,6 +830,8 @@ impl AppConfig {
         load_parse!(video_height);
 
         load_str!(projection_mode);
+        load_str!(vr_lock_mode);
+        load_parse!(vr_hud_smoothing);
         load_parse!(camera_fov_deg);
         load_parse!(lens_k1);
         load_parse!(lens_k2);
@@ -846,6 +882,8 @@ impl AppConfig {
         load_parse!(horizon_stabilization);
         load_parse!(stereo_sbs);
         load_parse!(zero_copy_dmabuf);
+        load_parse!(audio_alerts_enabled);
+        load_parse!(audio_volume_pct);
 
         // Sécurité bornes numériques
         self.video_width = self.video_width.clamp(320, 3840);
@@ -853,7 +891,9 @@ impl AppConfig {
         self.camera_fov_deg = self.camera_fov_deg.clamp(60.0, 180.0);
         self.lens_k1 = self.lens_k1.clamp(-0.50, 0.25);
         self.screen_distance_m = self.screen_distance_m.clamp(0.5, 5.0);
+        self.vr_hud_smoothing = self.vr_hud_smoothing.clamp(0.0, 1.0);
         self.controller_vibration = self.controller_vibration.min(100);
+        self.audio_volume_pct = self.audio_volume_pct.min(100);
         self.controller_throttle_expo = self.controller_throttle_expo.clamp(0.0, 0.8);
         self.battery_cells = self.battery_cells.min(6);
         self.battery_warn_cell_v = self.battery_warn_cell_v.clamp(3.0, 4.2);
@@ -873,6 +913,8 @@ mod tests {
     fn test_config_toml_roundtrip_and_cli_override() {
         let mut cfg = AppConfig::parse_from(["steamframe-fpv"]);
         cfg.projection_mode = "cylinder".to_string();
+        cfg.vr_lock_mode = "smooth".to_string();
+        cfg.vr_hud_smoothing = 0.55;
         cfg.screen_distance_m = 2.2;
         cfg.lens_k1 = -0.22;
         cfg.camera_fov_deg = 120.0;
@@ -889,6 +931,8 @@ mod tests {
         loaded.apply_saved_map(&map, |id| id == "wifi_channel");
 
         assert_eq!(loaded.projection_mode, "cylinder");
+        assert_eq!(loaded.vr_lock_mode, "smooth");
+        assert!((loaded.vr_hud_smoothing - 0.55).abs() < 0.01);
         assert!((loaded.screen_distance_m - 2.2).abs() < 0.01);
         assert!((loaded.lens_k1 - (-0.22)).abs() < 0.001);
         assert!((loaded.camera_fov_deg - 120.0).abs() < 0.01);
@@ -925,5 +969,13 @@ mod tests {
         assert_eq!(parsed.battery_cells, 4);
         assert_eq!(parsed.gear_3_max, buggy.gear_3_max);
         assert!((parsed.camera_fov_deg - buggy.camera_fov_deg).abs() < 0.01);
+        assert_eq!(parsed.vr_lock_mode, "head");
+
+        // Rétro-compatibilité : un ancien fichier profil sans vr_lock_mode reste valide
+        let legacy_toml = "name = \"Legacy Crawler\"\ncontrol_source = \"g29\"\nbattery_cells = 3\n";
+        let legacy = VehicleProfile::parse_toml(legacy_toml).expect("TOML legacy valide");
+        assert_eq!(legacy.name, "Legacy Crawler");
+        assert_eq!(legacy.vr_lock_mode, "head");
+        assert_eq!(legacy.battery_cells, 3);
     }
 }

@@ -1,10 +1,11 @@
 use super::radxa_ssh::spawn_apply_radxa_channel;
 use super::types::{DvrConfig, EngineSharedState, LiveOpticalParams};
+use crate::audio_alerts::AudioAlertKind;
 use crate::config::{AppConfig, VehicleProfile};
 use crate::controller::{ControlSource, GearSpeedLimits};
-use crate::dome_projection::ProjectionMode;
+use crate::dome_projection::{ProjectionMode, VrLockMode};
 use crate::dvr::{DvrContainer, DvrMode};
-use crate::telemetry_osd::{VrMenuPage, VrMenuRenderData};
+use crate::telemetry_osd::{StackStr, VrMenuPage, VrMenuRenderData};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -60,6 +61,8 @@ impl EngineControlHandle {
                     ProjectionMode::Cylinder140 => "cylinder".to_string(),
                     ProjectionMode::FlatQuad => "flat".to_string(),
                 };
+                cfg.vr_lock_mode = opt.vr_lock_mode.as_config_str().to_string();
+                cfg.vr_hud_smoothing = opt.vr_hud_smoothing.clamp(0.0, 1.0);
                 cfg.camera_fov_deg = opt.camera_fov_deg;
                 cfg.lens_k1 = opt.lens_k1;
                 cfg.lens_k2 = opt.lens_k2;
@@ -75,6 +78,8 @@ impl EngineControlHandle {
                 cfg.battery_cells = bat_cells;
                 cfg.battery_warn_cell_v = bat_warn;
                 cfg.battery_crit_cell_v = bat_crit;
+                cfg.audio_alerts_enabled = self.shared.audio_alerts.is_enabled();
+                cfg.audio_volume_pct = self.shared.audio_alerts.volume_pct();
                 Some(cfg.clone())
             } else {
                 None
@@ -122,6 +127,7 @@ impl EngineControlHandle {
         {
             let mut opt = self.shared.optical_params.lock();
             opt.projection_mode = ProjectionMode::from_str(&profile.projection_mode);
+            opt.vr_lock_mode = VrLockMode::from_str(&profile.vr_lock_mode);
             opt.camera_fov_deg = profile.camera_fov_deg;
             opt.lens_k1 = profile.lens_k1;
             opt.screen_distance_m = profile.screen_distance_m;
@@ -444,7 +450,21 @@ impl EngineControlHandle {
     }
 
     pub fn toggle_vr_menu(&self) -> bool {
-        let open = self.shared.vr_menu_state.lock().toggle();
+        let active_name = self
+            .shared
+            .persisted_cfg
+            .lock()
+            .as_ref()
+            .map(|c| c.active_profile.clone())
+            .unwrap_or_default();
+        let open = {
+            let mut st = self.shared.vr_menu_state.lock();
+            let is_open = st.toggle();
+            if is_open {
+                st.refresh_profiles(&active_name);
+            }
+            is_open
+        };
         log::info!(
             "[Menu VR] {}",
             if open { "Ouvert dans le casque" } else { "Fermé" }
@@ -498,6 +518,44 @@ impl EngineControlHandle {
 
         match (page, idx) {
             (VrMenuPage::Main, 0) => {
+                if is_activate {
+                    let selected = self
+                        .shared
+                        .vr_menu_state
+                        .lock()
+                        .selected_profile()
+                        .cloned();
+                    if let Some(profile) = selected {
+                        match self.apply_vehicle_profile(&profile) {
+                            Ok(()) => {
+                                let toast = format!(
+                                    "PROFIL : {}",
+                                    profile
+                                        .name
+                                        .chars()
+                                        .take(24)
+                                        .map(|c| c.to_ascii_uppercase())
+                                        .collect::<String>()
+                                );
+                                self.shared
+                                    .vr_menu_state
+                                    .lock()
+                                    .set_feedback(toast, false);
+                            }
+                            Err(_) => {
+                                self.trigger_controller_rumble_test();
+                                self.shared
+                                    .vr_menu_state
+                                    .lock()
+                                    .set_feedback("DESARMER AVANT PROFIL", true);
+                            }
+                        }
+                    }
+                } else {
+                    self.shared.vr_menu_state.lock().cycle_profile(step);
+                }
+            }
+            (VrMenuPage::Main, 1) => {
                 let target = match self.active_control_source() {
                     ControlSource::G29 => ControlSource::SteamController,
                     ControlSource::SteamController => ControlSource::G29,
@@ -508,14 +566,16 @@ impl EngineControlHandle {
                         .vr_menu_state
                         .lock()
                         .set_feedback("SOURCE CHANGEE", false),
-                    Err(_) => self
-                        .shared
-                        .vr_menu_state
-                        .lock()
-                        .set_feedback("DESARMER D'ABORD!", true),
+                    Err(_) => {
+                        self.trigger_controller_rumble_test();
+                        self.shared
+                            .vr_menu_state
+                            .lock()
+                            .set_feedback("DESARMER D'ABORD!", true);
+                    }
                 }
             }
-            (VrMenuPage::Main, 1) => {
+            (VrMenuPage::Main, 2) => {
                 if !is_activate {
                     return;
                 }
@@ -525,7 +585,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback("TARE HT OK", false);
             }
-            (VrMenuPage::Main, 2) => {
+            (VrMenuPage::Main, 3) => {
                 let mut opt = self.shared.optical_params.lock();
                 opt.projection_mode = match (opt.projection_mode, step > 0) {
                     (ProjectionMode::Dome140, true) | (ProjectionMode::FlatQuad, false) => {
@@ -545,7 +605,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback("PROJECTION MAJ", false);
             }
-            (VrMenuPage::Main, 3) => {
+            (VrMenuPage::Main, 4) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.screen_distance_m =
@@ -554,14 +614,14 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Main, 4) => {
+            (VrMenuPage::Main, 5) => {
                 let next = self.toggle_telemetry();
                 self.shared
                     .vr_menu_state
                     .lock()
                     .set_feedback(if next { "OSD: ON" } else { "OSD: OFF" }, false);
             }
-            (VrMenuPage::Main, 5) => {
+            (VrMenuPage::Main, 6) => {
                 if !is_activate {
                     return;
                 }
@@ -571,7 +631,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback(if rec { "DVR DEMARRE" } else { "DVR ARRETE" }, false);
             }
-            (VrMenuPage::Main, 6) => {
+            (VrMenuPage::Main, 7) => {
                 if !is_activate {
                     return;
                 }
@@ -614,10 +674,32 @@ impl EngineControlHandle {
                 }
                 let mut st = self.shared.vr_menu_state.lock();
                 st.page = VrMenuPage::Main;
-                st.selected_idx = 6;
+                st.selected_idx = 7;
                 st.feedback = None;
             }
             (VrMenuPage::Advanced, 1) => {
+                let next_mode = {
+                    let mut opt = self.shared.optical_params.lock();
+                    opt.vr_lock_mode = opt.vr_lock_mode.cycle(step);
+                    opt.vr_lock_mode
+                };
+                log::info!("[Menu VR] Ancrage spatial VR : {}", next_mode.label());
+                self.persist_live_config();
+                self.shared
+                    .vr_menu_state
+                    .lock()
+                    .set_feedback(format!("ANCRAGE : {}", next_mode.label()), false);
+            }
+            (VrMenuPage::Advanced, 2) => {
+                {
+                    let mut opt = self.shared.optical_params.lock();
+                    opt.vr_hud_smoothing =
+                        ((opt.vr_hud_smoothing + step as f32 * 0.05) * 100.0).round() / 100.0;
+                    opt.vr_hud_smoothing = opt.vr_hud_smoothing.clamp(0.0, 1.0);
+                }
+                self.persist_live_config();
+            }
+            (VrMenuPage::Advanced, 3) => {
                 let next = !self.shared.head_tracking_enabled_flag.load(Ordering::Acquire);
                 self.set_head_tracking_enabled(next);
                 self.shared
@@ -625,7 +707,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback(if next { "SUIVI HT: ON" } else { "SUIVI HT: OFF" }, false);
             }
-            (VrMenuPage::Advanced, 2) => {
+            (VrMenuPage::Advanced, 4) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.lens_k1 = ((opt.lens_k1 + step as f32 * 0.02) * 100.0).round() / 100.0;
@@ -633,7 +715,7 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Advanced, 3) => {
+            (VrMenuPage::Advanced, 5) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.camera_fov_deg =
@@ -641,16 +723,37 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Advanced, 4) => {
+            (VrMenuPage::Advanced, 6) => {
                 let mut limits = *self.shared.gear_speed_limits.lock();
                 limits.forward_max[2] =
                     limits.forward_max[2].saturating_add_signed((step * 10) as i16);
                 self.set_gear_speed_limits(limits);
             }
-            (VrMenuPage::Advanced, 5) => {
+            (VrMenuPage::Advanced, 7) => {
                 let cur = self.shared.controller_vibration_pct.load(Ordering::Acquire) as i32;
                 let next = (cur + step * 10).clamp(0, 100) as u8;
                 self.set_controller_vibration_pct(next);
+            }
+            (VrMenuPage::Advanced, 8) => {
+                if is_activate {
+                    let next = !self.shared.audio_alerts.is_enabled();
+                    if next && self.shared.audio_alerts.volume_pct() == 0 {
+                        self.shared.audio_alerts.set_volume_pct(70);
+                    }
+                    self.set_audio_alerts_enabled(next);
+                    if next {
+                        self.trigger_audio_test_beep();
+                    }
+                    self.shared
+                        .vr_menu_state
+                        .lock()
+                        .set_feedback(if next { "AUDIO : ON" } else { "AUDIO : OFF" }, false);
+                } else {
+                    let cur = self.shared.audio_alerts.volume_pct() as i32;
+                    let next = (cur + step * 10).clamp(0, 100) as u8;
+                    self.shared.audio_alerts.set_enabled(next > 0);
+                    self.set_audio_volume_pct(next);
+                }
             }
             (VrMenuPage::Advanced, _) => {
                 if is_activate {
@@ -680,9 +783,12 @@ impl EngineControlHandle {
         }
         let page = st.page;
         let selected_idx = st.selected_idx % page.item_count();
+        let profile_name = StackStr::<32>::from_truncated(st.selected_profile_name());
         let wifi_channel = st.wifi_channel;
         let quit_confirm_pending = st.quit_confirm_pending();
-        let feedback_msg = st.active_feedback();
+        let feedback_msg = st
+            .active_feedback()
+            .map(|(msg, is_err)| (StackStr::<48>::from_truncated(msg), is_err));
         drop(st);
 
         let opt = self.shared.optical_params.lock().clone();
@@ -690,6 +796,7 @@ impl EngineControlHandle {
         Some(VrMenuRenderData {
             page,
             selected_idx,
+            profile_name,
             control_source: self.active_control_source(),
             head_tracking_on: self
                 .shared
@@ -697,6 +804,8 @@ impl EngineControlHandle {
                 .load(Ordering::Relaxed),
             telemetry_osd_on: self.shared.telemetry_enabled_flag.load(Ordering::Relaxed),
             projection_label: opt.projection_mode.label(),
+            vr_lock_label: opt.vr_lock_mode.label(),
+            vr_hud_smoothing_pct: (opt.vr_hud_smoothing.clamp(0.0, 1.0) * 100.0).round() as u8,
             screen_distance_m: opt.screen_distance_m,
             lens_k1: opt.lens_k1,
             camera_fov_deg: opt.camera_fov_deg,
@@ -707,6 +816,8 @@ impl EngineControlHandle {
                 .controller_vibration_pct
                 .load(Ordering::Relaxed)
                 .min(100),
+            audio_alerts_on: self.shared.audio_alerts.is_enabled(),
+            audio_volume_pct: self.shared.audio_alerts.volume_pct(),
             wifi_channel,
             quit_confirm_pending,
             feedback_msg,
@@ -740,6 +851,20 @@ impl EngineControlHandle {
         self.shared
             .replay_save_requested
             .store(true, Ordering::Release);
+    }
+
+    pub fn set_audio_alerts_enabled(&self, enabled: bool) {
+        self.shared.audio_alerts.set_enabled(enabled);
+        self.persist_live_config();
+    }
+
+    pub fn set_audio_volume_pct(&self, pct: u8) {
+        self.shared.audio_alerts.set_volume_pct(pct.min(100));
+        self.persist_live_config();
+    }
+
+    pub fn trigger_audio_test_beep(&self) {
+        self.shared.audio_alerts.trigger(AudioAlertKind::TestBeep);
     }
 }
 

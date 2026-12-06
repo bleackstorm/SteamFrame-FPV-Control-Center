@@ -269,6 +269,7 @@ impl SteamControllerState {
             last_button_at: self.last_button_at,
             toast_text: self.toast_text.clone(),
             toast_until: self.toast_until,
+            vrx: Default::default(),
         }
     }
 }

@@ -1,3 +1,4 @@
+mod audio_alerts;
 mod config;
 mod controller;
 mod dome_projection;
