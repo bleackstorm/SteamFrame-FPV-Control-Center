@@ -3,8 +3,9 @@
 Synthèse de la migration depuis RubyFPV 11.7 vers **OpenIPC (`wfb-ng` + `majestic`)** et des optimisations basse latence validées le 2026-12-06.
 
 ## 1. Résumé des performances mesurées
-- **Flux live** : `1280x720 @ 120 fps` (`119,5 FPS` effectifs), H.265 RTP (PT=97), `8192 kbps`, canal `161` (20 MHz, RTL8812EU).
-- **Latence *glass-to-glass*** : **~80 ms** en Mode Bureau GPUI (`VR OFF`, `PC 8,6 ms`, moteur `3,3 ms`) — en baisse depuis ~100 ms avant tuning VTX.
+- **Flux live** : `1280x720 @ 120 fps` (`119,3 FPS` effectifs), H.265 RTP (PT=97), `8192 kbps`, canal `161` (20 MHz, RTL8812EU, `mcs_index: 3`, `fec 4/6`).
+- **Pipeline GStreamer (`GST_TRACERS=latency`)** : **`0,40 ms`** total (`rtph265depay` `0,03 ms` + `h265parse` `0,05 ms` + `vah265dec` `0,29 ms`).
+- **Latence *glass-to-glass*** : **~70 ms** en Mode Bureau GPUI (`VR OFF`, `PC 7,0 ms`, moteur `3,1 ms`) — en baisse depuis ~100 ms initiaux puis ~80 ms avant tuning radio `MCS 3 / FEC 4-6`.
 - **Note PyroWave** : le codec Steam PyroWave (ondelettes Vulkan 1.3 *intra-only*, 100–500 Mbps) n'est pas adapté au lien radio FPV 5.8 GHz (4–25 Mbps, encodeur matériel H.264/H.265 côté VTX). Il n'aurait d'intérêt qu'en streaming PC ➔ Steam Frame via Steam Remote Play.
 
 ---
@@ -29,7 +30,8 @@ Synthèse de la migration depuis RubyFPV 11.7 vers **OpenIPC (`wfb-ng` + `majest
   - `jpeg.enabled: false`, `rtsp.enabled: false`, `audio.enabled: false`.
 - **`/etc/wfb.yaml` & `/etc/user.ini`** :
   - `telemetry.router: mavlink` (`protocol=mavlink`) pour désactiver `msposd` (supprime le texte rouge `Waiting for data on /dev/ttyS2`).
-  - Canal `161`, largeur `20 MHz`, `mcs_index: 2`, `fec_k: 8`, `fec_n: 12`. *(Penser à remonter `txpower` pour le terrain.)*
+  - Canal `161`, largeur `20 MHz`, `mcs_index: 3`, `fec_k: 4`, `fec_n: 6`, `ldpc: 0`, `stbc: 0` (`ldpc: 1` non supporté par le driver `8812eu` embarqué sur WiFiLink 2 V3.1).
+  - `txpower: 1` pour les tests sur bureau (éviter de monter la puissance sans flux d'air / à courte distance ; passer à `25–40` sur le terrain).
 
 ---
 
