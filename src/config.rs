@@ -84,28 +84,28 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 100)]
     pub controller_vibration: u8,
 
-    /// Seuil CRSF de démarrage des gaz en marche avant (1ère, 2ème, 3ème)
-    #[arg(long, default_value_t = 1065)]
+    /// Seuil CRSF de démarrage des gaz en marche avant (1ère, 2ème, 3ème) — WLToys 144010
+    #[arg(long, default_value_t = 1105)]
     pub gaz_avant_min: u16,
 
     /// Plafond CRSF de la 1ère vitesse (Manœuvre)
-    #[arg(long, default_value_t = 1100)]
+    #[arg(long, default_value_t = 1160)]
     pub gear_1_max: u16,
 
     /// Plafond CRSF de la 2ème vitesse (Normale)
-    #[arg(long, default_value_t = 1150)]
+    #[arg(long, default_value_t = 1250)]
     pub gear_2_max: u16,
 
     /// Plafond CRSF de la 3ème vitesse (Rapide)
-    #[arg(long, default_value_t = 1220)]
+    #[arg(long, default_value_t = 1400)]
     pub gear_3_max: u16,
 
     /// Seuil CRSF de démarrage des gaz en marche arrière (R)
-    #[arg(long, default_value_t = 905)]
+    #[arg(long, default_value_t = 875)]
     pub gaz_arriere_min: u16,
 
     /// Plafond CRSF de la marche arrière (R)
-    #[arg(long, default_value_t = 800)]
+    #[arg(long, default_value_t = 750)]
     pub gear_reverse_max: u16,
 
     /// Codec vidéo reçu depuis le VRX OpenIPC / Ruby ("h264" ou "h265")
@@ -302,6 +302,25 @@ pub struct VehicleProfile {
 impl VehicleProfile {
     pub fn builtin_presets() -> Vec<Self> {
         vec![
+            Self {
+                name: "WLToys 144010 2S".to_string(),
+                control_source: "g29".to_string(),
+                controller_expo: 0.25,
+                controller_deadzone: 0.08,
+                controller_invert_steering: false,
+                gaz_avant_min: 1105,
+                gear_1_max: 1160,
+                gear_2_max: 1250,
+                gear_3_max: 1400,
+                gaz_arriere_min: 875,
+                gear_reverse_max: 750,
+                projection_mode: "dome".to_string(),
+                vr_lock_mode: "head".to_string(),
+                camera_fov_deg: 140.0,
+                lens_k1: -0.14,
+                screen_distance_m: 1.6,
+                battery_cells: 2,
+            },
             Self {
                 name: "Crawler 3S".to_string(),
                 control_source: "g29".to_string(),
@@ -928,7 +947,8 @@ mod tests {
     #[test]
     fn test_vehicle_profile_presets_and_apply_roundtrip() {
         let presets = VehicleProfile::builtin_presets();
-        assert_eq!(presets.len(), 3);
+        assert_eq!(presets.len(), 4);
+        assert!(presets.iter().any(|p| p.name.contains("WLToys 144010")));
         let buggy = presets
             .iter()
             .find(|p| p.name.contains("Buggy"))
