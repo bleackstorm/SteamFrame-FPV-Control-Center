@@ -45,7 +45,9 @@ pub(super) struct IbexParsedReport {
 }
 
 pub(super) fn parse_ibex_hidraw_report(data: &[u8]) -> Option<IbexParsedReport> {
-    if data.len() < IBEX_REPORT_LEN || data[0] != IBEX_REPORT_ID {
+    let valid_usb_puck = data.len() >= IBEX_REPORT_LEN && data[0] == IBEX_REPORT_ID;
+    let valid_bluetooth = data.len() >= IBEX_BT_REPORT_LEN && data[0] == IBEX_BT_REPORT_ID;
+    if !valid_usb_puck && !valid_bluetooth {
         return None;
     }
     let brake_raw = i16::from_le_bytes([data[6], data[7]]).max(0) as i32;
@@ -120,8 +122,8 @@ impl OpenIbexHidraw {
         };
 
         let mut buf = [0u8; 64];
-        // Sonde brève (jusqu'à 45 ms) : seule l'interface active du Puck diffuse les trames 0x42 (54 o)
-        for attempt in 0..5 {
+        // Sonde brève (jusqu'à ~150 ms) : USB/Puck diffuse 0x42 (54 o), Bluetooth diffuse 0x45 (46 o)
+        for attempt in 0..15 {
             match file.read(&mut buf) {
                 Ok(n) => {
                     if let Some(parsed) = parse_ibex_hidraw_report(&buf[..n]) {
@@ -146,7 +148,7 @@ impl OpenIbexHidraw {
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    if attempt < 4 {
+                    if attempt < 14 {
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
@@ -246,7 +248,7 @@ impl OpenIbexHidraw {
 
         if self.last_report_at.elapsed() > Duration::from_millis(IBEX_HIDRAW_TIMEOUT_MS) {
             return Err(anyhow!(
-                "Timeout HIDRAW ({} ms sans trame 0x42 — manette en veille ou éteinte)",
+                "Timeout HIDRAW ({} ms sans trame 0x42/0x45 — manette en veille ou éteinte)",
                 IBEX_HIDRAW_TIMEOUT_MS
             ));
         }
@@ -275,6 +277,14 @@ impl OpenGamepad {
         None
     }
 
+    pub(super) fn open_ibex_only(override_path: Option<&str>) -> Option<Self> {
+        OpenIbexHidraw::find_and_open(override_path).map(Self::IbexHidraw)
+    }
+
+    pub(super) fn is_evdev(&self) -> bool {
+        matches!(self, Self::Evdev(_))
+    }
+
     pub(super) fn name(&self) -> &str {
         match self {
             Self::IbexHidraw(h) => &h.name,
@@ -292,7 +302,7 @@ impl OpenGamepad {
     pub(super) fn summary_log(&self) -> String {
         match self {
             Self::IbexHidraw(h) => format!(
-                "'{}' sur {} (VID={:04X}, PID={:04X}, mode=HIDRAW Ibex 0x42 natif, haptique={})",
+                "'{}' sur {} (VID={:04X}, PID={:04X}, mode=HIDRAW Ibex 0x42/0x45 natif, haptique={})",
                 h.name,
                 h.path,
                 h.vendor,

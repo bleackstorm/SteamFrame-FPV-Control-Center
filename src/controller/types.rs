@@ -97,6 +97,8 @@ pub(super) const IBEX_STALE_RC_STOP_MS: u64 = 120;
 pub(super) const CONSECUTIVE_SEND_ERR_DISARM: u32 = 10;
 pub(super) const IBEX_REPORT_ID: u8 = 0x42;
 pub(super) const IBEX_REPORT_LEN: usize = 54;
+pub(super) const IBEX_BT_REPORT_ID: u8 = 0x45;
+pub(super) const IBEX_BT_REPORT_LEN: usize = 46;
 pub(super) const IBEX_RUMBLE_REPORT_ID: u8 = 0x80;
 
 extern "C" {
