@@ -66,7 +66,11 @@ pub(super) fn inspect_sysfs_event_node(event_name: &str) -> Option<DetectedEvdev
         && sysfs_bitmap_has_bit(&abs_caps, ABS_HAT2Y as usize);
 
     let lower = name.to_ascii_lowercase();
-    let priority = if vendor == VALVE_VENDOR_ID && lower.contains("steam controller") {
+    // Le pad virtuel Steam Input (28DE:11FF "Microsoft X-Box 360 pad") reste présent même manette
+    // éteinte : on le place en priorité 0 pour qu'une vraie manette physique passe toujours devant.
+    let priority = if vendor == VALVE_VENDOR_ID && product == 0x11ff {
+        0
+    } else if vendor == VALVE_VENDOR_ID && lower.contains("steam controller") {
         3
     } else if vendor == VALVE_VENDOR_ID {
         2

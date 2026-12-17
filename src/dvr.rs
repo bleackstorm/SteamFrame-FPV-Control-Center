@@ -890,6 +890,11 @@ mod tests {
 
     #[test]
     fn test_dvr_recording_mkv_srt_and_stop() {
+        gst::init().expect("gst init");
+        if gst::ElementFactory::find("x264enc").is_none() {
+            eprintln!("SKIP test_dvr_recording_mkv_srt_and_stop: x264enc absent sur cet hôte");
+            return;
+        }
         let dir = format!("/tmp/test_dvr_run_{}", std::process::id());
         let dvr = DvrRecorder::start_composited_osd(&dir, DvrContainer::Mkv, 320, 240)
             .expect("start dvr failed");
