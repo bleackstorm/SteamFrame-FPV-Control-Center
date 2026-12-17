@@ -103,7 +103,13 @@ impl OpenIbexHidraw {
         Some((vid?, pid?, name))
     }
 
-    pub(super) fn probe_single(path: &str, name: String, vendor: u16, product: u16) -> Option<Self> {
+    pub(super) fn probe_single(
+        path: &str,
+        name: String,
+        vendor: u16,
+        product: u16,
+        max_attempts: usize,
+    ) -> Option<Self> {
         let (mut file, writable) = match OpenOptions::new()
             .read(true)
             .write(true)
@@ -122,8 +128,9 @@ impl OpenIbexHidraw {
         };
 
         let mut buf = [0u8; 64];
-        // Sonde brève (jusqu'à ~150 ms) : USB/Puck diffuse 0x42 (54 o), Bluetooth diffuse 0x45 (46 o)
-        for attempt in 0..15 {
+        let attempts = max_attempts.max(1);
+        // Sonde brève : USB/Puck diffuse 0x42 (54 o), Bluetooth diffuse 0x45 (46 o)
+        for attempt in 0..attempts {
             match file.read(&mut buf) {
                 Ok(n) => {
                     if let Some(parsed) = parse_ibex_hidraw_report(&buf[..n]) {
@@ -148,7 +155,7 @@ impl OpenIbexHidraw {
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    if attempt < 14 {
+                    if attempt + 1 < attempts {
                         thread::sleep(Duration::from_millis(10));
                     }
                 }
@@ -167,6 +174,19 @@ impl OpenIbexHidraw {
     }
 
     pub(super) fn find_and_open(override_path: Option<&str>) -> Option<Self> {
+        Self::find_and_open_with_attempts(override_path, 15)
+    }
+
+    /// Sonde rapide (≤ 10 ms) utilisée lors des rescans périodiques de promotion à chaud
+    /// `evdev -> HIDRAW Ibex` afin de ne pas bloquer la boucle worker si un nœud BT est en veille.
+    pub(super) fn find_and_open_fast(override_path: Option<&str>) -> Option<Self> {
+        Self::find_and_open_with_attempts(override_path, 2)
+    }
+
+    fn find_and_open_with_attempts(
+        override_path: Option<&str>,
+        max_attempts: usize,
+    ) -> Option<Self> {
         if let Some(path) = override_path {
             let trimmed = path.trim();
             if trimmed.contains("hidraw") {
@@ -175,6 +195,7 @@ impl OpenIbexHidraw {
                     format!("Steam Controller ({})", trimmed),
                     VALVE_VENDOR_ID,
                     0x1304,
+                    max_attempts,
                 );
             }
             if !trimmed.is_empty() {
@@ -210,7 +231,7 @@ impl OpenIbexHidraw {
         candidates.sort_by_key(|c| c.0);
 
         for (_, dev_path, hid_name, vid, pid) in candidates {
-            if let Some(opened) = Self::probe_single(&dev_path, hid_name, vid, pid) {
+            if let Some(opened) = Self::probe_single(&dev_path, hid_name, vid, pid, max_attempts) {
                 return Some(opened);
             }
         }
@@ -278,7 +299,7 @@ impl OpenGamepad {
     }
 
     pub(super) fn open_ibex_only(override_path: Option<&str>) -> Option<Self> {
-        OpenIbexHidraw::find_and_open(override_path).map(Self::IbexHidraw)
+        OpenIbexHidraw::find_and_open_fast(override_path).map(Self::IbexHidraw)
     }
 
     pub(super) fn is_evdev(&self) -> bool {
