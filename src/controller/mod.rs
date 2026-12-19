@@ -278,10 +278,12 @@ impl SteamControllerWorker {
             }
 
             // 2. Découverte / reconnexion à chaud du Steam Controller (HIDRAW Ibex natif ou evdev)
-            if gamepad.is_none()
-                && last_scan
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(DEVICE_RESCAN_INTERVAL_MS))
-            {
+            // Si le repli evdev (ex. pad virtuel Steam 28DE:11FF) a été ouvert avant l'allumage
+            // du vrai Steam Controller, on promeut automatiquement vers HIDRAW Ibex dès qu'il apparaît
+            // (tant que le véhicule est désarmé pour ne jamais perturber la boucle 100 Hz en roulage).
+            let rescan_due = last_scan
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(DEVICE_RESCAN_INTERVAL_MS));
+            if gamepad.is_none() && rescan_due {
                 last_scan = Some(Instant::now());
                 if let Some(opened) = OpenGamepad::open_best(cfg.device_override.as_deref()) {
                     log::info!("[Steam Controller] Connecté : {}", opened.summary_log());
@@ -294,6 +296,29 @@ impl SteamControllerWorker {
                     st.rumble_left_pct = 0;
                     st.rumble_right_pct = 0;
                     gamepad = Some(opened);
+                    rumble_is_zero = true;
+                }
+            } else if !is_local_armed
+                && gamepad.as_ref().is_some_and(OpenGamepad::is_evdev)
+                && rescan_due
+            {
+                last_scan = Some(Instant::now());
+                if let Some(ibex) = OpenGamepad::open_ibex_only(cfg.device_override.as_deref()) {
+                    log::info!(
+                        "[Steam Controller] Promotion à chaud evdev -> HIDRAW Ibex : {}",
+                        ibex.summary_log()
+                    );
+                    haptics.reset();
+                    let mut st = state.lock();
+                    st.connected = true;
+                    st.device_name = ibex.name().to_string();
+                    st.device_path = ibex.path().to_string();
+                    st.armed = false;
+                    st.gear = 0;
+                    st.rumble_left_pct = 0;
+                    st.rumble_right_pct = 0;
+                    st.set_toast("SC IBEX CONNECTE");
+                    gamepad = Some(ibex);
                     rumble_is_zero = true;
                 }
             }
@@ -880,6 +905,21 @@ mod tests {
         assert_eq!(parsed.steer_raw, -16384);
         assert!(parsed.clutch_pressed);
         assert_eq!(parsed.btn_bytes, [0x41, 0x02, 0x04, 0x00]);
+
+        // Rapport Bluetooth compact 0x45 (46 octets, PID 0x1303)
+        let mut bt_raw = [0u8; IBEX_BT_REPORT_LEN];
+        bt_raw[0] = IBEX_BT_REPORT_ID;
+        bt_raw[2] = 0x40; // Menu/Start
+        bt_raw[3] = 0x40; // View/Select
+        bt_raw[6..8].copy_from_slice(&8192i16.to_le_bytes());
+        bt_raw[8..10].copy_from_slice(&24576i16.to_le_bytes());
+        bt_raw[10..12].copy_from_slice(&12345i16.to_le_bytes());
+        let bt_parsed = parse_ibex_hidraw_report(&bt_raw).expect("rapport BT 0x45 valide");
+        assert_eq!(bt_parsed.brake_raw, 8192);
+        assert_eq!(bt_parsed.throttle_raw, 24576);
+        assert_eq!(bt_parsed.steer_raw, 12345);
+        assert!(!bt_parsed.clutch_pressed);
+        assert_eq!(bt_parsed.btn_bytes, [0x40, 0x40, 0x00, 0x00]);
     }
 
     #[test]
