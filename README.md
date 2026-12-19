@@ -13,7 +13,7 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
 - **Acquisition Vidéo Résiliente & Décodage Matériel (`src/video_usb.rs`)** : Superviseur GStreamer dédié avec sondage matériel automatique (`v4l2h264dec` / `vah264dec` / `vaapih264dec`, idem H.265, repli automatique logiciel `avdec_*`), handoff triple-buffer O(1) (`FrameMailbox`), négociation **DMA-BUF zéro-copie** optionnelle (`--zero-copy-dmabuf`), reconnexion automatique et métriques live (`FPS`, `Jitter`, `Drops`).
 - **Rendu OpenXR + Vulkan GPU Compute (`src/vulkan_xr.rs`, `src/vulkan_warp.rs`, `src/engine/xr_session.rs`)** :
   - Support natif `XR_KHR_vulkan_enable2` avec double-buffering asynchrone (fences) et **Compute Shader Vulkan GPU** (WGSL → SPIR-V via `naga`) assurant en une passe : conversion **BT.709 NV12→RGBA/BGRA**, dé-distorsion radiale bilinéaire (`k1`, `k2`, FOV), **amélioration d'image temps réel** (luminosité, contraste, gamma, netteté CAS-lite), **stabilisation horizon 2D CRSF** et support **Caméra 3D Stéréo Side-by-Side (`--stereo-sbs`, `EyeVisibility::LEFT` / `RIGHT`)**.
-  - **Double couche OpenXR** : couche 0 vidéo (3 modes : **Dôme 140°** `Equirect2`, **Cylindre 140°** `Cylinder`, **Écran Plat** `Quad`) + couche 1 **OSD / Menu VR dédiée** (`CompositionLayerQuad` transparente, ≤ 20 Hz, texte parfaitement net hors distorsion optique).
+  - **Double couche OpenXR** : couche 0 vidéo (3 modes : **Dôme 140°** `Equirect2`, **Cylindre 140°** `Cylinder`, **Écran Plat** `Quad`) + couche 1 **OSD / Menu VR dédiée** (`CompositionLayerQuad` transparente, ≤ 20 Hz, texte parfaitement net hors distorsion optique) + bascule **Passthrough VR OpenXR** à chaud.
   - Bascule à chaud **Mode VR ON / OFF** et repli automatique en **Mode Bureau / Simulation** si aucun runtime OpenXR (Monado / SteamVR) n'est actif.
 - **Suivi de Tête & Hub G29 Unifié (`src/nomad_elrs.rs`, `src/g29_bridge.rs`)** :
   - **`g29`** *(défaut)* : Envoi `$HT,<pan>,<tilt>,<roll>` vers `192.168.1.1:14552` (relais Radxa Zero 3W ➔ RP2350 `g29_crsf` sur **CH6–CH8**, avec recentrage auto à `500 ms` et zéro Wi-Fi).
@@ -21,7 +21,7 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
   - **`crsf`** : Trames `RC_CHANNELS_PACKED (0x16)` (11 bits `172..1811`).
   - **`mavlink`** : `MAVLink v1 RC_CHANNELS_OVERRIDE` + `HEARTBEAT` (ex. `elrs_txbp.local:14555`).
   - **Commandes volant G29 (`$G29` / `$G29_EVT`)** : Tare Head-Tracking (`Cross`/`PS`/`R3`), DVR (`Share`/`Circle`), OSD (`Triangle`), Projection VR (`Square`), Trim Pan/Tilt (`D-Pad`) et affichage rapport engagé / armement / pédales dans le HUD.
-  - **Support Steam Controller & Haptique 25 Hz (`src/controller/`, bascule à chaud G29 ⇄ Steam Controller)** : Lecture Linux **HIDRAW Ibex `0x42` natif** (`28de:1302..1305` / Puck, contournant le Lizard Mode) avec repli `evdev`, boîte séquentielle `R/N/1/2/3`, sécurité d'armement, injection `$SRC,EXT` / `$RC,...` à `100 Hz` vers la RP2350 et **retours haptiques natifs Output Report `0x80`** (armement, passages de rapports, ABS > 70 %, moteur/rugosité terrain CRSF `0x1E` + **alertes batterie critique & LQ < 50 %**).
+  - **Support Steam Controller & Haptique 25 Hz (`src/controller/`, bascule à chaud G29 ⇄ Steam Controller)** : Lecture Linux **HIDRAW Ibex `0x42` natif** (`28de:1302..1305` / Puck, contournant le Lizard Mode) avec repli `evdev`, lecture **batterie Steam Controller** temps réel, boîte séquentielle `R/N/1/2/3`, sécurité d'armement (`View`/`Select`), injection `$SRC,EXT` / `$RC,...` à `100 Hz` vers la RP2350 et **retours haptiques natifs Output Report `0x80`** (armement, passages de rapports, ABS > 70 %, moteur/rugosité terrain CRSF `0x1E` + **alertes batterie critique & LQ < 50 %**).
 - **Télémétrie, Auto-LiPo, GPS Home & OSD Vectoriel (`src/telemetry_osd/`)** :
   - Décodage unifié depuis UDP `14552` (`$CRSF,<HEX>`) **et/ou** UDP `14551` (MAVLink v1/v2 & CRSF avec CRC-16 / CRC-8 DVB-S2, GPS `0x02`, Flight Mode `0x21`).
   - **Auto-détection LiPo (`2S`–`6S`)** avec seuils par cellule, **verrouillage automatique du point Home GPS** au premier armement (≥ 6 sats) et **flèche directionnelle + distance Home** sur l'OSD.
@@ -29,7 +29,8 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
   - Conteneurs **`mkv`** ou **`mp4`** fragmenté, modes **`copy`** (flux natif H.264/H.265 0 % CPU) ou **`composited`** (encodeur matériel `v4l2h264enc`/`vah264enc` puis `x264enc`).
   - **Sous-titres télémétrie `.srt` automatiques** synchronisés à côté de chaque vidéo (VLC/MPV, 0 % coût d'encodage).
   - **Blackbox / Instant Replay 30 s** : pré-buffer circulaire RAM des 30 dernières secondes H.264/H.265 (calé sur image-clé IDR/IRAP) exportable en 1 clic (`⏮ Replay 30s`) avec son `.srt`.
-- **Profils Véhicules & Persistance (`src/config.rs`)** : Préréglages intégrés (**Crawler 3S**, **Buggy 4S**, **Aile FPV**) + sauvegarde TOML dans `~/.config/steamframe-fpv/profiles/*.toml` et persistance atomique `config.toml`.
+- **Profils Véhicules & Persistance (`src/config.rs`)** : Préréglages intégrés (**WLToys 144010 2S**, **Crawler 3S**, **Buggy 4S**, **Aile FPV**) + sauvegarde TOML dans `~/.config/steamframe-fpv/profiles/*.toml` et persistance atomique `config.toml`.
+- **Mises à jour in-app sans recompilation (`src/updater.rs`)** : Détection automatique discrète au démarrage et vérification manuelle dans **Réglages**, sélection du canal (**Stable `v*`** ou **Stable + Pré-versions `v*-beta`**), téléchargement du binaire précompilé GitHub Releases (`linux-aarch64` / `linux-x86_64`), vérification **SHA-256** (`SHA256SUMS.txt`) + en-tête ELF, remplacement atomique avec sauvegarde `.bak` (**rollback en 1 clic**) et redémarrage intégré.
 
 ---
 
@@ -37,12 +38,12 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
 
 1. **GPUI (Interface unique GPU-accélérée)** (`src/ui/`) : Interface GPU-accélérée organisée en 4 onglets :
    - **`📹 Cockpit`** : Retour vidéo plein écran + bouton **`⏮ Replay 30s`** + bandeau HUD flottant activable/désactivable.
-   - **`⚙️ Réglages`** : Profils véhicules & LiPo (`Auto 2S–6S`), VRX/UVC, presets réseau Nomad, Mock Manuel Pan/Tilt/Roll, projection VR & optique, **Image GPU / Horizon CRSF / 3D SBS / DMA-BUF**, vitesses CRSF et DVR.
+   - **`⚙️ Réglages`** : Profils véhicules & LiPo (`Auto 2S–6S`), VRX/UVC + **puissance TX VTX à chaud & température VTX**, presets réseau Nomad, Mock Manuel Pan/Tilt/Roll, projection VR & optique, **Image GPU / Horizon CRSF / 3D SBS / DMA-BUF**, vitesses CRSF, DVR et **Mises à jour in-app (Stable / Pré-versions)**.
    - **`📊 Télémétrie`** : Jauges CRSF Pan/Tilt/Roll, tension/cellule LiPo, GPS + distance/cap Home, métriques lien vidéo (`FPS`, `Jitter`, `Drops`, décodeur, DMA-BUF, Replay RAM).
    - **`📜 Logs`** : Console filtrable (`Tous`, `Warn / Erreurs`, `Erreurs seules`) synchronisée sans verrou avec `steamframe_fpv.log`.
 2. **Menu Minimaliste VR dans le casque (OpenXR / Mode Gaming `--vr-only`)** :
    - Lancez `./launch_vr.sh` (ou ajoutez `steamframe-fpv-vr.desktop` en jeu non-Steam en Mode Gaming) pour démarrer directement en immersion OpenXR sans fenêtre 2D.
-   - Ouverture via `Options`/`L3` (G29), `View`/`Select` (Steam Controller) ou `Menu`/`Y` (contrôleurs VR OpenXR natifs).
+   - Ouverture via `Options`/`L3` (G29), `Menu`/`Start` (Steam Controller) ou `Menu`/`Y` (contrôleurs VR OpenXR natifs).
    - Menu principal compact (`Source`, `Tare HT`, `Projection`, `Distance`, `OSD`, `DVR`, `Avancé >`, `Quitter l'App` avec double confirmation) + sous-menu Avancé (`Suivi tête`, `k1`, `FOV`, `Plafond 3e vitesse`, `Vibrations SC`, `Canal Radxa 5.8 GHz`).
 3. **Mode Ligne de Commande (`--no-gui`)** : Exécution sans fenêtre graphique pour bancs de test ou usage embarqué.
 
@@ -87,12 +88,15 @@ sudo pacman -Sy --needed base-devel pkgconf rust cargo \
   openxr vulkan-icd-loader libxkbcommon libxkbcommon-x11 wayland
 ```
 
-### 2. Compilation et Lancement
+### 2. Installation rapide (sans recompilation via GitHub Releases)
+Téléchargez l'archive précompilée correspondant à votre machine dans [GitHub Releases](https://github.com/bleackstorm/SteamFrame-FPV-Control-Center/releases) (`steamframe-fpv-v*-linux-aarch64.tar.gz` pour Steam Frame ou `linux-x86_64.tar.gz` pour PC Linux), extrayez-la et lancez `./launch.sh`. Les mises à jour suivantes se font ensuite directement depuis l'onglet **⚙️ Réglages → Mises à jour** sans recompiler.
+
+### 3. Compilation locale et Lancement
 ```bash
 cargo build --release
 ./launch.sh
 ```
-Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, compile en `--release` si le binaire est absent et transmet tous les arguments CLI à `./target/release/steamframe-fpv`.
+Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, lance le binaire précompilé `./steamframe-fpv` s'il est présent à la racine (sinon compile et lance `./target/release/steamframe-fpv`) et transmet tous les arguments CLI.
 
 ---
 
@@ -123,6 +127,7 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, compi
 | `--dvr-dir` / `--dvr-format` / `--dvr-mode` | `recordings` / `mkv` / `copy` | Dossier, conteneur (`mkv`, `mp4`) et mode (`copy`, `composited`) avec `.srt` auto |
 | `--video-brightness` / `--video-contrast` / `--video-gamma` / `--video-sharpness` | `0.0` / `1.0` / `1.0` / `0.0` | Amélioration image temps réel sur Compute Shader GPU (CAS-lite) |
 | `--horizon-stabilization` / `--stereo-sbs` / `--zero-copy-dmabuf` | `false` | Stabilisation roulis CRSF, caméra 3D Side-by-Side et import DMA-BUF zéro-copie |
+| `--auto-check-updates` / `--update-include-prereleases` | `true` / `false` | Vérification discrète des mises à jour GitHub Releases au démarrage et inclusion des pré-versions (`v*-beta`) |
 | `--log-file` | `steamframe_fpv.log` | Fichier de journalisation persistant |
 
 ---
@@ -132,9 +137,9 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, compi
 Le dépôt intègre un pipeline **GitHub Actions** ([.github/workflows/ci.yml](.github/workflows/ci.yml)) vérifiant à chaque PR : `cargo clippy -- -D warnings`, `cargo test`, la syntaxe des scripts `bash`/`python` et la compilation `arduino-cli` du firmware RP2350.
 
 ```bash
-# Analyse statique stricte + tests unitaires (51 tests)
+# Analyse statique stricte + tests unitaires (71 tests workspace)
 cargo clippy --no-deps --all-targets -- -D warnings
-cargo test
+cargo test --workspace
 
 # Banc de validation complet OpenXR + Vulkan Compute + Head-Tracking (avec Monado simulé)
 ./scripts/test_openxr_pipeline.sh

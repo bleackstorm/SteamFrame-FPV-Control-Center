@@ -288,11 +288,7 @@ impl UpdateManager {
 }
 
 pub fn target_arch_token() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "aarch64",
-        "x86_64" => "x86_64",
-        other => other,
-    }
+    std::env::consts::ARCH
 }
 
 fn current_exe_path() -> Result<PathBuf> {
