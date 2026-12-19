@@ -221,6 +221,40 @@ impl SteamFrameGpuiApp {
                     )
                     .child(
                         div()
+                            .id("btn_toggle_passthrough")
+                            .px_2p5()
+                            .py_1()
+                            .bg(rgba(0x0a101abb))
+                            .border_1()
+                            .border_color(if self.vr_passthrough_enabled {
+                                rgb(COLOR_CYAN)
+                            } else {
+                                rgb(COLOR_BORDER_SUBTLE)
+                            })
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(if self.vr_passthrough_enabled {
+                                rgb(COLOR_CYAN)
+                            } else {
+                                rgb(COLOR_TEXT_MUTED)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.controls.toggle_vr_passthrough();
+                                this.vr_passthrough_enabled =
+                                    this.controls.is_vr_passthrough_enabled();
+                                cx.notify();
+                            }))
+                            .child(if self.vr_passthrough_enabled {
+                                "👁️ Passthrough ON"
+                            } else if self.vr_passthrough_supported {
+                                "🕶️ Passthrough OFF"
+                            } else {
+                                "🕶️ Passthrough N/A"
+                            }),
+                    )
+                    .child(
+                        div()
                             .id("btn_toggle_hud")
                             .px_2p5()
                             .py_1()
@@ -335,6 +369,33 @@ impl SteamFrameGpuiApp {
                                 self.latest_pose.tilt_deg,
                                 self.latest_pose.roll_deg
                             )),
+                    )
+                    .when_some(
+                        if self.latest_controller.connected {
+                            self.latest_controller.battery_pct
+                        } else {
+                            None
+                        },
+                        |el, pct| {
+                            let col = if pct < 15 {
+                                COLOR_RED
+                            } else if pct < 30 {
+                                COLOR_ORANGE
+                            } else {
+                                COLOR_GREEN
+                            };
+                            let icon = if self.latest_controller.battery_charging {
+                                "⚡"
+                            } else {
+                                "🔋"
+                            };
+                            el.child(div().text_color(rgb(COLOR_TEXT_MUTED)).child("•"))
+                                .child(
+                                    div()
+                                        .text_color(rgb(col))
+                                        .child(format!("🎮{} {}%", icon, pct)),
+                                )
+                        },
                     )
                     .into_any_element()
             } else {

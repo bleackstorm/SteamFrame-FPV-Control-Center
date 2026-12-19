@@ -1,4 +1,4 @@
-use super::radxa_ssh::spawn_apply_radxa_channel;
+use super::radxa_ssh::{spawn_apply_radxa_channel, spawn_apply_vtx_txpower};
 use super::types::{DvrConfig, EngineSharedState, LiveOpticalParams};
 use crate::audio_alerts::AudioAlertKind;
 use crate::config::{AppConfig, VehicleProfile};
@@ -434,6 +434,48 @@ impl EngineControlHandle {
         self.shared.preview_active_flag.load(Ordering::Relaxed)
     }
 
+    pub fn is_vr_passthrough_enabled(&self) -> bool {
+        self.shared.vr_passthrough_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_vr_passthrough_supported(&self) -> bool {
+        self.shared.vr_passthrough_supported.load(Ordering::Acquire)
+    }
+
+    pub fn set_vr_passthrough(&self, enabled: bool) -> bool {
+        if enabled && !self.is_vr_passthrough_supported() {
+            log::warn!(
+                "[OpenXR] Passthrough VR demandé mais non supporté par le casque/runtime actif."
+            );
+            return false;
+        }
+        let prev = self
+            .shared
+            .vr_passthrough_enabled
+            .swap(enabled, Ordering::AcqRel);
+        self.shared.monitor.lock().vr_passthrough_enabled = enabled;
+        if prev != enabled {
+            log::info!(
+                "[Action Utilisateur] Passthrough VR basculé sur : {}",
+                if enabled { "ON (Environnement)" } else { "OFF (FPV)" }
+            );
+        }
+        enabled
+    }
+
+    pub fn toggle_vr_passthrough(&self) -> Result<bool, &'static str> {
+        let cur = self.is_vr_passthrough_enabled();
+        let next = !cur;
+        if next && !self.is_vr_passthrough_supported() {
+            log::warn!(
+                "[OpenXR] Passthrough VR demandé mais non supporté par le casque/runtime actif."
+            );
+            return Err("PASSTHROUGH NON SUPPORTE");
+        }
+        self.set_vr_passthrough(next);
+        Ok(next)
+    }
+
     pub fn is_exit_requested(&self) -> bool {
         self.shared.exit_requested_flag.load(Ordering::Acquire)
     }
@@ -632,6 +674,15 @@ impl EngineControlHandle {
                     .set_feedback(if rec { "DVR DEMARRE" } else { "DVR ARRETE" }, false);
             }
             (VrMenuPage::Main, 7) => {
+                match self.toggle_vr_passthrough() {
+                    Ok(on) => self.shared.vr_menu_state.lock().set_feedback(
+                        if on { "PASSTHROUGH : ON" } else { "PASSTHROUGH : OFF" },
+                        false,
+                    ),
+                    Err(msg) => self.shared.vr_menu_state.lock().set_feedback(msg, true),
+                }
+            }
+            (VrMenuPage::Main, 8) => {
                 if !is_activate {
                     return;
                 }
@@ -674,7 +725,7 @@ impl EngineControlHandle {
                 }
                 let mut st = self.shared.vr_menu_state.lock();
                 st.page = VrMenuPage::Main;
-                st.selected_idx = 7;
+                st.selected_idx = 8;
                 st.feedback = None;
             }
             (VrMenuPage::Advanced, 1) => {
@@ -755,7 +806,7 @@ impl EngineControlHandle {
                     self.set_audio_volume_pct(next);
                 }
             }
-            (VrMenuPage::Advanced, _) => {
+            (VrMenuPage::Advanced, 9) => {
                 if is_activate {
                     let (ch, ip_str) = {
                         let st = self.shared.vr_menu_state.lock();
@@ -773,6 +824,22 @@ impl EngineControlHandle {
                     self.persist_live_config();
                 }
             }
+            (VrMenuPage::Advanced, _) => {
+                if is_activate {
+                    let (mode, ip_str) = {
+                        let st = self.shared.vr_menu_state.lock();
+                        (st.vtx_tx_power, st.radxa_vrx_ip.clone())
+                    };
+                    spawn_apply_vtx_txpower(
+                        mode,
+                        ip_str,
+                        Arc::clone(&self.shared.vr_menu_state),
+                        Arc::clone(&self.shared.radxa_ssh_busy),
+                    );
+                } else {
+                    self.shared.vr_menu_state.lock().cycle_vtx_tx_power(step);
+                }
+            }
         }
     }
 
@@ -785,6 +852,7 @@ impl EngineControlHandle {
         let selected_idx = st.selected_idx % page.item_count();
         let profile_name = StackStr::<32>::from_truncated(st.selected_profile_name());
         let wifi_channel = st.wifi_channel;
+        let vtx_tx_power_label = st.vtx_tx_power.label();
         let quit_confirm_pending = st.quit_confirm_pending();
         let feedback_msg = st
             .active_feedback()
@@ -810,6 +878,8 @@ impl EngineControlHandle {
             lens_k1: opt.lens_k1,
             camera_fov_deg: opt.camera_fov_deg,
             dvr_recording: self.shared.dvr_recording_flag.load(Ordering::Relaxed),
+            passthrough_on: self.is_vr_passthrough_enabled(),
+            passthrough_supported: self.is_vr_passthrough_supported(),
             gear_3_max: limits.forward_max[2],
             vibration_pct: self
                 .shared
@@ -819,6 +889,7 @@ impl EngineControlHandle {
             audio_alerts_on: self.shared.audio_alerts.is_enabled(),
             audio_volume_pct: self.shared.audio_alerts.volume_pct(),
             wifi_channel,
+            vtx_tx_power_label,
             quit_confirm_pending,
             feedback_msg,
         })

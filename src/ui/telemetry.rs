@@ -193,12 +193,26 @@ impl SteamFrameGpuiApp {
                                     }
                                 )
                             },
-                            &format!(
-                                "Gaz {}% | Frn {}% | Dir {:+.0}%",
-                                self.latest_controller.throttle_pct,
-                                self.latest_controller.brake_pct,
-                                self.latest_controller.steering_norm * 100.0
-                            ),
+                            &{
+                                let bat_prefix = match self.latest_controller.battery_pct {
+                                    Some(pct) if self.latest_controller.connected => {
+                                        let icon = if self.latest_controller.battery_charging {
+                                            "⚡"
+                                        } else {
+                                            "🔋"
+                                        };
+                                        format!("{} {}% • ", icon, pct)
+                                    }
+                                    _ => String::new(),
+                                };
+                                format!(
+                                    "{}Gaz {}% | Frn {}% | Dir {:+.0}%",
+                                    bat_prefix,
+                                    self.latest_controller.throttle_pct,
+                                    self.latest_controller.brake_pct,
+                                    self.latest_controller.steering_norm * 100.0
+                                )
+                            },
                             if !self.latest_controller.connected {
                                 COLOR_TEXT_MUTED
                             } else if self.latest_controller.armed {
@@ -243,14 +257,20 @@ impl SteamFrameGpuiApp {
                                 COLOR_TEXT_MUTED,
                             )
                         } else {
-                            let temp_txt = if vrx.temp_c >= 0.0 {
-                                format!("{:.1}°C", vrx.temp_c)
-                            } else {
-                                "N/A".to_string()
+                            let temp_txt = match (vrx.temp_c >= 0.0, vrx.vtx_temp_c >= 0.0) {
+                                (true, true) => {
+                                    format!("VRX {:.0}°C / VTX {:.0}°C", vrx.temp_c, vrx.vtx_temp_c)
+                                }
+                                (true, false) => format!("{:.1}°C", vrx.temp_c),
+                                (false, true) => format!("VTX {:.0}°C", vrx.vtx_temp_c),
+                                (false, false) => "N/A".to_string(),
                             };
-                            let col = if vrx.is_overheating() || vrx.fec_lost > 0 {
+                            let col = if vrx.is_overheating()
+                                || vrx.is_vtx_overheating()
+                                || vrx.fec_lost > 0
+                            {
                                 COLOR_RED
-                            } else if vrx.temp_c >= 65.0 {
+                            } else if vrx.temp_c >= 65.0 || vrx.vtx_temp_c >= 65.0 {
                                 COLOR_ORANGE
                             } else {
                                 COLOR_CYAN

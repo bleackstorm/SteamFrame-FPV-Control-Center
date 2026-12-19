@@ -20,8 +20,8 @@ pub(super) const BTN_NORTH: u16 = 307; // Y
 pub(super) const BTN_WEST: u16 = 308; // X
 pub(super) const BTN_TL: u16 = 310; // LB (Rétrograder)
 pub(super) const BTN_TR: u16 = 311; // RB (Monter un rapport)
-pub(super) const BTN_SELECT: u16 = 314; // View / Back
-pub(super) const BTN_START: u16 = 315; // Menu / Start (Armement / Désarmement)
+pub(super) const BTN_SELECT: u16 = 314; // View / Select (Armement / Désarmement)
+pub(super) const BTN_START: u16 = 315; // Menu / Start (Menu Rapide VR)
 pub(super) const BTN_MODE: u16 = 316; // Bouton Steam
 pub(super) const BTN_THUMBR: u16 = 318; // R3
 pub(super) const BTN_DPAD_UP: u16 = 544;
@@ -92,6 +92,7 @@ pub(super) const HAPTICS_INTERVAL_MS: u64 = 40; // 25 Hz (identique au G29)
 pub(super) const SRC_RESYNC_INTERVAL_MS: u64 = 500;
 pub(super) const GEARS_RESYNC_INTERVAL_MS: u64 = 2000;
 pub(super) const DEVICE_RESCAN_INTERVAL_MS: u64 = 1000;
+pub(super) const BATTERY_POLL_INTERVAL_MS: u64 = 5000;
 pub(super) const IBEX_HIDRAW_TIMEOUT_MS: u64 = 300;
 pub(super) const IBEX_STALE_RC_STOP_MS: u64 = 120;
 pub(super) const CONSECUTIVE_SEND_ERR_DISARM: u32 = 10;
@@ -165,6 +166,8 @@ pub struct SteamControllerState {
     pub connected: bool,
     pub device_name: String,
     pub device_path: String,
+    pub battery_pct: Option<u8>,
+    pub battery_charging: bool,
     pub armed: bool,
     pub gear: i8,
     pub steering_norm: f32,
@@ -192,6 +195,8 @@ impl Default for SteamControllerState {
             connected: false,
             device_name: String::new(),
             device_path: String::new(),
+            battery_pct: None,
+            battery_charging: false,
             armed: false,
             gear: 0,
             steering_norm: 0.0,
@@ -278,8 +283,8 @@ impl SteamControllerState {
 
 pub fn key_code_label(key: u16) -> String {
     match key {
-        BTN_START => "Menu / Start (ARM)".to_string(),
-        BTN_SELECT => "View / Select (DVR)".to_string(),
+        BTN_START => "Menu / Start (Menu VR)".to_string(),
+        BTN_SELECT => "View / Select (ARM)".to_string(),
         BTN_MODE => "Steam (Tare HT)".to_string(),
         BTN_SOUTH => "A (Tare HT)".to_string(),
         BTN_EAST => "B (DVR)".to_string(),

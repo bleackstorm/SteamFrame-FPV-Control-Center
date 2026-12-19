@@ -76,6 +76,8 @@ pub struct SteamFrameGpuiApp {
     replay_buffered_bytes: u64,
     replay_status_text: String,
     dmabuf_active: bool,
+    vr_passthrough_enabled: bool,
+    vr_passthrough_supported: bool,
     video_fps: f32,
     video_jitter_ms: f32,
     video_engine_latency_ms: f32,
@@ -93,6 +95,8 @@ pub struct SteamFrameGpuiApp {
     profile_feedback: String,
     ping_result_text: Arc<Mutex<String>>,
     ping_busy: Arc<AtomicBool>,
+    vtx_tx_power: crate::engine::VtxTxPowerMode,
+    vtx_tx_power_feedback: Arc<Mutex<String>>,
     gps_copy_feedback: String,
     monitor_source_override: Option<ControlSource>,
     log_entries: Vec<LogEntry>,
@@ -161,6 +165,8 @@ impl SteamFrameGpuiApp {
             replay_buffered_bytes: 0,
             replay_status_text: String::new(),
             dmabuf_active: false,
+            vr_passthrough_enabled: false,
+            vr_passthrough_supported: false,
             video_fps: 0.0,
             video_jitter_ms: 0.0,
             video_engine_latency_ms: 0.0,
@@ -178,6 +184,8 @@ impl SteamFrameGpuiApp {
             profile_feedback: String::new(),
             ping_result_text: Arc::new(Mutex::new("Non testé".to_string())),
             ping_busy: Arc::new(AtomicBool::new(false)),
+            vtx_tx_power: crate::engine::VtxTxPowerMode::default(),
+            vtx_tx_power_feedback: Arc::new(Mutex::new(String::new())),
             gps_copy_feedback: String::new(),
             monitor_source_override: None,
             log_entries: Vec::new(),
@@ -280,11 +288,15 @@ impl SteamFrameGpuiApp {
                 || self.replay_buffered_bytes != mon.replay_buffered_bytes
                 || self.replay_status_text != mon.replay_status_text
                 || self.dmabuf_active != mon.dmabuf_active
+                || self.vr_passthrough_enabled != mon.vr_passthrough_enabled
+                || self.vr_passthrough_supported != mon.vr_passthrough_supported
             {
                 self.video_frames_total = mon.video_frames_total;
                 self.replay_buffered_bytes = mon.replay_buffered_bytes;
                 self.replay_status_text = mon.replay_status_text.clone();
                 self.dmabuf_active = mon.dmabuf_active;
+                self.vr_passthrough_enabled = mon.vr_passthrough_enabled;
+                self.vr_passthrough_supported = mon.vr_passthrough_supported;
                 changed = true;
             }
             let pose_changed = (self.latest_pose.pan_deg - mon.latest_head_pose.pan_deg).abs()
@@ -313,6 +325,8 @@ impl SteamFrameGpuiApp {
             self.latest_g29 = mon.latest_g29.clone();
 
             if self.latest_controller.connected != mon.latest_controller.connected
+                || self.latest_controller.battery_pct != mon.latest_controller.battery_pct
+                || self.latest_controller.battery_charging != mon.latest_controller.battery_charging
                 || self.latest_controller.armed != mon.latest_controller.armed
                 || self.latest_controller.gear != mon.latest_controller.gear
                 || self.latest_controller.throttle_pct != mon.latest_controller.throttle_pct
@@ -495,6 +509,43 @@ impl SteamFrameGpuiApp {
                 }
                 Err(err_msg) => {
                     log::warn!("[Radxa Zero 3W] Échec commande SSH ({})", err_msg);
+                }
+            }
+        });
+    }
+
+    fn apply_vtx_txpower_ssh(&mut self, mode: crate::engine::VtxTxPowerMode) {
+        if self.subprocess_busy.swap(true, Ordering::AcqRel) {
+            log::warn!("[VTX OpenIPC] Une opération système/SSH est déjà en cours.");
+            *self.vtx_tx_power_feedback.lock() = "SSH déjà en cours...".to_string();
+            return;
+        }
+        let Ok(ip) = self.cfg.radxa_vrx_ip.trim().parse::<std::net::IpAddr>() else {
+            self.subprocess_busy.store(false, Ordering::Release);
+            *self.vtx_tx_power_feedback.lock() = "IP Radxa invalide".to_string();
+            return;
+        };
+        self.vtx_tx_power = mode;
+        *self.vtx_tx_power_feedback.lock() = format!("Application {}...", mode.label());
+        log::info!(
+            "[VTX OpenIPC] Application à chaud TX Power={} via Radxa {}...",
+            mode.label(),
+            ip
+        );
+        let busy = Arc::clone(&self.subprocess_busy);
+        let fb = Arc::clone(&self.vtx_tx_power_feedback);
+        std::thread::spawn(move || {
+            let res = crate::engine::apply_vtx_txpower_ssh(mode, ip);
+            busy.store(false, Ordering::Release);
+            match res {
+                Ok(()) => {
+                    let msg = format!("OK : {} (à chaud)", mode.label());
+                    log::info!("[VTX OpenIPC] Puissance {} appliquée avec succès", mode.label());
+                    *fb.lock() = msg;
+                }
+                Err(err_msg) => {
+                    log::warn!("[VTX OpenIPC] Échec SSH puissance VTX ({})", err_msg);
+                    *fb.lock() = "Échec SSH VTX (voiture allumée ?)".to_string();
                 }
             }
         });

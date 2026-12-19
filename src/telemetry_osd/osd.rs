@@ -22,9 +22,9 @@ impl VrMenuPage {
 }
 
 /// Nombre d'entrées dans le menu principal minimaliste VR (actions essentielles).
-pub const VR_MENU_MAIN_COUNT: usize = 9;
+pub const VR_MENU_MAIN_COUNT: usize = 10;
 /// Nombre d'entrées dans le sous-menu Avancé VR.
-pub const VR_MENU_ADV_COUNT: usize = 10;
+pub const VR_MENU_ADV_COUNT: usize = 11;
 
 /// Données d'affichage zéro-allocation (`Copy`) pour le Menu Minimaliste VR dans le casque.
 #[derive(Debug, Clone, Copy)]
@@ -42,11 +42,14 @@ pub struct VrMenuRenderData {
     pub lens_k1: f32,
     pub camera_fov_deg: f32,
     pub dvr_recording: bool,
+    pub passthrough_on: bool,
+    pub passthrough_supported: bool,
     pub gear_3_max: u16,
     pub vibration_pct: u8,
     pub audio_alerts_on: bool,
     pub audio_volume_pct: u8,
     pub wifi_channel: u16,
+    pub vtx_tx_power_label: &'static str,
     pub quit_confirm_pending: bool,
     pub feedback_msg: Option<(StackStr<48>, bool)>,
 }
@@ -62,6 +65,8 @@ pub struct OsdExtraOptions {
     pub video_fps: f32,
     pub video_jitter_ms: f32,
     pub video_dropped: u64,
+    /// Batterie Steam Controller `(pourcentage 0..=100, en_charge)` si détectée
+    pub sc_battery: Option<(u8, bool)>,
 }
 
 impl Default for OsdExtraOptions {
@@ -75,6 +80,7 @@ impl Default for OsdExtraOptions {
             video_fps: 0.0,
             video_jitter_ms: 0.0,
             video_dropped: 0,
+            sc_battery: None,
         }
     }
 }
@@ -318,27 +324,54 @@ impl OsdOverlay {
         }
 
         if extra.show_video_stats && g29.vrx.is_live() {
-            let mut vrx_buf = StackStr::<48>::new();
-            if g29.vrx.temp_c >= 0.0 {
-                let _ = write!(
-                    vrx_buf,
-                    "VRX {:2.0}C {}/{}DBM FEC:{}",
-                    g29.vrx.temp_c, g29.vrx.rssi_a_dbm, g29.vrx.rssi_b_dbm, g29.vrx.fec_lost
-                );
-            } else {
-                let _ = write!(
-                    vrx_buf,
-                    "VRX {}/{}DBM FEC:{}",
-                    g29.vrx.rssi_a_dbm, g29.vrx.rssi_b_dbm, g29.vrx.fec_lost
-                );
+            let mut vrx_buf = StackStr::<64>::new();
+            match (g29.vrx.temp_c >= 0.0, g29.vrx.vtx_temp_c >= 0.0) {
+                (true, true) => {
+                    let _ = write!(
+                        vrx_buf,
+                        "VRX {:2.0}C VTX {:2.0}C {}/{}DBM FEC:{}",
+                        g29.vrx.temp_c,
+                        g29.vrx.vtx_temp_c,
+                        g29.vrx.rssi_a_dbm,
+                        g29.vrx.rssi_b_dbm,
+                        g29.vrx.fec_lost
+                    );
+                }
+                (true, false) => {
+                    let _ = write!(
+                        vrx_buf,
+                        "VRX {:2.0}C {}/{}DBM FEC:{}",
+                        g29.vrx.temp_c, g29.vrx.rssi_a_dbm, g29.vrx.rssi_b_dbm, g29.vrx.fec_lost
+                    );
+                }
+                (false, true) => {
+                    let _ = write!(
+                        vrx_buf,
+                        "VTX {:2.0}C {}/{}DBM FEC:{}",
+                        g29.vrx.vtx_temp_c,
+                        g29.vrx.rssi_a_dbm,
+                        g29.vrx.rssi_b_dbm,
+                        g29.vrx.fec_lost
+                    );
+                }
+                (false, false) => {
+                    let _ = write!(
+                        vrx_buf,
+                        "VRX {}/{}DBM FEC:{}",
+                        g29.vrx.rssi_a_dbm, g29.vrx.rssi_b_dbm, g29.vrx.fec_lost
+                    );
+                }
             }
             let rx = width
                 .saturating_sub((vrx_buf.as_str().chars().count() as u32) * 6 * scale + 32)
                 as i32;
             let ry = 28 + (18 * scale as i32);
-            let vrx_col = if g29.vrx.is_overheating() || g29.vrx.fec_lost > 0 {
+            let vrx_col = if g29.vrx.is_overheating()
+                || g29.vrx.is_vtx_overheating()
+                || g29.vrx.fec_lost > 0
+            {
                 [255, 70, 70, 255]
-            } else if g29.vrx.temp_c >= 65.0 {
+            } else if g29.vrx.temp_c >= 65.0 || g29.vrx.vtx_temp_c >= 65.0 {
                 [255, 190, 60, 245]
             } else {
                 [130, 225, 255, 240]
@@ -437,10 +470,11 @@ impl OsdOverlay {
             [240, 240, 240, 255],
         );
 
-        Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y);
+        Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y, extra.sc_battery);
     }
 
-    /// Mini-barre discrète affichée dans le casque au démarrage ou en l'absence de signal VRX.
+    /// Mini-barre discrète affichée dans le casque au démarrage, sans signal VRX ou en mode Passthrough.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_vr_standby_bar(
         rgba: &mut [u8],
         width: u32,
@@ -448,23 +482,40 @@ impl OsdOverlay {
         has_video_stream: bool,
         control_source: ControlSource,
         dvr_recording: bool,
+        passthrough_active: bool,
+        sc_battery: Option<(u8, bool)>,
     ) {
         let scale = (height / 360).max(1);
         let s = scale as i32;
         let char_w = 6 * s;
 
-        let mut bar_buf = StackStr::<64>::new();
-        let vrx_lbl = if has_video_stream { "VRX OK" } else { "VRX ATTENTE" };
+        let mut bar_buf = StackStr::<96>::new();
+        let lead_lbl = if passthrough_active {
+            "PASSTHROUGH ACTIF"
+        } else if has_video_stream {
+            "VRX OK"
+        } else {
+            "VRX ATTENTE"
+        };
         let src_lbl = match control_source {
             ControlSource::G29 => "G29",
             ControlSource::SteamController => "STEAM",
         };
         let dvr_lbl = if dvr_recording { " | REC" } else { "" };
-        let _ = write!(
-            bar_buf,
-            "{} | CTRL: {}{} | MENU: OPT/VIEW/MENU",
-            vrx_lbl, src_lbl, dvr_lbl
-        );
+        if let Some((pct, charging)) = sc_battery {
+            let chg = if charging { "+" } else { "" };
+            let _ = write!(
+                bar_buf,
+                "{} | CTRL: {} ({}%{}){} | MENU: MENU/OPT",
+                lead_lbl, src_lbl, pct, chg, dvr_lbl
+            );
+        } else {
+            let _ = write!(
+                bar_buf,
+                "{} | CTRL: {}{} | MENU: MENU/OPT",
+                lead_lbl, src_lbl, dvr_lbl
+            );
+        }
 
         let text = bar_buf.as_str();
         let text_w = text.chars().count() as i32 * char_w;
@@ -483,7 +534,7 @@ impl OsdOverlay {
             by,
             bar_w,
             bar_h,
-            if has_video_stream {
+            if passthrough_active || has_video_stream {
                 [0, 220, 255, 255]
             } else {
                 [255, 180, 40, 255]
@@ -675,6 +726,19 @@ impl OsdOverlay {
                     }
                 }
                 (VrMenuPage::Main, 7) => {
+                    let _ = write!(label_buf, "{}PASSTHROUGH VR", prefix);
+                    if !menu.passthrough_supported {
+                        let _ = write!(val_buf, "< N/A >");
+                        [140, 150, 165, 255]
+                    } else if menu.passthrough_on {
+                        let _ = write!(val_buf, "< ON >");
+                        [0, 235, 255, 255]
+                    } else {
+                        let _ = write!(val_buf, "< OFF >");
+                        [160, 175, 195, 255]
+                    }
+                }
+                (VrMenuPage::Main, 8) => {
                     let _ = write!(label_buf, "{}REGLAGES AVANCES", prefix);
                     let _ = write!(val_buf, "[ OUVRIR > ]");
                     [160, 215, 255, 255]
@@ -748,10 +812,19 @@ impl OsdOverlay {
                         [160, 175, 195, 255]
                     }
                 }
-                (VrMenuPage::Advanced, _) => {
+                (VrMenuPage::Advanced, 9) => {
                     let _ = write!(label_buf, "{}CANAL RADXA 5.8G", prefix);
                     let _ = write!(val_buf, "< CH {} >", menu.wifi_channel);
                     [255, 190, 60, 255]
+                }
+                (VrMenuPage::Advanced, _) => {
+                    let _ = write!(label_buf, "{}VTX TX POWER", prefix);
+                    let _ = write!(val_buf, "< {} >", menu.vtx_tx_power_label);
+                    if menu.vtx_tx_power_label == "AUTO" {
+                        [90, 255, 130, 255]
+                    } else {
+                        [255, 190, 60, 255]
+                    }
                 }
             };
 
@@ -894,6 +967,7 @@ impl OsdOverlay {
         g29: &G29State,
         scale: u32,
         bottom_y: i32,
+        sc_battery: Option<(u8, bool)>,
     ) {
         if let Some(toast) = g29.active_toast() {
             let mut toast_buf = StackStr::<32>::new();
@@ -945,6 +1019,35 @@ impl OsdOverlay {
         let _ = write!(pedal_buf, "GAZ {:3}%  FRN {:3}%", g29.throttle_pct, g29.brake_pct);
         let pedal_x = arm_x + ((arm_lbl.len() as i32 + 2) * 6 * scale as i32);
         Self::draw_text(rgba, width, height, pedal_x, gear_y, pedal_buf.as_str(), scale, [230, 235, 245, 255]);
+
+        if is_steam {
+            if let Some((pct, charging)) = sc_battery {
+                let mut sc_bat_buf = StackStr::<24>::new();
+                if charging {
+                    let _ = write!(sc_bat_buf, "SC BAT {:3}%+", pct);
+                } else {
+                    let _ = write!(sc_bat_buf, "SC BAT {:3}%", pct);
+                }
+                let sc_bat_color = if pct < 15 {
+                    [255, 65, 65, 255]
+                } else if pct < 30 {
+                    [255, 190, 45, 255]
+                } else {
+                    [90, 255, 130, 255]
+                };
+                let sc_bat_x = pedal_x + ((pedal_buf.as_str().len() as i32 + 2) * 6 * scale as i32);
+                Self::draw_text(
+                    rgba,
+                    width,
+                    height,
+                    sc_bat_x,
+                    gear_y,
+                    sc_bat_buf.as_str(),
+                    scale,
+                    sc_bat_color,
+                );
+            }
+        }
     }
 
     /// Dessine une flèche vectorielle directionnelle vers le point Home (0° = haut, +90° = droite).

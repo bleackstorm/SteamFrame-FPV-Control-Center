@@ -1,4 +1,5 @@
 use crate::config::VehicleProfile;
+use crate::engine::radxa_ssh::{VtxTxPowerMode, VTX_TX_POWER_PRESETS};
 use crate::telemetry_osd::VrMenuPage;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,7 @@ pub struct VrMenuState {
     pub profiles: Vec<VehicleProfile>,
     pub profile_idx: usize,
     pub wifi_channel: u16,
+    pub vtx_tx_power: VtxTxPowerMode,
     pub radxa_vrx_ip: String,
     pub quit_confirm_until: Option<Instant>,
     pub feedback: Option<(String, bool, Instant)>,
@@ -26,6 +28,7 @@ impl Default for VrMenuState {
             profiles: VehicleProfile::builtin_presets(),
             profile_idx: 0,
             wifi_channel: 161,
+            vtx_tx_power: VtxTxPowerMode::default(),
             radxa_vrx_ip: "192.168.1.1".to_string(),
             quit_confirm_until: None,
             feedback: None,
@@ -109,7 +112,7 @@ impl VrMenuState {
         self.quit_confirm_until = None;
         if self.page == VrMenuPage::Advanced {
             self.page = VrMenuPage::Main;
-            self.selected_idx = 7;
+            self.selected_idx = 8;
             self.feedback = None;
             true
         } else {
@@ -137,6 +140,17 @@ impl VrMenuState {
         self.wifi_channel = RADXA_WIFI_CHANNELS[next_pos];
         self.set_feedback("A/CROIX POUR APPLIQUER", false);
     }
+
+    pub fn cycle_vtx_tx_power(&mut self, step: i32) {
+        let cur_pos = VTX_TX_POWER_PRESETS
+            .iter()
+            .position(|&m| m == self.vtx_tx_power)
+            .unwrap_or(2);
+        let next_pos = (cur_pos as isize + step as isize)
+            .rem_euclid(VTX_TX_POWER_PRESETS.len() as isize) as usize;
+        self.vtx_tx_power = VTX_TX_POWER_PRESETS[next_pos];
+        self.set_feedback("A/CROIX POUR APPLIQUER", false);
+    }
 }
 
 #[cfg(test)]
@@ -156,13 +170,13 @@ mod tests {
         st.move_selection(1);
         assert_eq!(st.selected_idx, 0);
 
-        // Sous-menu Avancé -> Retour revient sur Main(7) sans fermer
+        // Sous-menu Avancé -> Retour revient sur Main(8) sans fermer
         st.page = VrMenuPage::Advanced;
         st.selected_idx = 2;
         assert!(st.back());
         assert!(st.open);
         assert_eq!(st.page, VrMenuPage::Main);
-        assert_eq!(st.selected_idx, 7);
+        assert_eq!(st.selected_idx, 8);
 
         // Second back ferme le menu
         assert!(!st.back());

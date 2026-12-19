@@ -1,3 +1,4 @@
+mod battery;
 mod evdev_reader;
 mod gearbox;
 mod haptics;
@@ -20,6 +21,7 @@ use crate::g29_bridge::G29State;
 use crate::nomad_elrs::{CRSF_CHANNEL_MAX, CRSF_CHANNEL_MID};
 use crate::telemetry_osd::TelemetryState;
 use anyhow::{anyhow, Result};
+use battery::read_steam_controller_battery;
 use hidraw_ibex::OpenGamepad;
 use parking_lot::Mutex;
 use std::io::ErrorKind;
@@ -163,6 +165,7 @@ impl SteamControllerWorker {
     ) {
         let mut gamepad: Option<OpenGamepad> = None;
         let mut last_scan: Option<Instant> = None;
+        let mut last_battery_poll: Option<Instant> = None;
         let mut last_src_sync: Option<Instant> = None;
         let mut last_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
         let mut pressed_keys: Vec<u16> = Vec::with_capacity(16);
@@ -287,10 +290,14 @@ impl SteamControllerWorker {
                 last_scan = Some(Instant::now());
                 if let Some(opened) = OpenGamepad::open_best(cfg.device_override.as_deref()) {
                     log::info!("[Steam Controller] Connecté : {}", opened.summary_log());
+                    let bat = read_steam_controller_battery(opened.path());
+                    last_battery_poll = Some(Instant::now());
                     let mut st = state.lock();
                     st.connected = true;
                     st.device_name = opened.name().to_string();
                     st.device_path = opened.path().to_string();
+                    st.battery_pct = bat.map(|b| b.percent);
+                    st.battery_charging = bat.is_some_and(|b| b.charging);
                     st.armed = false;
                     st.gear = 0;
                     st.rumble_left_pct = 0;
@@ -309,10 +316,14 @@ impl SteamControllerWorker {
                         ibex.summary_log()
                     );
                     haptics.reset();
+                    let bat = read_steam_controller_battery(ibex.path());
+                    last_battery_poll = Some(Instant::now());
                     let mut st = state.lock();
                     st.connected = true;
                     st.device_name = ibex.name().to_string();
                     st.device_path = ibex.path().to_string();
+                    st.battery_pct = bat.map(|b| b.percent);
+                    st.battery_charging = bat.is_some_and(|b| b.charging);
                     st.armed = false;
                     st.gear = 0;
                     st.rumble_left_pct = 0;
@@ -320,6 +331,19 @@ impl SteamControllerWorker {
                     st.set_toast("SC IBEX CONNECTE");
                     gamepad = Some(ibex);
                     rumble_is_zero = true;
+                }
+            }
+
+            // 2b. Sondage périodique (5 s) du niveau de batterie du Steam Controller via sysfs
+            if let Some(ref gp) = gamepad {
+                if last_battery_poll
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(BATTERY_POLL_INTERVAL_MS))
+                {
+                    last_battery_poll = Some(Instant::now());
+                    let bat = read_steam_controller_battery(gp.path());
+                    let mut st = state.lock();
+                    st.battery_pct = bat.map(|b| b.percent);
+                    st.battery_charging = bat.is_some_and(|b| b.charging);
                 }
             }
 
@@ -348,6 +372,8 @@ impl SteamControllerWorker {
 
                 let mut st = state.lock();
                 st.connected = false;
+                st.battery_pct = None;
+                st.battery_charging = false;
                 st.armed = false;
                 st.gear = 0;
                 st.steering_norm = 0.0;
@@ -626,13 +652,13 @@ impl SteamControllerWorker {
         haptics: &mut SteamHapticsSynthesizer,
     ) -> (bool, Option<DeferredControlAction>) {
         match key {
-            // Armement / Désarmement (Start / Menu) — désarmement toujours autorisé, armement bloqué si menu VR ouvert
-            BTN_START => {
+            // Armement / Désarmement (View / Select) — désarmement toujours autorisé, armement bloqué si menu VR ouvert
+            BTN_SELECT => {
                 if st.armed {
                     st.armed = false;
                     st.set_toast("DESARME");
                     haptics.on_disarm();
-                    log::info!("[Steam Controller] Véhicule DÉSARMÉ (Menu/Start).");
+                    log::info!("[Steam Controller] Véhicule DÉSARMÉ (View/Select).");
                     return (true, None);
                 } else if menu_open {
                     st.set_toast("FERMER MENU VR");
@@ -641,7 +667,7 @@ impl SteamControllerWorker {
                     *just_armed = true;
                     st.set_toast("ARME (SC)");
                     haptics.on_arm();
-                    log::info!("[Steam Controller] Véhicule ARMÉ (Menu/Start).");
+                    log::info!("[Steam Controller] Véhicule ARMÉ (View/Select).");
                     return (true, None);
                 } else {
                     st.set_toast("ARM REFUSE (N+GAZ 0)");
@@ -682,7 +708,7 @@ impl SteamControllerWorker {
                 }
             }
             // Actions Cockpit & Menu Rapide VR (exécutées hors du verrou `state.lock()`)
-            BTN_SELECT => return (false, Some(DeferredControlAction::ToggleVrMenu)),
+            BTN_START => return (false, Some(DeferredControlAction::ToggleVrMenu)),
             BTN_SOUTH if menu_open => return (false, Some(DeferredControlAction::VrMenuActivate)),
             BTN_EAST if menu_open => return (false, Some(DeferredControlAction::VrMenuClose)),
             BTN_DPAD_UP if menu_open => return (false, Some(DeferredControlAction::VrMenuMove(-1))),
@@ -1138,9 +1164,9 @@ mod tests {
         );
         assert_eq!(st.gear, 0);
 
-        // Armement + montée de rapport dans le même tick : rapport bloqué
+        // Armement (View / Select) + montée de rapport dans le même tick : rapport bloqué
         SteamControllerWorker::handle_key_press_locked(
-            BTN_START,
+            BTN_SELECT,
             true,
             false,
             &mut just_armed,
@@ -1158,9 +1184,20 @@ mod tests {
         );
         assert_eq!(st.gear, 0);
 
+        // Bouton Menu / Start ouvre le Menu VR
+        let (_, menu_act) = SteamControllerWorker::handle_key_press_locked(
+            BTN_START,
+            true,
+            false,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert!(matches!(menu_act, Some(DeferredControlAction::ToggleVrMenu)));
+
         // Menu VR ouvert : désarmement toujours autorisé, ré-armement bloqué
         SteamControllerWorker::handle_key_press_locked(
-            BTN_START,
+            BTN_SELECT,
             true,
             true,
             &mut just_armed,
@@ -1169,7 +1206,7 @@ mod tests {
         );
         assert!(!st.armed);
         SteamControllerWorker::handle_key_press_locked(
-            BTN_START,
+            BTN_SELECT,
             true,
             true,
             &mut just_armed,
