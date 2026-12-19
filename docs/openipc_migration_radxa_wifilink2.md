@@ -42,10 +42,15 @@ Synthèse de la migration depuis RubyFPV 11.7 vers **OpenIPC (`wfb-ng` + `majest
   - `/etc/network/interfaces.d/usb0` + `/etc/udhcpd_usb0.conf` : `usb0` sur `192.168.1.1/24`, DHCP `192.168.1.10..20`.
   - `/etc/wifibroadcast.cfg` : canal `161`, 20 MHz, `[gs_video] peer = 'connect://192.168.1.10:5600'`, `[gs_mavlink] peer = 'connect://192.168.1.10:14551'`.
   - `/etc/init.d/S99pixelpilot` : désactivé (`exit 0`) pour libérer le CPU en mode USB-C.
-  - `/etc/init.d/S95g29_relay` : lance `/usr/local/bin/radxa_g29_relay.py` (pont RP2350 + télémétrie `$VRX` `wfb_rx`/thermique sur UDP `14552`).
+  - `/etc/init.d/S95g29_relay` : charge l'overlay ConfigFS `/usr/local/lib/rk3568-uart9-m1.dtbo` (active `/dev/ttyS9` sur Pin 21 TX / Pin 24 RX sans modifier le `squashfs`) puis lance `/usr/local/bin/radxa_g29_relay.py` (pont RP2350 + télémétrie `$VRX` `wfb_rx`/thermique sur UDP `14552`). Déployable en une commande via `./scripts/setup_radxa_openipc_uart9.sh`.
   - Clé SSH publique installée dans `/root/.ssh/authorized_keys`.
 
-## 5. Commande de lancement
-```bash
-./launch.sh --codec h265 --stream-transport rtp
-```
+## 5. Commande de lancement & mesures Steam Frame ARM64
+- **Lancement** :
+  ```bash
+  ./scripts/setup_usb_rndis.sh
+  ./launch_vr.sh --codec h265 --stream-transport rtp
+  ```
+- **Mesures validées sur Steam Frame ARM64** (`720p120 H.265`, `8 212 kbps`, hub USB 5V coupé -> `enu1u4` `cdc_ncm`) :
+  - Pipeline GStreamer `v4l2h265dec` + `udpsrc do-timestamp=true` : **`1,15 ms`** médiane (`rtph265depay` `0,043 ms`, `h265parse` `0,074 ms`, `v4l2h265dec` `0,944 ms`, `0` warning `Too old frames`).
+  - Relais Radxa UDP (`$PING`/`$PONG`, `uart_ok=1`) : **`3,14 ms`** RTT médian (~`1,5 ms` aller simple).

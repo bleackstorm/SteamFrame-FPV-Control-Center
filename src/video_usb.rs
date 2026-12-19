@@ -555,7 +555,7 @@ fn pipeline_description_with_decoder(p: &PipelineParams, decoder_desc: &str) -> 
     let is_hw_dec = !decoder_desc.starts_with("avdec_") && decoder_desc != "decodebin";
     if p.prefer_dmabuf && is_hw_dec && p.output_format == PixelFormat::Nv12 {
         return format!(
-            "udpsrc name=udp_src buffer-size=4194304 retrieve-sender-address=false ! \
+            "udpsrc name=udp_src buffer-size=4194304 do-timestamp=true retrieve-sender-address=false ! \
              {depay_and_parse} ! \
              {decoder_desc} ! \
              video/x-raw(memory:DMABuf),format=NV12,width={w},height={h};video/x-raw,format=NV12,width={w},height={h} ! \
@@ -565,7 +565,7 @@ fn pipeline_description_with_decoder(p: &PipelineParams, decoder_desc: &str) -> 
 
     // En NV12, `videoconvert` devient un pass-through 0% CPU dès que le décodeur sort déjà en NV12.
     format!(
-        "udpsrc name=udp_src buffer-size=4194304 retrieve-sender-address=false ! \
+        "udpsrc name=udp_src buffer-size=4194304 do-timestamp=true retrieve-sender-address=false ! \
          {depay_and_parse} ! \
          {decoder_desc} ! \
          videoscale ! videoconvert ! \

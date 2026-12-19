@@ -328,7 +328,7 @@ impl VulkanXrContext {
         let ext_fd = vk::KHR_EXTERNAL_MEMORY_FD_NAME;
         let ext_dmabuf = vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME;
         let supports_dmabuf = has_ext(ext_fd) && has_ext(ext_dmabuf);
-        let enabled_dev_exts: Vec<*const i8> = if supports_dmabuf {
+        let enabled_dev_exts: Vec<*const std::ffi::c_char> = if supports_dmabuf {
             vec![ext_fd.as_ptr(), ext_dmabuf.as_ptr()]
         } else {
             Vec::new()
