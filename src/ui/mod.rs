@@ -16,6 +16,7 @@ use crate::g29_bridge::G29State;
 use crate::logger::{LogBuffer, LogEntry, LogFilter};
 use crate::nomad_elrs::{HeadPoseSample, NomadHeadTracker, NomadProtocol};
 use crate::telemetry_osd::TelemetryState;
+use crate::updater::{UpdateManager, UpdateSnapshot};
 use anyhow::Result;
 use gpui::{
     div, prelude::*, px, rgb, rgba, size, App, Application, Bounds, Context,
@@ -120,6 +121,11 @@ pub struct SteamFrameGpuiApp {
     is_restarting: Arc<AtomicBool>,
     subprocess_busy: Arc<AtomicBool>,
     is_closing: Arc<AtomicBool>,
+    // Mises à jour in-app (GitHub Releases sans recompilation)
+    update_manager: UpdateManager,
+    update_snapshot: UpdateSnapshot,
+    last_update_revision: u64,
+    update_notice_dismissed: bool,
 }
 
 impl SteamFrameGpuiApp {
@@ -135,6 +141,15 @@ impl SteamFrameGpuiApp {
         let last_config_revision = controls.config_revision();
         let target_port_buf = cfg.nomad_port.to_string();
         let initial_control_source = ControlSource::from_str(&cfg.control_source);
+        let update_manager = UpdateManager::new();
+        let update_snapshot = update_manager.snapshot();
+        if cfg.auto_check_updates {
+            update_manager.check_async(
+                cfg.update_include_prereleases,
+                Some(Duration::from_secs(2)),
+                true,
+            );
+        }
 
         Self {
             cfg,
@@ -208,6 +223,10 @@ impl SteamFrameGpuiApp {
             is_restarting: Arc::new(AtomicBool::new(false)),
             subprocess_busy: Arc::new(AtomicBool::new(false)),
             is_closing,
+            update_manager,
+            update_snapshot,
+            last_update_revision: 0,
+            update_notice_dismissed: false,
         }
     }
 
@@ -432,6 +451,14 @@ impl SteamFrameGpuiApp {
         }
 
         if self.glass_to_glass_test && self.active_tab == ActiveTab::Cockpit {
+            changed = true;
+        }
+
+        // 5. Synchronisation lock-free de l'état des mises à jour in-app
+        let upd_rev = self.update_manager.revision();
+        if upd_rev != self.last_update_revision {
+            self.last_update_revision = upd_rev;
+            self.update_snapshot = self.update_manager.snapshot();
             changed = true;
         }
 
@@ -793,6 +820,21 @@ impl SteamFrameGpuiApp {
             self.restart_engine_async("[Action Utilisateur] Mode VR désactivé (Mode Bureau léger), redémarrage du moteur FPV...");
         }
     }
+
+    pub(super) fn relaunch_after_update(&mut self) {
+        log::info!("[Updater] Arrêt propre du moteur FPV et relance de la nouvelle version...");
+        self.is_closing.store(true, Ordering::Release);
+        self.engine.lock().stop();
+        match crate::updater::spawn_relaunch_process() {
+            Ok(()) => {
+                crate::request_shutdown();
+            }
+            Err(e) => {
+                self.is_closing.store(false, Ordering::Release);
+                log::error!("[Updater] Impossible de relancer automatiquement : {:#}", e);
+            }
+        }
+    }
 }
 
 impl Drop for SteamFrameGpuiApp {
@@ -819,6 +861,8 @@ impl Render for SteamFrameGpuiApp {
             .overflow_hidden()
             // 1. HEADER COCKPIT BAR AVEC MENU D'ONGLETS
             .child(self.render_header(cx))
+            // 1b. NOTIFICATION DISCRÈTE DE MISE À JOUR (si disponible et non masquée)
+            .when_some(self.render_update_banner(cx), |el, banner| el.child(banner))
             // 2. VUE ACTIVE (Cockpit plein format, Réglages, Télémétrie, Logs)
             .child(
                 div()
@@ -870,6 +914,7 @@ impl SteamFrameGpuiApp {
                             .text_color(rgb(COLOR_CYAN))
                             .child(concat!("🥽 SteamFrame FPV v", env!("CARGO_PKG_VERSION"))),
                     )
+                    .when_some(self.render_header_update_pill(cx), |el, pill| el.child(pill))
                     .child(self.render_status_badge("VRX", &self.usb_status))
                     .child(self.render_status_badge("VR", &self.xr_status))
                     .child(self.render_status_badge("DVR", &self.dvr_status)),
