@@ -1,4 +1,4 @@
-# SteamFrame FPV (`steamframe-fpv` v0.4.0)
+# SteamFrame FPV (`steamframe-fpv` v0.4.1)
 
 Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rust**, conçue pour le casque **Steam Frame** avec :
 
@@ -89,7 +89,12 @@ sudo pacman -Sy --needed base-devel pkgconf rust cargo \
 ```
 
 ### 2. Installation rapide (sans recompilation via GitHub Releases)
-Téléchargez l'archive précompilée correspondant à votre machine dans [GitHub Releases](https://github.com/bleackstorm/SteamFrame-FPV-Control-Center/releases) (`steamframe-fpv-v*-linux-aarch64.tar.gz` pour Steam Frame ou `linux-x86_64.tar.gz` pour PC Linux), extrayez-la et lancez `./launch.sh`. Les mises à jour suivantes se font ensuite directement depuis l'onglet **⚙️ Réglages → Mises à jour** sans recompiler.
+Téléchargez l'archive précompilée correspondant à votre machine dans [GitHub Releases](https://github.com/bleackstorm/SteamFrame-FPV-Control-Center/releases) (`steamframe-fpv-v*-linux-aarch64.tar.gz` pour Steam Frame ou `linux-x86_64.tar.gz` pour PC Linux), extrayez-la puis lancez :
+```bash
+./install.sh     # installe les raccourcis Bureau + Mode VR (optionnel: ./install.sh --udev)
+./launch.sh      # ou ./launch_vr.sh pour le Mode VR natif direct
+```
+Les mises à jour suivantes se font directement depuis l'onglet **⚙️ Réglages → Mises à jour** sans recompiler *(pour un dépôt GitHub privé, placez un token Fine-grained `Contents: Read-only` dans `~/.config/steamframe-fpv/github_token` ou `GITHUB_TOKEN`)*.
 
 ### 3. Compilation locale et Lancement
 ```bash

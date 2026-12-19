@@ -36,8 +36,10 @@ pub struct ReleaseInfo {
     pub published_at: String,
     pub asset_name: String,
     pub asset_url: String,
+    pub asset_api_url: Option<String>,
     pub asset_size: u64,
     pub checksum_url: Option<String>,
+    pub checksum_api_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,8 @@ struct GithubRelease {
 #[derive(Debug, Deserialize)]
 struct GithubAsset {
     name: String,
+    #[serde(default)]
+    url: String,
     browser_download_url: String,
     #[serde(default)]
     size: u64,
@@ -343,11 +347,19 @@ fn select_best_release(
         else {
             continue;
         };
-        let checksum_url = rel
+        let checksum_asset = rel
             .assets
             .iter()
-            .find(|a| a.name == "SHA256SUMS.txt" && a.browser_download_url.starts_with("https://"))
-            .map(|a| a.browser_download_url.clone());
+            .find(|a| a.name == "SHA256SUMS.txt" && a.browser_download_url.starts_with("https://"));
+        let checksum_url = checksum_asset.map(|a| a.browser_download_url.clone());
+        let checksum_api_url = checksum_asset
+            .filter(|a| a.url.starts_with("https://"))
+            .map(|a| a.url.clone());
+        let asset_api_url = if asset.url.starts_with("https://") {
+            Some(asset.url.clone())
+        } else {
+            None
+        };
 
         let is_newer = best.as_ref().map(|(bv, _)| &ver > bv).unwrap_or(true);
         if is_newer {
@@ -365,8 +377,10 @@ fn select_best_release(
                 published_at: rel.published_at.clone().unwrap_or_default(),
                 asset_name: asset.name.clone(),
                 asset_url: asset.browser_download_url.clone(),
+                asset_api_url,
                 asset_size: asset.size,
                 checksum_url,
+                checksum_api_url,
             };
             best = Some((ver, info));
         }
@@ -375,28 +389,79 @@ fn select_best_release(
     Ok(best.map(|(_, info)| info))
 }
 
-fn curl_fetch_text(url: &str, timeout_secs: u64) -> Result<String> {
+fn github_token_file_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("steamframe-fpv").join("github_token"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".config").join("steamframe-fpv").join("github_token"))
+}
+
+fn read_token_from_file(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Recherche un token GitHub optionnel (pour les dépôts privés) :
+/// 1. Variables d'environnement `STEAMFRAME_FPV_GITHUB_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`
+/// 2. Fichier `~/.config/steamframe-fpv/github_token`
+fn resolve_github_token() -> Option<String> {
+    for var in ["STEAMFRAME_FPV_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    github_token_file_path().and_then(|p| read_token_from_file(&p))
+}
+
+fn curl_fetch_text(
+    url: &str,
+    timeout_secs: u64,
+    accept_header: &str,
+    token: Option<&str>,
+) -> Result<String> {
     if !url.starts_with("https://") {
         bail!("URL non sécurisée refusée : {}", url);
     }
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            &timeout_secs.to_string(),
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            &format!("User-Agent: SteamFrame-FPV/{}", CURRENT_VERSION),
-            url,
-        ])
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fsSL",
+        "--connect-timeout",
+        "8",
+        "--max-time",
+        &timeout_secs.to_string(),
+        "-H",
+        &format!("Accept: {}", accept_header),
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-H",
+        &format!("User-Agent: SteamFrame-FPV/{}", CURRENT_VERSION),
+    ]);
+    if let Some(tok) = token {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok));
+    }
+    let out = cmd
+        .arg(url)
         .output()
         .context("Impossible de lancer `curl` (vérifiez que curl est installé)")?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if token.is_none() && stderr.contains("404") {
+            bail!(
+                "Erreur HTTP 404 (dépôt GitHub privé ou introuvable). Ajoutez un token lecture-seule dans ~/.config/steamframe-fpv/github_token ou GITHUB_TOKEN."
+            );
+        }
         if stderr.is_empty() {
             bail!("Erreur HTTP / réseau (curl exit={})", out.status);
         }
@@ -414,7 +479,8 @@ fn check_for_updates_blocking(
         "https://api.github.com/repos/{}/releases?per_page=20",
         GITHUB_REPO
     );
-    let raw = curl_fetch_text(&url, 15)?;
+    let token = resolve_github_token();
+    let raw = curl_fetch_text(&url, 15, "application/vnd.github+json", token.as_deref())?;
     let releases: Vec<GithubRelease> =
         serde_json::from_str(&raw).context("Impossible de parser la réponse JSON GitHub Releases")?;
     select_best_release(&releases, current_version, arch, include_prereleases)
@@ -460,23 +526,33 @@ fn download_file_with_progress(
     url: &str,
     dest: &Path,
     info: &ReleaseInfo,
+    token: Option<&str>,
+    use_octet_stream: bool,
     state: &Arc<Mutex<UpdateStatus>>,
     rev: &Arc<AtomicU64>,
 ) -> Result<()> {
     if !url.starts_with("https://") {
         bail!("URL de téléchargement non HTTPS refusée");
     }
-    let mut child = Command::new("curl")
-        .args([
-            "-fSL",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "300",
-            "-H",
-            &format!("User-Agent: SteamFrame-FPV/{}", CURRENT_VERSION),
-            "-o",
-        ])
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-fSL",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "300",
+        "-H",
+        &format!("User-Agent: SteamFrame-FPV/{}", CURRENT_VERSION),
+    ]);
+    if use_octet_stream {
+        cmd.args(["-H", "Accept: application/octet-stream"]);
+    }
+    if let Some(tok) = token {
+        cmd.args(["-H", "X-GitHub-Api-Version: 2022-11-28"]);
+        cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok));
+    }
+    let mut child = cmd
+        .arg("-o")
         .arg(dest)
         .arg(url)
         .stdout(Stdio::null())
@@ -625,6 +701,32 @@ fn atomic_replace_binary(target_exe: &Path, new_binary: &Path) -> Result<bool> {
     Ok(backup_ok)
 }
 
+fn rewrite_desktop_entry_paths(content: &str, install_dir: &Path) -> String {
+    let dir_str = install_dir.display().to_string();
+    let mut out = Vec::new();
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Exec=") {
+            let script = if rest.contains("launch_vr.sh") {
+                "launch_vr.sh"
+            } else {
+                "launch.sh"
+            };
+            out.push(format!("Exec={}/{}", dir_str, script));
+        } else if line.starts_with("Path=") {
+            out.push(format!("Path={}", dir_str));
+        } else if line.starts_with("Icon=") {
+            out.push(format!("Icon={}/assets/icon.png", dir_str));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    let mut joined = out.join("\n");
+    if content.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
 fn perform_download_and_install(
     info: &ReleaseInfo,
     state: &Arc<Mutex<UpdateStatus>>,
@@ -655,11 +757,25 @@ fn perform_download_and_install(
     }
     let _guard = StagingGuard(staging_dir.clone());
 
+    let token = resolve_github_token();
+    let (download_url, use_api_asset) = match (token.as_deref(), info.asset_api_url.as_deref()) {
+        (Some(_), Some(api_url)) => (api_url, true),
+        _ => (info.asset_url.as_str(), false),
+    };
+
     let archive_path = staging_dir.join(&info.asset_name);
-    download_file_with_progress(&info.asset_url, &archive_path, info, state, rev)?;
+    download_file_with_progress(
+        download_url,
+        &archive_path,
+        info,
+        token.as_deref(),
+        use_api_asset,
+        state,
+        rev,
+    )?;
 
     // Vérification SHA-256 si SHA256SUMS.txt est fourni par la release
-    if let Some(checksum_url) = &info.checksum_url {
+    if info.checksum_url.is_some() || info.checksum_api_url.is_some() {
         UpdateManager::set_status(
             state,
             rev,
@@ -668,7 +784,14 @@ fn perform_download_and_install(
                 stage: "Vérification SHA-256...".to_string(),
             },
         );
-        let sums_txt = curl_fetch_text(checksum_url, 15)?;
+        let (sums_url, sums_accept) = match (token.as_deref(), info.checksum_api_url.as_deref()) {
+            (Some(_), Some(api_url)) => (api_url, "application/octet-stream"),
+            _ => (
+                info.checksum_url.as_deref().unwrap_or_default(),
+                "text/plain, */*",
+            ),
+        };
+        let sums_txt = curl_fetch_text(sums_url, 15, sums_accept, token.as_deref())?;
         if let Some(expected) = parse_sha256sums(&sums_txt, &info.asset_name) {
             let actual = compute_file_sha256(&archive_path)?;
             if actual != expected {
@@ -729,20 +852,24 @@ fn perform_download_and_install(
     // En installation release autonome (hors dossier cargo target/), mettre aussi à jour scripts et lanceurs
     if !is_cargo_target_dir(target_dir) {
         if let Some(extracted_root) = extracted_bin.parent() {
-            for fname in [
-                "launch.sh",
-                "launch_vr.sh",
-                "steamframe-fpv.desktop",
-                "steamframe-fpv-vr.desktop",
-            ] {
+            for fname in ["install.sh", "launch.sh", "launch_vr.sh"] {
                 let src = extracted_root.join(fname);
                 if src.is_file() {
                     let dst = target_dir.join(fname);
                     let tmp = target_dir.join(format!(".{}.tmp", fname));
                     if fs::copy(&src, &tmp).is_ok() {
-                        if fname.ends_with(".sh") {
-                            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
-                        }
+                        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+                        let _ = fs::rename(&tmp, &dst);
+                    }
+                }
+            }
+            for fname in ["steamframe-fpv.desktop", "steamframe-fpv-vr.desktop"] {
+                let src = extracted_root.join(fname);
+                if let Ok(content) = fs::read_to_string(&src) {
+                    let rewritten = rewrite_desktop_entry_paths(&content, target_dir);
+                    let dst = target_dir.join(fname);
+                    let tmp = target_dir.join(format!(".{}.tmp", fname));
+                    if fs::write(&tmp, rewritten).is_ok() {
                         let _ = fs::rename(&tmp, &dst);
                     }
                 }
@@ -822,11 +949,13 @@ mod tests {
                 assets: vec![
                     GithubAsset {
                         name: "steamframe-fpv-v0.5.0-beta.1-linux-aarch64.tar.gz".to_string(),
+                        url: "https://api.github.com/repos/bleackstorm/SteamFrame-FPV-Control-Center/releases/assets/101".to_string(),
                         browser_download_url: "https://github.com/bleackstorm/SteamFrame-FPV-Control-Center/releases/download/v0.5.0-beta.1/steamframe-fpv-v0.5.0-beta.1-linux-aarch64.tar.gz".to_string(),
                         size: 12_000_000,
                     },
                     GithubAsset {
                         name: "SHA256SUMS.txt".to_string(),
+                        url: "https://api.github.com/repos/bleackstorm/SteamFrame-FPV-Control-Center/releases/assets/102".to_string(),
                         browser_download_url: "https://github.com/bleackstorm/SteamFrame-FPV-Control-Center/releases/download/v0.5.0-beta.1/SHA256SUMS.txt".to_string(),
                         size: 256,
                     },
@@ -843,11 +972,13 @@ mod tests {
                 assets: vec![
                     GithubAsset {
                         name: "steamframe-fpv-v0.4.2-linux-aarch64.tar.gz".to_string(),
+                        url: "https://api.github.com/repos/bleackstorm/SteamFrame-FPV-Control-Center/releases/assets/201".to_string(),
                         browser_download_url: "https://github.com/bleackstorm/SteamFrame-FPV-Control-Center/releases/download/v0.4.2/steamframe-fpv-v0.4.2-linux-aarch64.tar.gz".to_string(),
                         size: 11_500_000,
                     },
                     GithubAsset {
                         name: "steamframe-fpv-v0.4.2-linux-x86_64.tar.gz".to_string(),
+                        url: "https://api.github.com/repos/bleackstorm/SteamFrame-FPV-Control-Center/releases/assets/202".to_string(),
                         browser_download_url: "https://github.com/bleackstorm/SteamFrame-FPV-Control-Center/releases/download/v0.4.2/steamframe-fpv-v0.4.2-linux-x86_64.tar.gz".to_string(),
                         size: 11_800_000,
                     },
@@ -939,5 +1070,35 @@ mod tests {
         assert!(atomic_replace_binary(&target, &bad_bin).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_api_asset_urls_and_desktop_rewrite() {
+        let releases = sample_releases();
+        let beta = select_best_release(&releases, "0.4.0", "aarch64", true)
+            .unwrap()
+            .expect("v0.5.0-beta.1 attendue");
+        assert_eq!(
+            beta.asset_api_url.as_deref(),
+            Some("https://api.github.com/repos/bleackstorm/SteamFrame-FPV-Control-Center/releases/assets/101")
+        );
+        assert_eq!(
+            beta.checksum_api_url.as_deref(),
+            Some("https://api.github.com/repos/bleackstorm/SteamFrame-FPV-Control-Center/releases/assets/102")
+        );
+
+        let desktop_vr = "[Desktop Entry]\nName=SteamFrame FPV (Mode VR)\nExec=/home/deck/projects/steamframe_fpv/launch_vr.sh\nPath=/home/deck/projects/steamframe_fpv\nIcon=/home/deck/projects/steamframe_fpv/assets/icon.png\n";
+        let rewritten = rewrite_desktop_entry_paths(desktop_vr, Path::new("/opt/steamframe-fpv"));
+        assert!(rewritten.contains("Exec=/opt/steamframe-fpv/launch_vr.sh\n"));
+        assert!(rewritten.contains("Path=/opt/steamframe-fpv\n"));
+        assert!(rewritten.contains("Icon=/opt/steamframe-fpv/assets/icon.png\n"));
+
+        let tok_file = std::env::temp_dir().join("steamframe_updater_token_test.txt");
+        fs::write(&tok_file, "  github_pat_example_123 \n").unwrap();
+        assert_eq!(
+            read_token_from_file(&tok_file).as_deref(),
+            Some("github_pat_example_123")
+        );
+        let _ = fs::remove_file(&tok_file);
     }
 }

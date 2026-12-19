@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "steamframe-fpv"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Application graphique et VR native Steam Frame (OpenXR + Vulkan + GPUI) pour Eachine Sphere Link (USB RNDIS) et Head-Tracking RadioMaster Nomad (ELRS Wi-Fi)"
 

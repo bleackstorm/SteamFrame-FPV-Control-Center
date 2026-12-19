@@ -36,10 +36,23 @@ if [ ! -f "$HOME/.local/lib/libxkbcommon-x11.so" ]; then
         fi
     done
 fi
-if [ ! -e "/usr/lib/libopenxr_loader.so.1" ] && [ -f "/opt/steamvr/bin/linuxarm64/libopenxr_loader.so" ]; then
+if [ ! -e "/usr/lib/libopenxr_loader.so.1" ] \
+    && [ ! -e "/usr/lib/aarch64-linux-gnu/libopenxr_loader.so.1" ] \
+    && [ ! -e "/usr/lib/x86_64-linux-gnu/libopenxr_loader.so.1" ] \
+    && [ -f "/opt/steamvr/bin/linuxarm64/libopenxr_loader.so" ]; then
     ln -sf "/opt/steamvr/bin/linuxarm64/libopenxr_loader.so" "$HOME/.local/lib/libopenxr_loader.so.1"
 fi
 export LD_LIBRARY_PATH="$HOME/.local/lib${CLEAN_LD_PATH:+:$CLEAN_LD_PATH}"
+
+# En Mode Bureau imbriqué sur Steam Frame (Plasma/KWin lancé sous Gamescope),
+# ENABLE_GAMESCOPE_WSI=1 hérité de Gamescope provoque une erreur Vulkan
+# CreateSwapchainKHR / QueuePresentKHR sur les fenêtres Wayland KWin (wayland-*).
+if [ "${ENABLE_GAMESCOPE_WSI:-}" = "1" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    case "$WAYLAND_DISPLAY" in
+        gamescope-*) ;;
+        *) export ENABLE_GAMESCOPE_WSI=0 ;;
+    esac
+fi
 
 # Registre GStreamer dédié pour éviter le cache blacklisté par steamrtarm64
 mkdir -p "$HOME/.cache/gstreamer-1.0"

@@ -33,7 +33,7 @@ jobs:
       - name: Package tarball
         run: |
           mkdir -p dist/steamframe-fpv-linux-x86_64
-          cp target/release/steamframe-fpv launch.sh launch_vr.sh steamframe-fpv.desktop steamframe-fpv-vr.desktop dist/steamframe-fpv-linux-x86_64/
+          cp target/release/steamframe-fpv install.sh launch.sh launch_vr.sh steamframe-fpv.desktop steamframe-fpv-vr.desktop dist/steamframe-fpv-linux-x86_64/
           cp -r scripts assets dist/steamframe-fpv-linux-x86_64/
           tar -C dist -czf "dist/steamframe-fpv-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" steamframe-fpv-linux-x86_64
       - uses: actions/upload-artifact@v4
@@ -61,7 +61,7 @@ jobs:
       - name: Package tarball
         run: |
           mkdir -p dist/steamframe-fpv-linux-aarch64
-          cp target/release/steamframe-fpv launch.sh launch_vr.sh steamframe-fpv.desktop steamframe-fpv-vr.desktop dist/steamframe-fpv-linux-aarch64/
+          cp target/release/steamframe-fpv install.sh launch.sh launch_vr.sh steamframe-fpv.desktop steamframe-fpv-vr.desktop dist/steamframe-fpv-linux-aarch64/
           cp -r scripts assets dist/steamframe-fpv-linux-aarch64/
           tar -C dist -czf "dist/steamframe-fpv-${GITHUB_REF_NAME}-linux-aarch64.tar.gz" steamframe-fpv-linux-aarch64
       - uses: actions/upload-artifact@v4

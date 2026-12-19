@@ -54,7 +54,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Validate shell scripts syntax (bash -n)
-        run: bash -n launch.sh launch_vr.sh scripts/*.sh
+        run: bash -n install.sh launch.sh launch_vr.sh scripts/*.sh
 
       - name: Validate Python relay syntax & unit tests
         run: |
