@@ -370,6 +370,22 @@ impl SteamFrameGpuiApp {
                                 self.latest_pose.roll_deg
                             )),
                     )
+                    .when_some(self.host_battery, |el, (pct, charging)| {
+                        let col = if pct < 15 {
+                            COLOR_RED
+                        } else if pct < 30 {
+                            COLOR_ORANGE
+                        } else {
+                            COLOR_GREEN
+                        };
+                        let icon = if charging { "⚡" } else { "🔋" };
+                        el.child(div().text_color(rgb(COLOR_TEXT_MUTED)).child("•"))
+                            .child(
+                                div()
+                                    .text_color(rgb(col))
+                                    .child(format!("🥽{} {}%", icon, pct)),
+                            )
+                    })
                     .when_some(
                         if self.latest_controller.connected {
                             self.latest_controller.battery_pct

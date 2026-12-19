@@ -116,6 +116,7 @@ mod tests {
             false,
             false,
             None,
+            Some((77, true)),
         );
         OsdOverlay::render_vr_standby_bar(
             &mut rgba,
@@ -126,6 +127,7 @@ mod tests {
             false,
             true,
             Some((84, false)),
+            Some((77, false)),
         );
     }
 

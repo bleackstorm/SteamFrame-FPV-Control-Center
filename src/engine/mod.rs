@@ -17,7 +17,8 @@ pub use vr_menu::VrMenuState;
 use crate::audio_alerts::{AudioAlertEngine, AudioAlertKind};
 use crate::config::AppConfig;
 use crate::controller::{
-    ControlSource, GearSpeedLimits, SteamControllerConfig, SteamControllerWorker,
+    read_host_battery_cached, ControlSource, GearSpeedLimits, SteamControllerConfig,
+    SteamControllerWorker,
 };
 use crate::dome_projection::{ProjectionMode, VrLockMode};
 use crate::dvr::{DvrContainer, DvrMode, DvrRecorder, ReplayRingBuffer};
@@ -741,8 +742,10 @@ pub fn compose_osd_and_publish(
         }
     }
 
+    let host_battery = read_host_battery_cached();
     let (dvr_rec, dvr_secs, cur_fps, cur_jitter, cur_dropped, sc_battery) = {
-        let mon = ctx.shared.monitor.lock();
+        let mut mon = ctx.shared.monitor.lock();
+        mon.host_battery = host_battery;
         let sc_bat = if mon.latest_controller.connected {
             mon.latest_controller
                 .battery_pct
@@ -782,6 +785,7 @@ pub fn compose_osd_and_publish(
         video_jitter_ms: cur_jitter,
         video_dropped: cur_dropped,
         sc_battery,
+        host_battery,
     };
 
     // Alimentation sous-titres télémétrie .srt (DVR actif + pré-buffer Replay 30 s, throttlé ~1 Hz)
@@ -845,6 +849,7 @@ pub fn compose_osd_and_publish(
                 dvr_rec,
                 ctx.control.is_vr_passthrough_enabled(),
                 extra_osd.sc_battery,
+                extra_osd.host_battery,
             );
         }
         composited_rgba.as_slice()

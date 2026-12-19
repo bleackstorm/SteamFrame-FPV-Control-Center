@@ -21,6 +21,7 @@ use crate::g29_bridge::G29State;
 use crate::nomad_elrs::{CRSF_CHANNEL_MAX, CRSF_CHANNEL_MID};
 use crate::telemetry_osd::TelemetryState;
 use anyhow::{anyhow, Result};
+pub use battery::read_host_battery_cached;
 use battery::read_steam_controller_battery;
 use hidraw_ibex::OpenGamepad;
 use parking_lot::Mutex;
@@ -37,6 +38,39 @@ use evdev_reader::{sysfs_bitmap_has_bit, AxisRange};
 use hidraw_ibex::parse_ibex_hidraw_report;
 #[cfg(test)]
 use crate::nomad_elrs::CRSF_CHANNEL_MIN;
+
+fn spawn_battery_poll(
+    device_path: String,
+    state: Arc<Mutex<SteamControllerState>>,
+    busy: Arc<AtomicBool>,
+) {
+    if busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("sc-battery-poll".to_string())
+        .spawn(move || {
+            let bat = read_steam_controller_battery(&device_path);
+            {
+                let mut st = state.lock();
+                if st.connected && st.device_path == device_path {
+                    let prev_pct = st.battery_pct;
+                    st.battery_pct = bat.map(|b| b.percent);
+                    st.battery_charging = bat.is_some_and(|b| b.charging);
+                    if prev_pct.is_none() {
+                        if let Some(info) = bat {
+                            log::info!(
+                                "[Steam Controller] Batterie détectée : {}%{}",
+                                info.percent,
+                                if info.charging { " (en charge)" } else { "" }
+                            );
+                        }
+                    }
+                }
+            }
+            busy.store(false, Ordering::Release);
+        });
+}
 
 pub struct SteamControllerWorker {
     state: Arc<Mutex<SteamControllerState>>,
@@ -166,6 +200,7 @@ impl SteamControllerWorker {
         let mut gamepad: Option<OpenGamepad> = None;
         let mut last_scan: Option<Instant> = None;
         let mut last_battery_poll: Option<Instant> = None;
+        let battery_poll_busy = Arc::new(AtomicBool::new(false));
         let mut last_src_sync: Option<Instant> = None;
         let mut last_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
         let mut pressed_keys: Vec<u16> = Vec::with_capacity(16);
@@ -290,14 +325,16 @@ impl SteamControllerWorker {
                 last_scan = Some(Instant::now());
                 if let Some(opened) = OpenGamepad::open_best(cfg.device_override.as_deref()) {
                     log::info!("[Steam Controller] Connecté : {}", opened.summary_log());
-                    let bat = read_steam_controller_battery(opened.path());
+                    spawn_battery_poll(
+                        opened.path().to_string(),
+                        Arc::clone(&state),
+                        Arc::clone(&battery_poll_busy),
+                    );
                     last_battery_poll = Some(Instant::now());
                     let mut st = state.lock();
                     st.connected = true;
                     st.device_name = opened.name().to_string();
                     st.device_path = opened.path().to_string();
-                    st.battery_pct = bat.map(|b| b.percent);
-                    st.battery_charging = bat.is_some_and(|b| b.charging);
                     st.armed = false;
                     st.gear = 0;
                     st.rumble_left_pct = 0;
@@ -316,14 +353,16 @@ impl SteamControllerWorker {
                         ibex.summary_log()
                     );
                     haptics.reset();
-                    let bat = read_steam_controller_battery(ibex.path());
+                    spawn_battery_poll(
+                        ibex.path().to_string(),
+                        Arc::clone(&state),
+                        Arc::clone(&battery_poll_busy),
+                    );
                     last_battery_poll = Some(Instant::now());
                     let mut st = state.lock();
                     st.connected = true;
                     st.device_name = ibex.name().to_string();
                     st.device_path = ibex.path().to_string();
-                    st.battery_pct = bat.map(|b| b.percent);
-                    st.battery_charging = bat.is_some_and(|b| b.charging);
                     st.armed = false;
                     st.gear = 0;
                     st.rumble_left_pct = 0;
@@ -334,16 +373,17 @@ impl SteamControllerWorker {
                 }
             }
 
-            // 2b. Sondage périodique (5 s) du niveau de batterie du Steam Controller via sysfs
+            // 2b. Sondage périodique non-bloquant (5 s) du niveau de batterie du Steam Controller (sysfs / BlueZ / UPower)
             if let Some(ref gp) = gamepad {
                 if last_battery_poll
                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(BATTERY_POLL_INTERVAL_MS))
                 {
                     last_battery_poll = Some(Instant::now());
-                    let bat = read_steam_controller_battery(gp.path());
-                    let mut st = state.lock();
-                    st.battery_pct = bat.map(|b| b.percent);
-                    st.battery_charging = bat.is_some_and(|b| b.charging);
+                    spawn_battery_poll(
+                        gp.path().to_string(),
+                        Arc::clone(&state),
+                        Arc::clone(&battery_poll_busy),
+                    );
                 }
             }
 

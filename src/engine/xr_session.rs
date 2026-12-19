@@ -893,6 +893,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                             dvr_rec,
                             passthrough_active,
                             extra_osd.sc_battery,
+                            extra_osd.host_battery,
                         );
                     }
                     if let Err(osd_err) = vk_xr.upload_osd_rgba(&osd_layer_rgba) {

@@ -80,6 +80,8 @@ pub struct RuntimeMonitor {
     pub latest_telemetry: TelemetryState,
     pub latest_g29: G29State,
     pub latest_controller: SteamControllerState,
+    /// Batterie interne du casque Steam Frame (ou PC hôte) : `(pourcentage 0..=100, en_charge)`
+    pub host_battery: Option<(u8, bool)>,
     /// Tampon BGRA prêt pour GPUI (évite le double-clone + swizzle RGBA->BGRA sur le thread UI).
     pub preview_bgra: Arc<Vec<u8>>,
     pub preview_width: u32,
@@ -123,6 +125,7 @@ impl Default for RuntimeMonitor {
             latest_telemetry: TelemetryState::default(),
             latest_g29: G29State::default(),
             latest_controller: SteamControllerState::default(),
+            host_battery: None,
             preview_bgra: Arc::new(Vec::new()),
             preview_width: 0,
             preview_height: 0,

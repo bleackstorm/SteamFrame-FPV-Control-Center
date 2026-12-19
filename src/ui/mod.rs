@@ -92,6 +92,7 @@ pub struct SteamFrameGpuiApp {
     latest_telem: TelemetryState,
     latest_g29: G29State,
     latest_controller: SteamControllerState,
+    host_battery: Option<(u8, bool)>,
     control_switch_error: String,
     profile_feedback: String,
     ping_result_text: Arc<Mutex<String>>,
@@ -195,6 +196,7 @@ impl SteamFrameGpuiApp {
             latest_telem: TelemetryState::default(),
             latest_g29: G29State::default(),
             latest_controller: SteamControllerState::default(),
+            host_battery: None,
             control_switch_error: String::new(),
             profile_feedback: String::new(),
             ping_result_text: Arc::new(Mutex::new("Non testé".to_string())),
@@ -346,6 +348,7 @@ impl SteamFrameGpuiApp {
             if self.latest_controller.connected != mon.latest_controller.connected
                 || self.latest_controller.battery_pct != mon.latest_controller.battery_pct
                 || self.latest_controller.battery_charging != mon.latest_controller.battery_charging
+                || self.host_battery != mon.host_battery
                 || self.latest_controller.armed != mon.latest_controller.armed
                 || self.latest_controller.gear != mon.latest_controller.gear
                 || self.latest_controller.throttle_pct != mon.latest_controller.throttle_pct
@@ -363,6 +366,7 @@ impl SteamFrameGpuiApp {
                 changed = true;
             }
             self.latest_controller = mon.latest_controller.clone();
+            self.host_battery = mon.host_battery;
 
             // Récupération directe du tampon BGRA pré-converti par le worker (zéro swizzle UI)
             let frame_data = if self.active_tab == ActiveTab::Cockpit

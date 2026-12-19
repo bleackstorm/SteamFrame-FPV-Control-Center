@@ -71,6 +71,8 @@ pub struct OsdExtraOptions {
     pub video_dropped: u64,
     /// Batterie Steam Controller `(pourcentage 0..=100, en_charge)` si détectée
     pub sc_battery: Option<(u8, bool)>,
+    /// Batterie interne du casque Steam Frame / hôte `(pourcentage 0..=100, en_charge)`
+    pub host_battery: Option<(u8, bool)>,
 }
 
 impl Default for OsdExtraOptions {
@@ -85,6 +87,7 @@ impl Default for OsdExtraOptions {
             video_jitter_ms: 0.0,
             video_dropped: 0,
             sc_battery: None,
+            host_battery: None,
         }
     }
 }
@@ -474,7 +477,16 @@ impl OsdOverlay {
             [240, 240, 240, 255],
         );
 
-        Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y, extra.sc_battery);
+        Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y);
+        Self::draw_station_batteries_hud(
+            rgba,
+            width,
+            height,
+            scale,
+            bottom_y,
+            extra.host_battery,
+            extra.sc_battery,
+        );
     }
 
     /// Mini-barre discrète affichée dans le casque au démarrage, sans signal VRX ou en mode Passthrough.
@@ -488,12 +500,13 @@ impl OsdOverlay {
         dvr_recording: bool,
         passthrough_active: bool,
         sc_battery: Option<(u8, bool)>,
+        host_battery: Option<(u8, bool)>,
     ) {
         let scale = (height / 360).max(1);
         let s = scale as i32;
         let char_w = 6 * s;
 
-        let mut bar_buf = StackStr::<96>::new();
+        let mut bar_buf = StackStr::<128>::new();
         let lead_lbl = if passthrough_active {
             "PASSTHROUGH ACTIF"
         } else if has_video_stream {
@@ -505,21 +518,21 @@ impl OsdOverlay {
             ControlSource::G29 => "G29",
             ControlSource::SteamController => "STEAM",
         };
-        let dvr_lbl = if dvr_recording { " | REC" } else { "" };
+        let _ = write!(bar_buf, "{}", lead_lbl);
+        if let Some((pct, charging)) = host_battery {
+            let chg = if charging { "+" } else { "" };
+            let _ = write!(bar_buf, " | SF {}%{}", pct, chg);
+        }
         if let Some((pct, charging)) = sc_battery {
             let chg = if charging { "+" } else { "" };
-            let _ = write!(
-                bar_buf,
-                "{} | CTRL: {} ({}%{}){} | MENU: MENU/OPT",
-                lead_lbl, src_lbl, pct, chg, dvr_lbl
-            );
+            let _ = write!(bar_buf, " | CTRL: {} ({}%{})", src_lbl, pct, chg);
         } else {
-            let _ = write!(
-                bar_buf,
-                "{} | CTRL: {}{} | MENU: MENU/OPT",
-                lead_lbl, src_lbl, dvr_lbl
-            );
+            let _ = write!(bar_buf, " | CTRL: {}", src_lbl);
         }
+        if dvr_recording {
+            let _ = write!(bar_buf, " | REC");
+        }
+        let _ = write!(bar_buf, " | MENU: MENU/OPT");
 
         let text = bar_buf.as_str();
         let text_w = text.chars().count() as i32 * char_w;
@@ -988,7 +1001,6 @@ impl OsdOverlay {
         g29: &G29State,
         scale: u32,
         bottom_y: i32,
-        sc_battery: Option<(u8, bool)>,
     ) {
         if let Some(toast) = g29.active_toast() {
             let mut toast_buf = StackStr::<32>::new();
@@ -1040,34 +1052,53 @@ impl OsdOverlay {
         let _ = write!(pedal_buf, "GAZ {:3}%  FRN {:3}%", g29.throttle_pct, g29.brake_pct);
         let pedal_x = arm_x + ((arm_lbl.len() as i32 + 2) * 6 * scale as i32);
         Self::draw_text(rgba, width, height, pedal_x, gear_y, pedal_buf.as_str(), scale, [230, 235, 245, 255]);
+    }
 
-        if is_steam {
-            if let Some((pct, charging)) = sc_battery {
-                let mut sc_bat_buf = StackStr::<24>::new();
-                if charging {
-                    let _ = write!(sc_bat_buf, "SC BAT {:3}%+", pct);
-                } else {
-                    let _ = write!(sc_bat_buf, "SC BAT {:3}%", pct);
-                }
-                let sc_bat_color = if pct < 15 {
-                    [255, 65, 65, 255]
-                } else if pct < 30 {
-                    [255, 190, 45, 255]
-                } else {
-                    [90, 255, 130, 255]
-                };
-                let sc_bat_x = pedal_x + ((pedal_buf.as_str().len() as i32 + 2) * 6 * scale as i32);
-                Self::draw_text(
-                    rgba,
-                    width,
-                    height,
-                    sc_bat_x,
-                    gear_y,
-                    sc_bat_buf.as_str(),
-                    scale,
-                    sc_bat_color,
-                );
+    /// Affiche en bas à droite (au-dessus d'ALT/VSI) les batteries de la station pilote :
+    /// casque Steam Frame (`SF`) et Steam Controller (`SC`), indépendamment de la liaison G29/Radxa.
+    fn draw_station_batteries_hud(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        scale: u32,
+        bottom_y: i32,
+        host_battery: Option<(u8, bool)>,
+        sc_battery: Option<(u8, bool)>,
+    ) {
+        if host_battery.is_none() && sc_battery.is_none() {
+            return;
+        }
+        let bat_y = bottom_y - (12 * scale as i32);
+        let char_w = 6 * scale as i32;
+        let mut cursor_right = width.saturating_sub(32) as i32;
+
+        let bat_color = |pct: u8| -> [u8; 4] {
+            if pct < 15 {
+                [255, 65, 65, 255]
+            } else if pct < 30 {
+                [255, 190, 45, 255]
+            } else {
+                [90, 255, 130, 255]
             }
+        };
+
+        if let Some((pct, charging)) = sc_battery {
+            let mut sc_buf = StackStr::<16>::new();
+            let chg = if charging { "+" } else { "" };
+            let _ = write!(sc_buf, "SC {:3}%{}", pct, chg);
+            let w = sc_buf.as_str().chars().count() as i32 * char_w;
+            let x = cursor_right - w;
+            Self::draw_text(rgba, width, height, x, bat_y, sc_buf.as_str(), scale, bat_color(pct));
+            cursor_right = x - (2 * char_w);
+        }
+
+        if let Some((pct, charging)) = host_battery {
+            let mut sf_buf = StackStr::<16>::new();
+            let chg = if charging { "+" } else { "" };
+            let _ = write!(sf_buf, "SF {:3}%{}", pct, chg);
+            let w = sf_buf.as_str().chars().count() as i32 * char_w;
+            let x = cursor_right - w;
+            Self::draw_text(rgba, width, height, x, bat_y, sf_buf.as_str(), scale, bat_color(pct));
         }
     }
 

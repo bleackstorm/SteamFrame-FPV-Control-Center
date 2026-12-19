@@ -1,6 +1,6 @@
 [package]
 name = "fpv-android-ffi"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "Bridge JNI Rust (fpv-core) -> Android (Galaxy Tab S8 Ultra) pour vidéo UDP basse latence, télémétrie CRSF/MAVLink et passerelle G29"
 
