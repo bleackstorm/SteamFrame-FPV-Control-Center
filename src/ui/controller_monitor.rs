@@ -285,6 +285,40 @@ impl SteamFrameGpuiApp {
                             .text_xs()
                             .text_color(rgb(rp2350_sync_color))
                             .child(rp2350_sync_text),
+                    )
+                    .when_some(
+                        if is_steam_view && self.latest_controller.connected {
+                            self.latest_controller.battery_pct
+                        } else {
+                            None
+                        },
+                        |el, pct| {
+                            let col = if pct < 15 {
+                                COLOR_RED
+                            } else if pct < 30 {
+                                COLOR_ORANGE
+                            } else {
+                                COLOR_GREEN
+                            };
+                            let icon = if self.latest_controller.battery_charging {
+                                "⚡"
+                            } else {
+                                "🔋"
+                            };
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(COLOR_SURFACE_ELEVATED))
+                                    .border_1()
+                                    .border_color(rgb(col))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(col))
+                                    .child(format!("{} BAT {}%", icon, pct)),
+                            )
+                        },
                     ),
             )
             // Jauges axes temps réel (CH1..CH4)

@@ -78,6 +78,8 @@ impl FpvEngineController {
             controller_rumble_test: Arc::new(AtomicBool::new(false)),
             gear_speed_limits: Arc::new(Mutex::new(GearSpeedLimits::default())),
             preview_active_flag: Arc::new(AtomicBool::new(true)),
+            vr_passthrough_enabled: Arc::new(AtomicBool::new(false)),
+            vr_passthrough_supported: Arc::new(AtomicBool::new(false)),
             exit_requested_flag: Arc::new(AtomicBool::new(false)),
             vr_menu_state: Arc::new(Mutex::new(VrMenuState::default())),
             radxa_ssh_busy: Arc::new(AtomicBool::new(false)),
@@ -149,6 +151,14 @@ impl FpvEngineController {
         mon.dvr_recording = false;
         mon.dvr_elapsed_secs = 0;
         mon.dvr_status = SubsystemStatus::Stopped;
+        self.shared
+            .vr_passthrough_enabled
+            .store(false, Ordering::Release);
+        self.shared
+            .vr_passthrough_supported
+            .store(false, Ordering::Release);
+        mon.vr_passthrough_enabled = false;
+        mon.vr_passthrough_supported = false;
     }
 
     pub fn start(&mut self, cfg: AppConfig) {
@@ -184,6 +194,12 @@ impl FpvEngineController {
             .store(cfg.controller_crawl_mode, Ordering::Relaxed);
         self.shared
             .controller_rumble_test
+            .store(false, Ordering::Relaxed);
+        self.shared
+            .vr_passthrough_enabled
+            .store(false, Ordering::Relaxed);
+        self.shared
+            .vr_passthrough_supported
             .store(false, Ordering::Relaxed);
         *self.shared.battery_params.lock() = (
             cfg.battery_cells,
@@ -720,14 +736,22 @@ pub fn compose_osd_and_publish(
         }
     }
 
-    let (dvr_rec, dvr_secs, cur_fps, cur_jitter, cur_dropped) = {
+    let (dvr_rec, dvr_secs, cur_fps, cur_jitter, cur_dropped, sc_battery) = {
         let mon = ctx.shared.monitor.lock();
+        let sc_bat = if mon.latest_controller.connected {
+            mon.latest_controller
+                .battery_pct
+                .map(|pct| (pct, mon.latest_controller.battery_charging))
+        } else {
+            None
+        };
         (
             mon.dvr_recording,
             mon.dvr_elapsed_secs,
             mon.video_fps,
             mon.video_jitter_ms,
             mon.video_dropped_frames,
+            sc_bat,
         )
     };
     let (bat_cells, bat_warn, bat_crit) = *ctx.shared.battery_params.lock();
@@ -752,6 +776,7 @@ pub fn compose_osd_and_publish(
         video_fps: cur_fps,
         video_jitter_ms: cur_jitter,
         video_dropped: cur_dropped,
+        sc_battery,
     };
 
     // Alimentation sous-titres télémétrie .srt (DVR actif + pré-buffer Replay 30 s, throttlé ~1 Hz)
@@ -813,6 +838,8 @@ pub fn compose_osd_and_publish(
                 has_video_stream,
                 ctx.control.active_control_source(),
                 dvr_rec,
+                ctx.control.is_vr_passthrough_enabled(),
+                extra_osd.sc_battery,
             );
         }
         composited_rgba.as_slice()

@@ -202,6 +202,9 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
         if available_extensions.khr_composition_layer_cylinder {
             enabled_extensions.khr_composition_layer_cylinder = true;
         }
+        if available_extensions.fb_passthrough {
+            enabled_extensions.fb_passthrough = true;
+        }
     } else if available_extensions.mnd_headless {
         enabled_extensions.mnd_headless = true;
     } else {
@@ -232,6 +235,17 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
         props.system_name,
         props.vendor_id
     );
+
+    let blend_modes = instance
+        .enumerate_environment_blend_modes(system, xr::ViewConfigurationType::PRIMARY_STEREO)
+        .unwrap_or_else(|_| vec![xr::EnvironmentBlendMode::OPAQUE]);
+    let passthrough_blend_mode = if blend_modes.contains(&xr::EnvironmentBlendMode::ALPHA_BLEND) {
+        Some(xr::EnvironmentBlendMode::ALPHA_BLEND)
+    } else if blend_modes.contains(&xr::EnvironmentBlendMode::ADDITIVE) {
+        Some(xr::EnvironmentBlendMode::ADDITIVE)
+    } else {
+        None
+    };
 
     if !use_vulkan {
         anyhow::bail!("Mode Headless sélectionné");
@@ -281,6 +295,22 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
         .session
         .as_ref()
         .context("Session OpenXR non initialisée")?;
+    let mut passthrough_backend = init_passthrough_backend(
+        session,
+        passthrough_blend_mode,
+        enabled_extensions.fb_passthrough,
+    );
+    let passthrough_supported = passthrough_backend.is_supported();
+    ctx.shared
+        .vr_passthrough_supported
+        .store(passthrough_supported, Ordering::Release);
+    ctx.shared.monitor.lock().vr_passthrough_supported = passthrough_supported;
+    log::info!(
+        "[OpenXR] Modes de fusion : {:?} — Passthrough VR : {}",
+        blend_modes,
+        passthrough_backend.label()
+    );
+    let mut last_passthrough_active = false;
     let mut xr_inputs = XrVrMenuInputs::create_and_attach(&instance, session);
     let local_space =
         session.create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)?;
@@ -693,8 +723,17 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
 
             // 2. Mise à jour monitoring, DVR OSD, preview BGRA GPUI & rendu OSD/Menu
             let vr_menu_data = ctx.control.vr_menu_render_data();
-            let show_standby_bar = vr_menu_data.is_none() && !has_video_stream;
-            let want_osd_overlay = telem_on || vr_menu_data.is_some() || show_standby_bar;
+            let want_passthrough = ctx.shared.vr_passthrough_enabled.load(Ordering::Acquire);
+            let passthrough_active = want_passthrough && passthrough_backend.is_supported();
+            if passthrough_active != last_passthrough_active {
+                passthrough_backend.set_active(passthrough_active);
+                last_passthrough_active = passthrough_active;
+                // Forcer le rafraîchissement immédiat de la couche OSD lors de la bascule Passthrough
+                last_osd_upload = None;
+            }
+            let show_standby_bar = vr_menu_data.is_none() && (!has_video_stream || passthrough_active);
+            let want_osd_overlay =
+                telem_on || vr_menu_data.is_some() || show_standby_bar || passthrough_active;
 
             let (telem_snapshot, hud_ctrl_snapshot, dvr_rec, dvr_secs, extra_osd) =
                 compose_osd_and_publish(
@@ -852,6 +891,8 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                             has_video_stream,
                             ctx.control.active_control_source(),
                             dvr_rec,
+                            passthrough_active,
+                            extra_osd.sc_battery,
                         );
                     }
                     if let Err(osd_err) = vk_xr.upload_osd_rgba(&osd_layer_rgba) {
@@ -920,7 +961,55 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                 .as_mut()
                 .ok_or_else(|| anyhow::anyhow!("FrameStream absent"))?;
 
-            if cur_opt.stereo_sbs && ctx.cfg.video_width >= 2 {
+            if passthrough_active {
+                match &passthrough_backend {
+                    PassthroughBackend::BlendMode(bm) => {
+                        if let Some(ref osd_q) = osd_quad_opt {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                *bm,
+                                &[osd_q],
+                            )?;
+                        } else {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                *bm,
+                                &[],
+                            )?;
+                        }
+                    }
+                    PassthroughBackend::FbPassthrough { layer, .. } => {
+                        let raw_pt = xr::sys::CompositionLayerPassthroughFB {
+                            ty: xr::sys::StructureType::COMPOSITION_LAYER_PASSTHROUGH_FB,
+                            next: std::ptr::null(),
+                            flags: xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA,
+                            space: xr::sys::Space::NULL,
+                            layer_handle: *layer.inner(),
+                        };
+                        // SAFETY: CompositionLayerBase<Vulkan> est #[repr(transparent)] autour de
+                        // CompositionLayerBaseHeader et CompositionLayerPassthroughFB commence par
+                        // (ty, next, flags) conformément à la spécification OpenXR.
+                        let pt_base: &xr::CompositionLayerBase<'_, xr::Vulkan> = unsafe {
+                            &*(&raw_pt as *const xr::sys::CompositionLayerPassthroughFB
+                                as *const xr::CompositionLayerBase<'_, xr::Vulkan>)
+                        };
+                        if let Some(ref osd_q) = osd_quad_opt {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[pt_base, osd_q],
+                            )?;
+                        } else {
+                            frame_stream.end(
+                                xr_frame_state.predicted_display_time,
+                                xr::EnvironmentBlendMode::OPAQUE,
+                                &[pt_base],
+                            )?;
+                        }
+                    }
+                    PassthroughBackend::Unsupported => {}
+                }
+            } else if cur_opt.stereo_sbs && ctx.cfg.video_width >= 2 {
                 // Mode Caméra 3D Stéréo Side-by-Side : œil gauche (moitié G) + œil droit (moitié D)
                 let half_w = (ctx.cfg.video_width / 2) as i32;
                 let left_rect = xr::Rect2Di {
@@ -1136,12 +1225,99 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
         }
     }
 
+    drop(passthrough_backend);
     drop(xr_inputs);
     drop(view_space);
     drop(local_space);
     drop(vk_xr);
 
+    ctx.shared
+        .vr_passthrough_supported
+        .store(false, Ordering::Release);
+    ctx.shared.monitor.lock().vr_passthrough_supported = false;
+
     loop_res
+}
+
+enum PassthroughBackend {
+    BlendMode(xr::EnvironmentBlendMode),
+    FbPassthrough {
+        _passthrough: xr::Passthrough,
+        layer: xr::PassthroughLayer,
+        resumed: bool,
+    },
+    Unsupported,
+}
+
+impl PassthroughBackend {
+    fn is_supported(&self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::BlendMode(xr::EnvironmentBlendMode::ALPHA_BLEND) => "ALPHA_BLEND",
+            Self::BlendMode(xr::EnvironmentBlendMode::ADDITIVE) => "ADDITIVE",
+            Self::BlendMode(_) => "BLEND",
+            Self::FbPassthrough { .. } => "XR_FB_passthrough",
+            Self::Unsupported => "Non supporté",
+        }
+    }
+
+    fn set_active(&mut self, active: bool) {
+        if let Self::FbPassthrough { layer, resumed, .. } = self {
+            if active && !*resumed {
+                if let Err(e) = layer.resume() {
+                    log::warn!("[OpenXR] Échec resume couche XR_FB_passthrough : {}", e);
+                } else {
+                    *resumed = true;
+                }
+            } else if !active && *resumed {
+                if let Err(e) = layer.pause() {
+                    log::warn!("[OpenXR] Échec pause couche XR_FB_passthrough : {}", e);
+                } else {
+                    *resumed = false;
+                }
+            }
+        }
+    }
+}
+
+fn init_passthrough_backend(
+    session: &xr::Session<xr::Vulkan>,
+    blend_mode: Option<xr::EnvironmentBlendMode>,
+    has_fb_passthrough: bool,
+) -> PassthroughBackend {
+    if let Some(bm) = blend_mode {
+        return PassthroughBackend::BlendMode(bm);
+    }
+    if has_fb_passthrough {
+        // IS_RUNNING_AT_CREATION contourne le bug de openxr 0.19.0 où Passthrough::start() appelle pause()
+        match session.create_passthrough(xr::PassthroughFlagsFB::IS_RUNNING_AT_CREATION) {
+            Ok(pt) => {
+                match session.create_passthrough_layer(
+                    &pt,
+                    xr::PassthroughFlagsFB::EMPTY,
+                    xr::PassthroughLayerPurposeFB::RECONSTRUCTION,
+                ) {
+                    Ok(layer) => {
+                        return PassthroughBackend::FbPassthrough {
+                            _passthrough: pt,
+                            layer,
+                            resumed: false,
+                        };
+                    }
+                    Err(e) => {
+                        log::warn!("[OpenXR] Impossible de créer la couche XR_FB_passthrough : {}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!("[OpenXR] Impossible d'initialiser XR_FB_passthrough : {}", e);
+            }
+        }
+    }
+    PassthroughBackend::Unsupported
 }
 
 fn resolve_projection(

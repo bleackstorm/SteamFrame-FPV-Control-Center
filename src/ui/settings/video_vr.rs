@@ -38,6 +38,43 @@ self.render_settings_card(
                                         }),
                                     )),
                             ))
+                            // Passthrough VR (voir l'environnement réel dans le casque)
+                            .child(self.render_setting_row(
+                                "Passthrough Casque VR (Environnement réel)",
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.render_selectable_pill(
+                                        "pill_passthrough_off",
+                                        "🕶️ Désactivé (Vue FPV)",
+                                        !self.vr_passthrough_enabled,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.controls.set_vr_passthrough(false);
+                                            this.vr_passthrough_enabled = false;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.render_selectable_pill(
+                                        "pill_passthrough_on",
+                                        "👁️ Activé (Voir l'environnement)",
+                                        self.vr_passthrough_enabled,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.vr_passthrough_enabled =
+                                                this.controls.set_vr_passthrough(true);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .when(!self.vr_passthrough_supported, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                                .child("(Non annoncé par le runtime OpenXR actif)"),
+                                        )
+                                    }),
+                            ))
                             // Mode de projection
                             .child(self.render_setting_row(
                                 "Mode de Projection VR",

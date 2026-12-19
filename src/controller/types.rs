@@ -92,6 +92,7 @@ pub(super) const HAPTICS_INTERVAL_MS: u64 = 40; // 25 Hz (identique au G29)
 pub(super) const SRC_RESYNC_INTERVAL_MS: u64 = 500;
 pub(super) const GEARS_RESYNC_INTERVAL_MS: u64 = 2000;
 pub(super) const DEVICE_RESCAN_INTERVAL_MS: u64 = 1000;
+pub(super) const BATTERY_POLL_INTERVAL_MS: u64 = 5000;
 pub(super) const IBEX_HIDRAW_TIMEOUT_MS: u64 = 300;
 pub(super) const IBEX_STALE_RC_STOP_MS: u64 = 120;
 pub(super) const CONSECUTIVE_SEND_ERR_DISARM: u32 = 10;
@@ -165,6 +166,8 @@ pub struct SteamControllerState {
     pub connected: bool,
     pub device_name: String,
     pub device_path: String,
+    pub battery_pct: Option<u8>,
+    pub battery_charging: bool,
     pub armed: bool,
     pub gear: i8,
     pub steering_norm: f32,
@@ -192,6 +195,8 @@ impl Default for SteamControllerState {
             connected: false,
             device_name: String::new(),
             device_path: String::new(),
+            battery_pct: None,
+            battery_charging: false,
             armed: false,
             gear: 0,
             steering_norm: 0.0,

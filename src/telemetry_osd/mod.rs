@@ -86,6 +86,8 @@ mod tests {
             lens_k1: -0.14,
             camera_fov_deg: 140.0,
             dvr_recording: false,
+            passthrough_on: false,
+            passthrough_supported: true,
             gear_3_max: 1220,
             vibration_pct: 100,
             audio_alerts_on: true,
@@ -108,6 +110,18 @@ mod tests {
             false,
             ControlSource::G29,
             false,
+            false,
+            None,
+        );
+        OsdOverlay::render_vr_standby_bar(
+            &mut rgba,
+            1280,
+            720,
+            true,
+            ControlSource::SteamController,
+            false,
+            true,
+            Some((84, false)),
         );
     }
 

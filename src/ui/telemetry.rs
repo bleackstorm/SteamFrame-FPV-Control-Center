@@ -193,12 +193,26 @@ impl SteamFrameGpuiApp {
                                     }
                                 )
                             },
-                            &format!(
-                                "Gaz {}% | Frn {}% | Dir {:+.0}%",
-                                self.latest_controller.throttle_pct,
-                                self.latest_controller.brake_pct,
-                                self.latest_controller.steering_norm * 100.0
-                            ),
+                            &{
+                                let bat_prefix = match self.latest_controller.battery_pct {
+                                    Some(pct) if self.latest_controller.connected => {
+                                        let icon = if self.latest_controller.battery_charging {
+                                            "⚡"
+                                        } else {
+                                            "🔋"
+                                        };
+                                        format!("{} {}% • ", icon, pct)
+                                    }
+                                    _ => String::new(),
+                                };
+                                format!(
+                                    "{}Gaz {}% | Frn {}% | Dir {:+.0}%",
+                                    bat_prefix,
+                                    self.latest_controller.throttle_pct,
+                                    self.latest_controller.brake_pct,
+                                    self.latest_controller.steering_norm * 100.0
+                                )
+                            },
                             if !self.latest_controller.connected {
                                 COLOR_TEXT_MUTED
                             } else if self.latest_controller.armed {

@@ -22,7 +22,7 @@ impl VrMenuPage {
 }
 
 /// Nombre d'entrées dans le menu principal minimaliste VR (actions essentielles).
-pub const VR_MENU_MAIN_COUNT: usize = 9;
+pub const VR_MENU_MAIN_COUNT: usize = 10;
 /// Nombre d'entrées dans le sous-menu Avancé VR.
 pub const VR_MENU_ADV_COUNT: usize = 10;
 
@@ -42,6 +42,8 @@ pub struct VrMenuRenderData {
     pub lens_k1: f32,
     pub camera_fov_deg: f32,
     pub dvr_recording: bool,
+    pub passthrough_on: bool,
+    pub passthrough_supported: bool,
     pub gear_3_max: u16,
     pub vibration_pct: u8,
     pub audio_alerts_on: bool,
@@ -62,6 +64,8 @@ pub struct OsdExtraOptions {
     pub video_fps: f32,
     pub video_jitter_ms: f32,
     pub video_dropped: u64,
+    /// Batterie Steam Controller `(pourcentage 0..=100, en_charge)` si détectée
+    pub sc_battery: Option<(u8, bool)>,
 }
 
 impl Default for OsdExtraOptions {
@@ -75,6 +79,7 @@ impl Default for OsdExtraOptions {
             video_fps: 0.0,
             video_jitter_ms: 0.0,
             video_dropped: 0,
+            sc_battery: None,
         }
     }
 }
@@ -437,10 +442,11 @@ impl OsdOverlay {
             [240, 240, 240, 255],
         );
 
-        Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y);
+        Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y, extra.sc_battery);
     }
 
-    /// Mini-barre discrète affichée dans le casque au démarrage ou en l'absence de signal VRX.
+    /// Mini-barre discrète affichée dans le casque au démarrage, sans signal VRX ou en mode Passthrough.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_vr_standby_bar(
         rgba: &mut [u8],
         width: u32,
@@ -448,23 +454,40 @@ impl OsdOverlay {
         has_video_stream: bool,
         control_source: ControlSource,
         dvr_recording: bool,
+        passthrough_active: bool,
+        sc_battery: Option<(u8, bool)>,
     ) {
         let scale = (height / 360).max(1);
         let s = scale as i32;
         let char_w = 6 * s;
 
-        let mut bar_buf = StackStr::<64>::new();
-        let vrx_lbl = if has_video_stream { "VRX OK" } else { "VRX ATTENTE" };
+        let mut bar_buf = StackStr::<96>::new();
+        let lead_lbl = if passthrough_active {
+            "PASSTHROUGH ACTIF"
+        } else if has_video_stream {
+            "VRX OK"
+        } else {
+            "VRX ATTENTE"
+        };
         let src_lbl = match control_source {
             ControlSource::G29 => "G29",
             ControlSource::SteamController => "STEAM",
         };
         let dvr_lbl = if dvr_recording { " | REC" } else { "" };
-        let _ = write!(
-            bar_buf,
-            "{} | CTRL: {}{} | MENU: OPT/VIEW/MENU",
-            vrx_lbl, src_lbl, dvr_lbl
-        );
+        if let Some((pct, charging)) = sc_battery {
+            let chg = if charging { "+" } else { "" };
+            let _ = write!(
+                bar_buf,
+                "{} | CTRL: {} ({}%{}){} | MENU: VIEW/OPT",
+                lead_lbl, src_lbl, pct, chg, dvr_lbl
+            );
+        } else {
+            let _ = write!(
+                bar_buf,
+                "{} | CTRL: {}{} | MENU: OPT/VIEW/MENU",
+                lead_lbl, src_lbl, dvr_lbl
+            );
+        }
 
         let text = bar_buf.as_str();
         let text_w = text.chars().count() as i32 * char_w;
@@ -483,7 +506,7 @@ impl OsdOverlay {
             by,
             bar_w,
             bar_h,
-            if has_video_stream {
+            if passthrough_active || has_video_stream {
                 [0, 220, 255, 255]
             } else {
                 [255, 180, 40, 255]
@@ -675,6 +698,19 @@ impl OsdOverlay {
                     }
                 }
                 (VrMenuPage::Main, 7) => {
+                    let _ = write!(label_buf, "{}PASSTHROUGH VR", prefix);
+                    if !menu.passthrough_supported {
+                        let _ = write!(val_buf, "< N/A >");
+                        [140, 150, 165, 255]
+                    } else if menu.passthrough_on {
+                        let _ = write!(val_buf, "< ON >");
+                        [0, 235, 255, 255]
+                    } else {
+                        let _ = write!(val_buf, "< OFF >");
+                        [160, 175, 195, 255]
+                    }
+                }
+                (VrMenuPage::Main, 8) => {
                     let _ = write!(label_buf, "{}REGLAGES AVANCES", prefix);
                     let _ = write!(val_buf, "[ OUVRIR > ]");
                     [160, 215, 255, 255]
@@ -894,6 +930,7 @@ impl OsdOverlay {
         g29: &G29State,
         scale: u32,
         bottom_y: i32,
+        sc_battery: Option<(u8, bool)>,
     ) {
         if let Some(toast) = g29.active_toast() {
             let mut toast_buf = StackStr::<32>::new();
@@ -945,6 +982,35 @@ impl OsdOverlay {
         let _ = write!(pedal_buf, "GAZ {:3}%  FRN {:3}%", g29.throttle_pct, g29.brake_pct);
         let pedal_x = arm_x + ((arm_lbl.len() as i32 + 2) * 6 * scale as i32);
         Self::draw_text(rgba, width, height, pedal_x, gear_y, pedal_buf.as_str(), scale, [230, 235, 245, 255]);
+
+        if is_steam {
+            if let Some((pct, charging)) = sc_battery {
+                let mut sc_bat_buf = StackStr::<24>::new();
+                if charging {
+                    let _ = write!(sc_bat_buf, "SC BAT {:3}%+", pct);
+                } else {
+                    let _ = write!(sc_bat_buf, "SC BAT {:3}%", pct);
+                }
+                let sc_bat_color = if pct < 15 {
+                    [255, 65, 65, 255]
+                } else if pct < 30 {
+                    [255, 190, 45, 255]
+                } else {
+                    [90, 255, 130, 255]
+                };
+                let sc_bat_x = pedal_x + ((pedal_buf.as_str().len() as i32 + 2) * 6 * scale as i32);
+                Self::draw_text(
+                    rgba,
+                    width,
+                    height,
+                    sc_bat_x,
+                    gear_y,
+                    sc_bat_buf.as_str(),
+                    scale,
+                    sc_bat_color,
+                );
+            }
+        }
     }
 
     /// Dessine une flèche vectorielle directionnelle vers le point Home (0° = haut, +90° = droite).
