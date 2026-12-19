@@ -652,13 +652,13 @@ impl SteamControllerWorker {
         haptics: &mut SteamHapticsSynthesizer,
     ) -> (bool, Option<DeferredControlAction>) {
         match key {
-            // Armement / Désarmement (Start / Menu) — désarmement toujours autorisé, armement bloqué si menu VR ouvert
-            BTN_START => {
+            // Armement / Désarmement (View / Select) — désarmement toujours autorisé, armement bloqué si menu VR ouvert
+            BTN_SELECT => {
                 if st.armed {
                     st.armed = false;
                     st.set_toast("DESARME");
                     haptics.on_disarm();
-                    log::info!("[Steam Controller] Véhicule DÉSARMÉ (Menu/Start).");
+                    log::info!("[Steam Controller] Véhicule DÉSARMÉ (View/Select).");
                     return (true, None);
                 } else if menu_open {
                     st.set_toast("FERMER MENU VR");
@@ -667,7 +667,7 @@ impl SteamControllerWorker {
                     *just_armed = true;
                     st.set_toast("ARME (SC)");
                     haptics.on_arm();
-                    log::info!("[Steam Controller] Véhicule ARMÉ (Menu/Start).");
+                    log::info!("[Steam Controller] Véhicule ARMÉ (View/Select).");
                     return (true, None);
                 } else {
                     st.set_toast("ARM REFUSE (N+GAZ 0)");
@@ -708,7 +708,7 @@ impl SteamControllerWorker {
                 }
             }
             // Actions Cockpit & Menu Rapide VR (exécutées hors du verrou `state.lock()`)
-            BTN_SELECT => return (false, Some(DeferredControlAction::ToggleVrMenu)),
+            BTN_START => return (false, Some(DeferredControlAction::ToggleVrMenu)),
             BTN_SOUTH if menu_open => return (false, Some(DeferredControlAction::VrMenuActivate)),
             BTN_EAST if menu_open => return (false, Some(DeferredControlAction::VrMenuClose)),
             BTN_DPAD_UP if menu_open => return (false, Some(DeferredControlAction::VrMenuMove(-1))),
@@ -1164,9 +1164,9 @@ mod tests {
         );
         assert_eq!(st.gear, 0);
 
-        // Armement + montée de rapport dans le même tick : rapport bloqué
+        // Armement (View / Select) + montée de rapport dans le même tick : rapport bloqué
         SteamControllerWorker::handle_key_press_locked(
-            BTN_START,
+            BTN_SELECT,
             true,
             false,
             &mut just_armed,
@@ -1184,9 +1184,20 @@ mod tests {
         );
         assert_eq!(st.gear, 0);
 
+        // Bouton Menu / Start ouvre le Menu VR
+        let (_, menu_act) = SteamControllerWorker::handle_key_press_locked(
+            BTN_START,
+            true,
+            false,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert!(matches!(menu_act, Some(DeferredControlAction::ToggleVrMenu)));
+
         // Menu VR ouvert : désarmement toujours autorisé, ré-armement bloqué
         SteamControllerWorker::handle_key_press_locked(
-            BTN_START,
+            BTN_SELECT,
             true,
             true,
             &mut just_armed,
@@ -1195,7 +1206,7 @@ mod tests {
         );
         assert!(!st.armed);
         SteamControllerWorker::handle_key_press_locked(
-            BTN_START,
+            BTN_SELECT,
             true,
             true,
             &mut just_armed,
