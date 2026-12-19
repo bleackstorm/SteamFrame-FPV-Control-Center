@@ -109,7 +109,7 @@ impl VrMenuState {
         self.quit_confirm_until = None;
         if self.page == VrMenuPage::Advanced {
             self.page = VrMenuPage::Main;
-            self.selected_idx = 7;
+            self.selected_idx = 8;
             self.feedback = None;
             true
         } else {
@@ -156,13 +156,13 @@ mod tests {
         st.move_selection(1);
         assert_eq!(st.selected_idx, 0);
 
-        // Sous-menu Avancé -> Retour revient sur Main(7) sans fermer
+        // Sous-menu Avancé -> Retour revient sur Main(8) sans fermer
         st.page = VrMenuPage::Advanced;
         st.selected_idx = 2;
         assert!(st.back());
         assert!(st.open);
         assert_eq!(st.page, VrMenuPage::Main);
-        assert_eq!(st.selected_idx, 7);
+        assert_eq!(st.selected_idx, 8);
 
         // Second back ferme le menu
         assert!(!st.back());

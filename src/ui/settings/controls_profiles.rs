@@ -185,8 +185,20 @@ self.render_settings_card(
                                         rgb(COLOR_TEXT_MUTED)
                                     })
                                     .child(if self.latest_controller.connected {
+                                        let bat_suffix = match self.latest_controller.battery_pct {
+                                            Some(pct) => {
+                                                let icon =
+                                                    if self.latest_controller.battery_charging {
+                                                        "⚡"
+                                                    } else {
+                                                        "🔋"
+                                                    };
+                                                format!(" • {} {}%", icon, pct)
+                                            }
+                                            None => String::new(),
+                                        };
                                         format!(
-                                            "● {} ({}) — [{}] {} • Gaz {}% • Frn {}% • Dir {:+.0}%",
+                                            "● {} ({}) — [{}] {} • Gaz {}% • Frn {}% • Dir {:+.0}%{}",
                                             self.latest_controller.device_name,
                                             self.latest_controller.device_path,
                                             self.latest_controller.gear_label(),
@@ -197,7 +209,8 @@ self.render_settings_card(
                                             },
                                             self.latest_controller.throttle_pct,
                                             self.latest_controller.brake_pct,
-                                            self.latest_controller.steering_norm * 100.0
+                                            self.latest_controller.steering_norm * 100.0,
+                                            bat_suffix
                                         )
                                     } else {
                                         "○ Non détecté (branchez le dongle ou allumez la manette)"

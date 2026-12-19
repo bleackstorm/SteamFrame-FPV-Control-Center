@@ -76,6 +76,8 @@ pub struct SteamFrameGpuiApp {
     replay_buffered_bytes: u64,
     replay_status_text: String,
     dmabuf_active: bool,
+    vr_passthrough_enabled: bool,
+    vr_passthrough_supported: bool,
     video_fps: f32,
     video_jitter_ms: f32,
     video_engine_latency_ms: f32,
@@ -161,6 +163,8 @@ impl SteamFrameGpuiApp {
             replay_buffered_bytes: 0,
             replay_status_text: String::new(),
             dmabuf_active: false,
+            vr_passthrough_enabled: false,
+            vr_passthrough_supported: false,
             video_fps: 0.0,
             video_jitter_ms: 0.0,
             video_engine_latency_ms: 0.0,
@@ -280,11 +284,15 @@ impl SteamFrameGpuiApp {
                 || self.replay_buffered_bytes != mon.replay_buffered_bytes
                 || self.replay_status_text != mon.replay_status_text
                 || self.dmabuf_active != mon.dmabuf_active
+                || self.vr_passthrough_enabled != mon.vr_passthrough_enabled
+                || self.vr_passthrough_supported != mon.vr_passthrough_supported
             {
                 self.video_frames_total = mon.video_frames_total;
                 self.replay_buffered_bytes = mon.replay_buffered_bytes;
                 self.replay_status_text = mon.replay_status_text.clone();
                 self.dmabuf_active = mon.dmabuf_active;
+                self.vr_passthrough_enabled = mon.vr_passthrough_enabled;
+                self.vr_passthrough_supported = mon.vr_passthrough_supported;
                 changed = true;
             }
             let pose_changed = (self.latest_pose.pan_deg - mon.latest_head_pose.pan_deg).abs()
@@ -313,6 +321,8 @@ impl SteamFrameGpuiApp {
             self.latest_g29 = mon.latest_g29.clone();
 
             if self.latest_controller.connected != mon.latest_controller.connected
+                || self.latest_controller.battery_pct != mon.latest_controller.battery_pct
+                || self.latest_controller.battery_charging != mon.latest_controller.battery_charging
                 || self.latest_controller.armed != mon.latest_controller.armed
                 || self.latest_controller.gear != mon.latest_controller.gear
                 || self.latest_controller.throttle_pct != mon.latest_controller.throttle_pct

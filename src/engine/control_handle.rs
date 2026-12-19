@@ -434,6 +434,48 @@ impl EngineControlHandle {
         self.shared.preview_active_flag.load(Ordering::Relaxed)
     }
 
+    pub fn is_vr_passthrough_enabled(&self) -> bool {
+        self.shared.vr_passthrough_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn is_vr_passthrough_supported(&self) -> bool {
+        self.shared.vr_passthrough_supported.load(Ordering::Acquire)
+    }
+
+    pub fn set_vr_passthrough(&self, enabled: bool) -> bool {
+        if enabled && !self.is_vr_passthrough_supported() {
+            log::warn!(
+                "[OpenXR] Passthrough VR demandé mais non supporté par le casque/runtime actif."
+            );
+            return false;
+        }
+        let prev = self
+            .shared
+            .vr_passthrough_enabled
+            .swap(enabled, Ordering::AcqRel);
+        self.shared.monitor.lock().vr_passthrough_enabled = enabled;
+        if prev != enabled {
+            log::info!(
+                "[Action Utilisateur] Passthrough VR basculé sur : {}",
+                if enabled { "ON (Environnement)" } else { "OFF (FPV)" }
+            );
+        }
+        enabled
+    }
+
+    pub fn toggle_vr_passthrough(&self) -> Result<bool, &'static str> {
+        let cur = self.is_vr_passthrough_enabled();
+        let next = !cur;
+        if next && !self.is_vr_passthrough_supported() {
+            log::warn!(
+                "[OpenXR] Passthrough VR demandé mais non supporté par le casque/runtime actif."
+            );
+            return Err("PASSTHROUGH NON SUPPORTE");
+        }
+        self.set_vr_passthrough(next);
+        Ok(next)
+    }
+
     pub fn is_exit_requested(&self) -> bool {
         self.shared.exit_requested_flag.load(Ordering::Acquire)
     }
@@ -632,6 +674,15 @@ impl EngineControlHandle {
                     .set_feedback(if rec { "DVR DEMARRE" } else { "DVR ARRETE" }, false);
             }
             (VrMenuPage::Main, 7) => {
+                match self.toggle_vr_passthrough() {
+                    Ok(on) => self.shared.vr_menu_state.lock().set_feedback(
+                        if on { "PASSTHROUGH : ON" } else { "PASSTHROUGH : OFF" },
+                        false,
+                    ),
+                    Err(msg) => self.shared.vr_menu_state.lock().set_feedback(msg, true),
+                }
+            }
+            (VrMenuPage::Main, 8) => {
                 if !is_activate {
                     return;
                 }
@@ -674,7 +725,7 @@ impl EngineControlHandle {
                 }
                 let mut st = self.shared.vr_menu_state.lock();
                 st.page = VrMenuPage::Main;
-                st.selected_idx = 7;
+                st.selected_idx = 8;
                 st.feedback = None;
             }
             (VrMenuPage::Advanced, 1) => {
@@ -810,6 +861,8 @@ impl EngineControlHandle {
             lens_k1: opt.lens_k1,
             camera_fov_deg: opt.camera_fov_deg,
             dvr_recording: self.shared.dvr_recording_flag.load(Ordering::Relaxed),
+            passthrough_on: self.is_vr_passthrough_enabled(),
+            passthrough_supported: self.is_vr_passthrough_supported(),
             gear_3_max: limits.forward_max[2],
             vibration_pct: self
                 .shared
