@@ -21,7 +21,7 @@ const IBEX_BUTTON_MAP: &[(usize, u8, u16)] = &[
     (2, 0x04, BTN_NORTH),  // Y (OSD)
     (2, 0x08, BTN_WEST),   // X (Proj VR)
     (2, 0x20, BTN_THUMBR), // R3 (Tare HT)
-    (2, 0x40, BTN_START),  // Menu / Start (ARM)
+    (2, 0x40, BTN_START),  // Menu / Start (Menu VR)
     (2, 0x80, BTN_GRIPR),  // R4 Grip (Rapport +)
     // Byte 3
     (3, 0x02, BTN_TR),         // RB (Rapport +)
@@ -29,7 +29,7 @@ const IBEX_BUTTON_MAP: &[(usize, u8, u16)] = &[
     (3, 0x08, BTN_DPAD_RIGHT), // D-Pad Droite
     (3, 0x10, BTN_DPAD_LEFT),  // D-Pad Gauche
     (3, 0x20, BTN_DPAD_UP),    // D-Pad Haut
-    (3, 0x40, BTN_SELECT),     // View / Select (DVR)
+    (3, 0x40, BTN_SELECT),     // View / Select (ARM)
     // Byte 4
     (4, 0x01, BTN_MODE),  // Steam (Tare HT)
     (4, 0x02, BTN_GRIPL), // L4 Grip (Rapport -)

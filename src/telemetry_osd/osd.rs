@@ -478,13 +478,13 @@ impl OsdOverlay {
             let chg = if charging { "+" } else { "" };
             let _ = write!(
                 bar_buf,
-                "{} | CTRL: {} ({}%{}){} | MENU: VIEW/OPT",
+                "{} | CTRL: {} ({}%{}){} | MENU: MENU/OPT",
                 lead_lbl, src_lbl, pct, chg, dvr_lbl
             );
         } else {
             let _ = write!(
                 bar_buf,
-                "{} | CTRL: {}{} | MENU: OPT/VIEW/MENU",
+                "{} | CTRL: {}{} | MENU: MENU/OPT",
                 lead_lbl, src_lbl, dvr_lbl
             );
         }

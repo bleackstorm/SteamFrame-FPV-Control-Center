@@ -20,8 +20,8 @@ pub(super) const BTN_NORTH: u16 = 307; // Y
 pub(super) const BTN_WEST: u16 = 308; // X
 pub(super) const BTN_TL: u16 = 310; // LB (Rétrograder)
 pub(super) const BTN_TR: u16 = 311; // RB (Monter un rapport)
-pub(super) const BTN_SELECT: u16 = 314; // View / Back
-pub(super) const BTN_START: u16 = 315; // Menu / Start (Armement / Désarmement)
+pub(super) const BTN_SELECT: u16 = 314; // View / Select (Armement / Désarmement)
+pub(super) const BTN_START: u16 = 315; // Menu / Start (Menu Rapide VR)
 pub(super) const BTN_MODE: u16 = 316; // Bouton Steam
 pub(super) const BTN_THUMBR: u16 = 318; // R3
 pub(super) const BTN_DPAD_UP: u16 = 544;
@@ -283,8 +283,8 @@ impl SteamControllerState {
 
 pub fn key_code_label(key: u16) -> String {
     match key {
-        BTN_START => "Menu / Start (ARM)".to_string(),
-        BTN_SELECT => "View / Select (DVR)".to_string(),
+        BTN_START => "Menu / Start (Menu VR)".to_string(),
+        BTN_SELECT => "View / Select (ARM)".to_string(),
         BTN_MODE => "Steam (Tare HT)".to_string(),
         BTN_SOUTH => "A (Tare HT)".to_string(),
         BTN_EAST => "B (DVR)".to_string(),
