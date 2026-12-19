@@ -12,14 +12,18 @@ import json
 import os
 import select
 import socket
+import subprocess
 import sys
 import termios
+import threading
 import time
 from typing import Any, Optional
 
 BAUD_RATE = termios.B460800
 BIND_IP = os.environ.get("STEAMFRAME_BIND_IP", "192.168.1.1")
 CASQUE_IP = os.environ.get("STEAMFRAME_CASQUE_IP", "192.168.1.10")
+VTX_TUNNEL_IP = os.environ.get("STEAMFRAME_VTX_IP", "10.5.0.10")
+VTX_TEMP_POLL_INTERVAL_S = 4.0
 UDP_PORT = int(os.environ.get("STEAMFRAME_G29_PORT", "14552"))
 WFB_STATS_PORT = int(os.environ.get("WFB_STATS_PORT", "8003"))
 VRX_PUBLISH_INTERVAL_S = 0.5
@@ -240,8 +244,58 @@ def format_vrx_line(
     fec_rec: int,
     fec_lost: int,
     kbps: int,
+    vtx_temp_c: Optional[float] = None,
 ) -> bytes:
+    if vtx_temp_c is not None and vtx_temp_c >= 0.0:
+        return (
+            f"$VRX,{temp_c:.1f},{rssi_a},{rssi_b},{fec_rec},{fec_lost},{kbps},{vtx_temp_c:.1f}\n"
+        ).encode("ascii")
     return f"$VRX,{temp_c:.1f},{rssi_a},{rssi_b},{fec_rec},{fec_lost},{kbps}\n".encode("ascii")
+
+
+class VtxTempPoller:
+    """Sonde périodiquement en arrière-plan la température SoC du VTX OpenIPC via le tunnel wfb-ng."""
+
+    def __init__(self, vtx_ip: str = VTX_TUNNEL_IP, interval_s: float = VTX_TEMP_POLL_INTERVAL_S) -> None:
+        self.vtx_ip = vtx_ip
+        self.interval_s = interval_s
+        self._lock = threading.Lock()
+        self._temp_c: Optional[float] = None
+        self._thread = threading.Thread(target=self._run, name="vtx-temp-poller", daemon=True)
+        self._thread.start()
+
+    @property
+    def temp_c(self) -> Optional[float]:
+        with self._lock:
+            return self._temp_c
+
+    def _run(self) -> None:
+        cmd = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=2",
+            "-o",
+            "StrictHostKeyChecking=no",
+            f"root@{self.vtx_ip}",
+            "ipcinfo -t 2>/dev/null || awk '{print $2}' /sys/devices/virtual/mstar/msys/TEMP_R 2>/dev/null",
+        ]
+        while True:
+            val: Optional[float] = None
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0)
+                if res.returncode == 0:
+                    raw = res.stdout.strip().splitlines()
+                    if raw:
+                        parsed = float(raw[0].strip())
+                        if -20.0 <= parsed <= 150.0:
+                            val = parsed
+            except (OSError, ValueError, subprocess.SubprocessError):
+                val = None
+            with self._lock:
+                self._temp_c = val
+            time.sleep(self.interval_s)
 
 
 class WfbStatsPoller:
@@ -320,6 +374,7 @@ def main() -> None:
     last_serial_scan = 0.0
     last_vrx_publish = 0.0
     wfb_poller = WfbStatsPoller()
+    vtx_temp_poller = VtxTempPoller()
 
     while True:
         if serial_fd is None:
@@ -426,6 +481,7 @@ def main() -> None:
                 stats["fec_rec"],
                 stats["fec_lost"],
                 stats["kbps"],
+                vtx_temp_poller.temp_c,
             )
             try:
                 sock.sendto(vrx_line, last_casque_addr)

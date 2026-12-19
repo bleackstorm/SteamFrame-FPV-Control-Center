@@ -116,7 +116,62 @@ self.render_settings_card(
                                             }))
                                             .child("🔧 Config Canal par SSH"),
                                     ),
-                            ),
+                            )
+                            // Puissance VTX à chaud (RunCam WiFiLink 2 via tunnel wfb-ng 10.5.0.10)
+                            .child(self.render_setting_row(
+                                "Puissance VTX (à chaud)",
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .children(
+                                                crate::engine::VTX_TX_POWER_PRESETS
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(i, &mode)| {
+                                                        self.render_selectable_pill(
+                                                            ("pill_vtx_pwr", i),
+                                                            mode.short_label(),
+                                                            self.vtx_tx_power == mode,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.apply_vtx_txpower_ssh(mode);
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child({
+                                        let fb = self.vtx_tx_power_feedback.lock().clone();
+                                        let vtx_t = self.latest_g29.vrx.vtx_temp_c;
+                                        let temp_info = if vtx_t >= 0.0 {
+                                            format!("VTX {:.0}°C", vtx_t)
+                                        } else {
+                                            "VTX --°C".to_string()
+                                        };
+                                        let line = if fb.is_empty() {
+                                            format!(
+                                                "{} • Non persisté au reboot (sécurité bureau)",
+                                                temp_info
+                                            )
+                                        } else {
+                                            format!("{} • {}", temp_info, fb)
+                                        };
+                                        let col = if vtx_t >= 75.0 {
+                                            COLOR_RED
+                                        } else if vtx_t >= 65.0 {
+                                            COLOR_ORANGE
+                                        } else {
+                                            COLOR_TEXT_MUTED
+                                        };
+                                        div().text_xs().text_color(rgb(col)).child(line)
+                                    }),
+                            )),
                     )
     }
 

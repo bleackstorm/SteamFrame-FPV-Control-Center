@@ -1,4 +1,4 @@
-use super::radxa_ssh::spawn_apply_radxa_channel;
+use super::radxa_ssh::{spawn_apply_radxa_channel, spawn_apply_vtx_txpower};
 use super::types::{DvrConfig, EngineSharedState, LiveOpticalParams};
 use crate::audio_alerts::AudioAlertKind;
 use crate::config::{AppConfig, VehicleProfile};
@@ -806,7 +806,7 @@ impl EngineControlHandle {
                     self.set_audio_volume_pct(next);
                 }
             }
-            (VrMenuPage::Advanced, _) => {
+            (VrMenuPage::Advanced, 9) => {
                 if is_activate {
                     let (ch, ip_str) = {
                         let st = self.shared.vr_menu_state.lock();
@@ -824,6 +824,22 @@ impl EngineControlHandle {
                     self.persist_live_config();
                 }
             }
+            (VrMenuPage::Advanced, _) => {
+                if is_activate {
+                    let (mode, ip_str) = {
+                        let st = self.shared.vr_menu_state.lock();
+                        (st.vtx_tx_power, st.radxa_vrx_ip.clone())
+                    };
+                    spawn_apply_vtx_txpower(
+                        mode,
+                        ip_str,
+                        Arc::clone(&self.shared.vr_menu_state),
+                        Arc::clone(&self.shared.radxa_ssh_busy),
+                    );
+                } else {
+                    self.shared.vr_menu_state.lock().cycle_vtx_tx_power(step);
+                }
+            }
         }
     }
 
@@ -836,6 +852,7 @@ impl EngineControlHandle {
         let selected_idx = st.selected_idx % page.item_count();
         let profile_name = StackStr::<32>::from_truncated(st.selected_profile_name());
         let wifi_channel = st.wifi_channel;
+        let vtx_tx_power_label = st.vtx_tx_power.label();
         let quit_confirm_pending = st.quit_confirm_pending();
         let feedback_msg = st
             .active_feedback()
@@ -872,6 +889,7 @@ impl EngineControlHandle {
             audio_alerts_on: self.shared.audio_alerts.is_enabled(),
             audio_volume_pct: self.shared.audio_alerts.volume_pct(),
             wifi_channel,
+            vtx_tx_power_label,
             quit_confirm_pending,
             feedback_msg,
         })

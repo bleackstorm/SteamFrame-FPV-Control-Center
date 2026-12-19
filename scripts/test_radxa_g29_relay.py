@@ -91,6 +91,10 @@ class TestRadxaG29Relay(unittest.TestCase):
             relay.format_vrx_line(54.25, -46, -51, 3, 1, 6400),
             b"$VRX,54.2,-46,-51,3,1,6400\n",
         )
+        self.assertEqual(
+            relay.format_vrx_line(54.25, -46, -51, 3, 1, 6400, 61.3),
+            b"$VRX,54.2,-46,-51,3,1,6400,61.3\n",
+        )
         self.assertIsNone(relay.parse_wfb_json_line("not json"))
 
 

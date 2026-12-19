@@ -6,7 +6,9 @@ pub mod vr_menu;
 mod xr_session;
 
 pub use control_handle::EngineControlHandle;
-pub use radxa_ssh::apply_radxa_wifi_channel_ssh;
+pub use radxa_ssh::{
+    apply_radxa_wifi_channel_ssh, apply_vtx_txpower_ssh, VtxTxPowerMode, VTX_TX_POWER_PRESETS,
+};
 pub use types::{
     DvrConfig, EngineSharedState, LiveOpticalParams, RetrySlot, RuntimeMonitor, SubsystemStatus,
 };
