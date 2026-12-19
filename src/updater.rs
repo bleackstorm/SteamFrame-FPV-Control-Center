@@ -104,6 +104,7 @@ struct GithubAsset {
     size: u64,
 }
 
+#[derive(Clone)]
 pub struct UpdateManager {
     state: Arc<Mutex<UpdateStatus>>,
     revision: Arc<AtomicU64>,

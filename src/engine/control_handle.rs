@@ -6,6 +6,7 @@ use crate::controller::{ControlSource, GearSpeedLimits};
 use crate::dome_projection::{ProjectionMode, VrLockMode};
 use crate::dvr::{DvrContainer, DvrMode};
 use crate::telemetry_osd::{StackStr, VrMenuPage, VrMenuRenderData};
+use crate::updater::{UpdateManager, UpdateStatus, CURRENT_VERSION};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -476,8 +477,16 @@ impl EngineControlHandle {
         Ok(next)
     }
 
+    pub fn update_manager(&self) -> UpdateManager {
+        self.shared.update_manager.clone()
+    }
+
     pub fn is_exit_requested(&self) -> bool {
         self.shared.exit_requested_flag.load(Ordering::Acquire)
+    }
+
+    pub fn is_relaunch_requested(&self) -> bool {
+        self.shared.relaunch_requested_flag.load(Ordering::Acquire)
     }
 
     pub fn request_exit(&self) {
@@ -485,6 +494,16 @@ impl EngineControlHandle {
             .exit_requested_flag
             .store(true, Ordering::Release);
         log::info!("[Menu VR] Demande de fermeture propre de l'application.");
+    }
+
+    pub fn request_relaunch(&self) {
+        self.shared
+            .relaunch_requested_flag
+            .store(true, Ordering::Release);
+        self.shared
+            .exit_requested_flag
+            .store(true, Ordering::Release);
+        log::info!("[Menu VR] Demande de redémarrage propre après mise à jour.");
     }
 
     pub fn is_vr_menu_open(&self) -> bool {
@@ -692,6 +711,67 @@ impl EngineControlHandle {
                 st.quit_confirm_until = None;
                 st.feedback = None;
             }
+            (VrMenuPage::Main, 9) => {
+                if !is_activate {
+                    return;
+                }
+                let include_pre = self
+                    .shared
+                    .persisted_cfg
+                    .lock()
+                    .as_ref()
+                    .map(|c| c.update_include_prereleases)
+                    .unwrap_or(false);
+                let status = self.shared.update_manager.snapshot().status;
+                match status {
+                    UpdateStatus::Idle | UpdateStatus::UpToDate { .. } | UpdateStatus::Error(_) => {
+                        self.shared
+                            .update_manager
+                            .check_async(include_pre, None, false);
+                        self.shared
+                            .vr_menu_state
+                            .lock()
+                            .set_feedback("RECHERCHE MAJ...", false);
+                    }
+                    UpdateStatus::Checking
+                    | UpdateStatus::Downloading { .. }
+                    | UpdateStatus::Installing { .. } => {
+                        self.shared
+                            .vr_menu_state
+                            .lock()
+                            .set_feedback("MAJ EN COURS...", false);
+                    }
+                    UpdateStatus::Available(info) => {
+                        if self.is_vehicle_armed_now() {
+                            self.shared
+                                .vr_menu_state
+                                .lock()
+                                .set_feedback("DESARMER D'ABORD!", true);
+                            return;
+                        }
+                        let tag = info.tag_name.clone();
+                        self.shared.update_manager.download_and_install_async(info);
+                        self.shared
+                            .vr_menu_state
+                            .lock()
+                            .set_feedback(format!("INSTALL {}...", tag), false);
+                    }
+                    UpdateStatus::Installed { .. } => {
+                        if self.is_vehicle_armed_now() {
+                            self.shared
+                                .vr_menu_state
+                                .lock()
+                                .set_feedback("DESARMER D'ABORD!", true);
+                            return;
+                        }
+                        self.shared
+                            .vr_menu_state
+                            .lock()
+                            .set_feedback("REDEMARRAGE...", false);
+                        self.request_relaunch();
+                    }
+                }
+            }
             (VrMenuPage::Main, _) => {
                 if !is_activate {
                     return;
@@ -861,9 +941,49 @@ impl EngineControlHandle {
 
         let opt = self.shared.optical_params.lock().clone();
         let limits = *self.shared.gear_speed_limits.lock();
+        let (update_label, update_state_kind) = match self.shared.update_manager.snapshot().status {
+            UpdateStatus::Idle => (
+                StackStr::<24>::from_truncated(&format!("[ v{} VERIF. ]", CURRENT_VERSION)),
+                0u8,
+            ),
+            UpdateStatus::Checking => (StackStr::<24>::from_truncated("[ RECHERCHE... ]"), 1u8),
+            UpdateStatus::UpToDate { .. } => (
+                StackStr::<24>::from_truncated(&format!("[ v{} A JOUR ]", CURRENT_VERSION)),
+                2u8,
+            ),
+            UpdateStatus::Available(info) => (
+                StackStr::<24>::from_truncated(&format!("[ MAJ -> {} ]", info.tag_name)),
+                3u8,
+            ),
+            UpdateStatus::Downloading {
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let pct = downloaded_bytes
+                    .saturating_mul(100)
+                    .checked_div(total_bytes)
+                    .unwrap_or(0)
+                    .min(100);
+                (
+                    StackStr::<24>::from_truncated(&format!("[ DL {}% ... ]", pct)),
+                    1u8,
+                )
+            }
+            UpdateStatus::Installing { .. } => {
+                (StackStr::<24>::from_truncated("[ INSTALL... ]"), 1u8)
+            }
+            UpdateStatus::Installed { .. } => {
+                (StackStr::<24>::from_truncated("[ REDEMARRER ! ]"), 3u8)
+            }
+            UpdateStatus::Error(_) => (StackStr::<24>::from_truncated("[ ERREUR REESS. ]"), 4u8),
+        };
         Some(VrMenuRenderData {
             page,
             selected_idx,
+            app_version: CURRENT_VERSION,
+            update_label,
+            update_state_kind,
             profile_name,
             control_source: self.active_control_source(),
             head_tracking_on: self

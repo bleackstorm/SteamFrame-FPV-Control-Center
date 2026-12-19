@@ -24,6 +24,7 @@ use crate::dvr::{DvrContainer, DvrMode, DvrRecorder, ReplayRingBuffer};
 use crate::g29_bridge::{G29BridgeReceiver, G29State};
 use crate::nomad_elrs::{HeadPoseSample, NomadHeadTracker, NomadProtocol};
 use crate::telemetry_osd::{OsdExtraOptions, OsdOverlay, TelemetryReceiver, TelemetryState};
+use crate::updater::UpdateManager;
 use crate::video_usb::{rgba_to_bgra_into, UsbVideoReceiver, VideoLinkState};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -83,6 +84,8 @@ impl FpvEngineController {
             vr_passthrough_enabled: Arc::new(AtomicBool::new(false)),
             vr_passthrough_supported: Arc::new(AtomicBool::new(false)),
             exit_requested_flag: Arc::new(AtomicBool::new(false)),
+            relaunch_requested_flag: Arc::new(AtomicBool::new(false)),
+            update_manager: UpdateManager::new(),
             vr_menu_state: Arc::new(Mutex::new(VrMenuState::default())),
             radxa_ssh_busy: Arc::new(AtomicBool::new(false)),
             persisted_cfg: Arc::new(Mutex::new(None)),
@@ -199,7 +202,7 @@ impl FpvEngineController {
             .store(false, Ordering::Relaxed);
         self.shared
             .vr_passthrough_enabled
-            .store(false, Ordering::Relaxed);
+            .store(cfg.vr_passthrough, Ordering::Relaxed);
         self.shared
             .vr_passthrough_supported
             .store(false, Ordering::Relaxed);

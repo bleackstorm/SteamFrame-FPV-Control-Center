@@ -65,6 +65,8 @@ mod tests {
         assert_eq!(data.page, crate::telemetry_osd::VrMenuPage::Main);
         assert_eq!(data.selected_idx, 3);
         assert_eq!(data.projection_label, "CYL 140");
+        assert_eq!(data.app_version, env!("CARGO_PKG_VERSION"));
+        assert!(data.update_label.as_str().contains(env!("CARGO_PKG_VERSION")));
 
         // Descendre 4 fois (3 -> 7 : PASSTHROUGH VR), puis 1 fois (7 -> 8 : REGLAGES AVANCES), tester Ancrage VR (HEAD -> WORLD), puis revenir au menu principal avec Circle
         for _ in 0..5 {
@@ -85,7 +87,8 @@ mod tests {
             crate::telemetry_osd::VrMenuPage::Main
         );
 
-        // Double confirmation sur Quitter l'App (index 9)
+        // Double confirmation sur Quitter l'App (index 10, après MISE A JOUR à index 9)
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
         G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
         G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
         assert!(!ctrl.is_exit_requested());

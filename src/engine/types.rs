@@ -7,6 +7,7 @@ use crate::dvr::{DvrContainer, DvrMode, ReplayRingBuffer};
 use crate::g29_bridge::G29State;
 use crate::nomad_elrs::HeadPoseSample;
 use crate::telemetry_osd::TelemetryState;
+use crate::updater::UpdateManager;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 use std::sync::Arc;
@@ -156,6 +157,8 @@ pub struct EngineSharedState {
     pub vr_passthrough_enabled: Arc<AtomicBool>,
     pub vr_passthrough_supported: Arc<AtomicBool>,
     pub exit_requested_flag: Arc<AtomicBool>,
+    pub relaunch_requested_flag: Arc<AtomicBool>,
+    pub update_manager: UpdateManager,
     pub vr_menu_state: Arc<Mutex<VrMenuState>>,
     pub radxa_ssh_busy: Arc<AtomicBool>,
     pub persisted_cfg: Arc<Mutex<Option<AppConfig>>>,

@@ -75,6 +75,9 @@ mod tests {
         let mut menu = VrMenuRenderData {
             page: VrMenuPage::Main,
             selected_idx: 0,
+            app_version: "0.4.1",
+            update_label: StackStr::from_truncated("[ v0.4.1 A JOUR ]"),
+            update_state_kind: 2,
             profile_name: StackStr::from_truncated("Buggy 4S"),
             control_source: ControlSource::SteamController,
             head_tracking_on: true,

@@ -1,4 +1,4 @@
-# SteamFrame FPV (`steamframe-fpv` v0.4.1)
+# SteamFrame FPV (`steamframe-fpv` v0.4.2)
 
 Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rust**, conçue pour le casque **Steam Frame** avec :
 
@@ -44,7 +44,7 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
 2. **Menu Minimaliste VR dans le casque (OpenXR / Mode Gaming `--vr-only`)** :
    - Lancez `./launch_vr.sh` (ou ajoutez `steamframe-fpv-vr.desktop` en jeu non-Steam en Mode Gaming) pour démarrer directement en immersion OpenXR sans fenêtre 2D.
    - Ouverture via `Options`/`L3` (G29), `Menu`/`Start` (Steam Controller) ou `Menu`/`Y` (contrôleurs VR OpenXR natifs).
-   - Menu principal compact (`Source`, `Tare HT`, `Projection`, `Distance`, `OSD`, `DVR`, `Avancé >`, `Quitter l'App` avec double confirmation) + sous-menu Avancé (`Suivi tête`, `k1`, `FOV`, `Plafond 3e vitesse`, `Vibrations SC`, `Canal Radxa 5.8 GHz`).
+   - Menu principal compact (`Profil`, `Source`, `Tare HT`, `Projection`, `Distance`, `OSD`, `DVR`, `Passthrough VR`, `Avancé >`, `Mise à jour (version + MAJ in-app)`, `Quitter l'App` avec double confirmation) + sous-menu Avancé (`Ancrage VR`, `Amorti`, `Suivi tête`, `k1`, `FOV`, `Plafond 3e vitesse`, `Vibrations SC`, `Alertes audio`, `Canal Radxa 5.8 GHz`, `Puissance VTX`).
 3. **Mode Ligne de Commande (`--no-gui`)** : Exécution sans fenêtre graphique pour bancs de test ou usage embarqué.
 
 ---
@@ -110,8 +110,10 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, lance
 | Option | Défaut | Description |
 | --- | --- | --- |
 | `--vr-only` | `false` | Mode VR natif direct sans fenêtre 2D GPUI (Mode Gaming SteamOS) |
+| `--vr` | `false` | Active OpenXR dès le démarrage en Mode Bureau GPUI (désactivé par défaut hors `--vr-only`) |
+| `--vr-passthrough` | `false` | Active le Passthrough VR (`ALPHA_BLEND`) dès le démarrage de la session OpenXR |
 | `--no-gui` | `false` | Lance uniquement le moteur sans IHM |
-| `--headless` | `false` | Désactive OpenXR (mode Bureau / test) |
+| `--headless` | `false` | Désactive OpenXR (automatique en Mode Bureau GPUI sans `--vr`) |
 | `--usb-video-mode` | `rndis` | Acquisition vidéo : `rndis` ou `uvc` |
 | `--uvc-device` | `/dev/video0` | Périphérique V4L2 en mode `uvc` |
 | `--usb-bind-ip` / `--video-udp-port` | `0.0.0.0` / `5600` | IP et port UDP d'écoute vidéo |

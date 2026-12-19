@@ -111,9 +111,12 @@ impl StagingSlot {
     }
 }
 
+pub const PASSTHROUGH_SWAPCHAIN_SIZE: u32 = 64;
+
 /// Moteur de rendu OpenXR + Vulkan à double couche :
 /// - Couche 0 (Vidéo) : Swapchain vidéo + Compute Shader GPU (NV12/RGBA + Warp optique bilinéaire) + double-buffering fences.
 /// - Couche 1 (OSD / Menu VR) : Swapchain transparent dédié (`CompositionLayerQuad`), mis à jour uniquement quand dirty (10–20 Hz).
+/// - Couche Passthrough : Swapchain transparent `64x64` (`RGBA(0,0,0,0)`) pour `CompositionLayerProjection` en mode `ALPHA_BLEND`.
 #[allow(dead_code)]
 pub struct VulkanXrContext {
     pub vk_entry: ash::Entry,
@@ -135,8 +138,11 @@ pub struct VulkanXrContext {
     pub swapchain_images: Vec<vk::Image>,
     pub osd_swapchain: Option<xr::Swapchain<xr::Vulkan>>,
     pub osd_swapchain_images: Vec<vk::Image>,
+    pub passthrough_swapchain: Option<xr::Swapchain<xr::Vulkan>>,
+    pub passthrough_swapchain_images: Vec<vk::Image>,
     pub has_uploaded_video: bool,
     pub has_uploaded_osd: bool,
+    pub has_cleared_passthrough: bool,
     pub frame_stream: Option<xr::FrameStream<xr::Vulkan>>,
     pub frame_wait: Option<xr::FrameWaiter>,
     pub session: Option<xr::Session<xr::Vulkan>>,
@@ -155,6 +161,7 @@ struct PartialVulkanInit {
     warp_pipeline: Option<VulkanWarpPipeline>,
     swapchain: Option<xr::Swapchain<xr::Vulkan>>,
     osd_swapchain: Option<xr::Swapchain<xr::Vulkan>>,
+    passthrough_swapchain: Option<xr::Swapchain<xr::Vulkan>>,
     frame_stream: Option<xr::FrameStream<xr::Vulkan>>,
     frame_wait: Option<xr::FrameWaiter>,
     session: Option<xr::Session<xr::Vulkan>>,
@@ -166,6 +173,7 @@ impl Drop for PartialVulkanInit {
             if let Some(ref dev) = self.vk_device {
                 let _ = dev.device_wait_idle();
             }
+            drop(self.passthrough_swapchain.take());
             drop(self.osd_swapchain.take());
             drop(self.swapchain.take());
             drop(self.frame_stream.take());
@@ -449,6 +457,38 @@ impl VulkanXrContext {
             };
         init.osd_swapchain = osd_swapchain;
 
+        // Swapchain minimal transparent (64x64) pour CompositionLayerProjection en mode Passthrough ALPHA_BLEND
+        // (SteamVR exige une couche Projection transparente pour activer CTrackedCamera en ALPHA_BLEND)
+        let pt_sc_info = xr::SwapchainCreateInfo {
+            width: PASSTHROUGH_SWAPCHAIN_SIZE,
+            height: PASSTHROUGH_SWAPCHAIN_SIZE,
+            ..sc_info
+        };
+        let (passthrough_swapchain, passthrough_swapchain_images) =
+            match init.session.as_ref().unwrap().create_swapchain(&pt_sc_info) {
+                Ok(pt_sc) => match pt_sc.enumerate_images() {
+                    Ok(imgs) => (
+                        Some(pt_sc),
+                        imgs.into_iter().map(vk::Image::from_raw).collect(),
+                    ),
+                    Err(e) => {
+                        log::warn!(
+                            "[VulkanXrContext] Impossible d'énumérer passthrough_swapchain : {}",
+                            e
+                        );
+                        (None, Vec::new())
+                    }
+                },
+                Err(e) => {
+                    log::warn!(
+                        "[VulkanXrContext] Swapchain passthrough indisponible : {}",
+                        e
+                    );
+                    (None, Vec::new())
+                }
+            };
+        init.passthrough_swapchain = passthrough_swapchain;
+
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family_index)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -547,8 +587,11 @@ impl VulkanXrContext {
             swapchain_images,
             osd_swapchain: init.osd_swapchain.take(),
             osd_swapchain_images,
+            passthrough_swapchain: init.passthrough_swapchain.take(),
+            passthrough_swapchain_images,
             has_uploaded_video: false,
             has_uploaded_osd: false,
+            has_cleared_passthrough: false,
             width,
             height,
         })
@@ -953,6 +996,112 @@ impl VulkanXrContext {
         self.has_uploaded_osd = true;
         Ok(())
     }
+
+    /// Efface une seule fois la swapchain Passthrough (`64x64`) en noir 100 % transparent `RGBA(0,0,0,0)`
+    /// afin qu'une `CompositionLayerProjection` transparente déclenche les caméras Passthrough en `ALPHA_BLEND`.
+    pub fn ensure_passthrough_cleared(&mut self) -> Result<()> {
+        if self.has_cleared_passthrough {
+            return Ok(());
+        }
+        let swapchain = self
+            .passthrough_swapchain
+            .as_mut()
+            .ok_or_else(|| anyhow!("Swapchain Passthrough indisponible"))?;
+        let img_idx = swapchain.acquire_image()?;
+        swapchain.wait_image(xr::Duration::INFINITE)?;
+
+        let target_image = match self
+            .passthrough_swapchain_images
+            .get(img_idx as usize)
+            .copied()
+        {
+            Some(img) => img,
+            None => {
+                let _ = swapchain.release_image();
+                return Err(anyhow!("Index image Passthrough Swapchain hors limites"));
+            }
+        };
+
+        let slot = &self.osd_slots[0];
+        let vk_res: Result<()> = (|| unsafe {
+            self.vk_device
+                .wait_for_fences(&[slot.fence], true, u64::MAX)?;
+            self.vk_device
+                .reset_command_buffer(slot.command_buffer, vk::CommandBufferResetFlags::empty())?;
+            let begin_info = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.vk_device
+                .begin_command_buffer(slot.command_buffer, &begin_info)?;
+
+            let subresource_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let to_dst = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .image(target_image)
+                .subresource_range(subresource_range);
+            self.vk_device.cmd_pipeline_barrier(
+                slot.command_buffer,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_dst],
+            );
+
+            let clear_color = vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 0.0],
+            };
+            self.vk_device.cmd_clear_color_image(
+                slot.command_buffer,
+                target_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &clear_color,
+                &[subresource_range],
+            );
+
+            let to_color = vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_READ)
+                .image(target_image)
+                .subresource_range(subresource_range);
+            self.vk_device.cmd_pipeline_barrier(
+                slot.command_buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_color],
+            );
+
+            self.vk_device.end_command_buffer(slot.command_buffer)?;
+            self.vk_device.reset_fences(&[slot.fence])?;
+            let cmd_buffers = [slot.command_buffer];
+            let submit_info = [vk::SubmitInfo::default().command_buffers(&cmd_buffers)];
+            self.vk_device
+                .queue_submit(self.queue, &submit_info, slot.fence)?;
+            self.vk_device
+                .wait_for_fences(&[slot.fence], true, u64::MAX)?;
+            Ok(())
+        })();
+
+        let release_res = swapchain.release_image();
+        vk_res?;
+        release_res?;
+        self.has_cleared_passthrough = true;
+        Ok(())
+    }
 }
 
 unsafe fn record_buffer_to_image_copy(
@@ -1041,6 +1190,8 @@ impl Drop for VulkanXrContext {
             let _ = self.vk_device.device_wait_idle();
 
             // 1. Détruire les swapchains OpenXR EN PREMIER (avant la session)
+            drop(self.passthrough_swapchain.take());
+            self.passthrough_swapchain_images.clear();
             drop(self.osd_swapchain.take());
             self.osd_swapchain_images.clear();
             drop(self.swapchain.take());

@@ -188,6 +188,10 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false)]
     pub headless: bool,
 
+    /// Activer le mode VR OpenXR dès le démarrage en Mode Bureau GPUI (désactivé par défaut hors --vr-only)
+    #[arg(long, default_value_t = false)]
+    pub vr: bool,
+
     /// Dossier d'enregistrement des vidéos DVR (ex: "recordings/")
     #[arg(long, default_value = "recordings")]
     pub dvr_dir: String,
@@ -207,6 +211,10 @@ pub struct AppConfig {
     /// Mode VR natif direct sans fenêtre 2D GPUI (idéal pour le Mode Gaming SteamOS sur Steam Frame)
     #[arg(long, default_value_t = false)]
     pub vr_only: bool,
+
+    /// Activer le Passthrough VR dès le démarrage de la session OpenXR
+    #[arg(long, default_value_t = false)]
+    pub vr_passthrough: bool,
 
     /// Nombre de cellules LiPo (0 = auto-détection 2S..6S selon tension initiale, sinon 2..=6)
     #[arg(long, default_value_t = 0)]

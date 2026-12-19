@@ -8,7 +8,7 @@ use crate::nomad_elrs::HeadPoseSample;
 use crate::telemetry_osd::{OsdExtraOptions, OsdOverlay};
 use crate::video_usb::{nv12_to_rgba_or_bgra, DmaBufFrame, PixelFormat, UsbVideoReceiver};
 use crate::vulkan_warp::GpuImageEnhanceParams;
-use crate::vulkan_xr::VulkanXrContext;
+use crate::vulkan_xr::{VulkanXrContext, PASSTHROUGH_SWAPCHAIN_SIZE};
 use anyhow::{Context, Result};
 use glam::{EulerRot, Quat, Vec3};
 use openxr as xr;
@@ -901,6 +901,35 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                 }
             }
 
+            // 4b. En mode Passthrough ALPHA_BLEND, préparer la swapchain Projection transparente 64x64
+            let passthrough_views = if passthrough_active
+                && matches!(passthrough_backend, PassthroughBackend::BlendMode(_))
+            {
+                if let Err(e) = vk_xr.ensure_passthrough_cleared() {
+                    log::warn!("[OpenXR] Impossible d'effacer la swapchain Passthrough : {}", e);
+                }
+                vk_xr
+                    .session
+                    .as_ref()
+                    .and_then(|s| {
+                        s.locate_views(
+                            xr::ViewConfigurationType::PRIMARY_STEREO,
+                            xr_frame_state.predicted_display_time,
+                            &local_space,
+                        )
+                        .ok()
+                    })
+                    .and_then(|(_, views)| {
+                        if views.len() >= 2 {
+                            Some([views[0], views[1]])
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+
             // 5. Soumission des couches OpenXR (Layer 0 = Vidéo, Layer 1 optionnelle = OSD Quad net)
             let swapchain_ref = vk_xr
                 .swapchain
@@ -942,7 +971,10 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                     let hud_w = hud_dist * 1.45;
                     let hud_h = hud_w / aspect;
                     xr::CompositionLayerQuad::new()
-                        .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                        .layer_flags(
+                            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                                | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                        )
                         .space(layer_space)
                         .eye_visibility(xr::EyeVisibility::BOTH)
                         .sub_image(osd_sub)
@@ -964,7 +996,53 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
             if passthrough_active {
                 match &passthrough_backend {
                     PassthroughBackend::BlendMode(bm) => {
-                        if let Some(ref osd_q) = osd_quad_opt {
+                        if let (Some(pt_sc), Some(views)) = (
+                            vk_xr.passthrough_swapchain.as_ref(),
+                            passthrough_views.as_ref(),
+                        ) {
+                            let pt_rect = xr::Rect2Di {
+                                offset: xr::Offset2Di { x: 0, y: 0 },
+                                extent: xr::Extent2Di {
+                                    width: PASSTHROUGH_SWAPCHAIN_SIZE as i32,
+                                    height: PASSTHROUGH_SWAPCHAIN_SIZE as i32,
+                                },
+                            };
+                            let pt_sub_l = xr::SwapchainSubImage::new()
+                                .swapchain(pt_sc)
+                                .image_array_index(0)
+                                .image_rect(pt_rect);
+                            let pt_sub_r = xr::SwapchainSubImage::new()
+                                .swapchain(pt_sc)
+                                .image_array_index(0)
+                                .image_rect(pt_rect);
+                            let proj_views = [
+                                xr::CompositionLayerProjectionView::new()
+                                    .pose(views[0].pose)
+                                    .fov(views[0].fov)
+                                    .sub_image(pt_sub_l),
+                                xr::CompositionLayerProjectionView::new()
+                                    .pose(views[1].pose)
+                                    .fov(views[1].fov)
+                                    .sub_image(pt_sub_r),
+                            ];
+                            let proj_layer = xr::CompositionLayerProjection::new()
+                                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                                .space(&local_space)
+                                .views(&proj_views);
+                            if let Some(ref osd_q) = osd_quad_opt {
+                                frame_stream.end(
+                                    xr_frame_state.predicted_display_time,
+                                    *bm,
+                                    &[&proj_layer, osd_q],
+                                )?;
+                            } else {
+                                frame_stream.end(
+                                    xr_frame_state.predicted_display_time,
+                                    *bm,
+                                    &[&proj_layer],
+                                )?;
+                            }
+                        } else if let Some(ref osd_q) = osd_quad_opt {
                             frame_stream.end(
                                 xr_frame_state.predicted_display_time,
                                 *bm,

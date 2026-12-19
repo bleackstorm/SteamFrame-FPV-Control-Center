@@ -22,7 +22,7 @@ impl VrMenuPage {
 }
 
 /// Nombre d'entrées dans le menu principal minimaliste VR (actions essentielles).
-pub const VR_MENU_MAIN_COUNT: usize = 10;
+pub const VR_MENU_MAIN_COUNT: usize = 11;
 /// Nombre d'entrées dans le sous-menu Avancé VR.
 pub const VR_MENU_ADV_COUNT: usize = 11;
 
@@ -31,6 +31,10 @@ pub const VR_MENU_ADV_COUNT: usize = 11;
 pub struct VrMenuRenderData {
     pub page: VrMenuPage,
     pub selected_idx: usize,
+    pub app_version: &'static str,
+    pub update_label: StackStr<24>,
+    /// 0=idle, 1=en cours, 2=à jour, 3=MAJ dispo / prête à redémarrer, 4=erreur
+    pub update_state_kind: u8,
     pub profile_name: StackStr<32>,
     pub control_source: ControlSource,
     pub head_tracking_on: bool,
@@ -612,10 +616,16 @@ impl OsdOverlay {
             [25, 75, 110, 255],
         );
 
-        let title = match menu.page {
-            VrMenuPage::Main => "[ STEAMFRAME VR MENU ]",
-            VrMenuPage::Advanced => "[ MENU VR : AVANCE ]",
-        };
+        let mut title_buf = StackStr::<40>::new();
+        match menu.page {
+            VrMenuPage::Main => {
+                let _ = write!(title_buf, "[ STEAMFRAME VR v{} ]", menu.app_version);
+            }
+            VrMenuPage::Advanced => {
+                let _ = write!(title_buf, "[ MENU VR AVANCE v{} ]", menu.app_version);
+            }
+        }
+        let title = title_buf.as_str();
         let title_x = px0 + (panel_w - (title.len() as i32 * char_w)) / 2;
         Self::draw_text(
             rgba,
@@ -742,6 +752,17 @@ impl OsdOverlay {
                     let _ = write!(label_buf, "{}REGLAGES AVANCES", prefix);
                     let _ = write!(val_buf, "[ OUVRIR > ]");
                     [160, 215, 255, 255]
+                }
+                (VrMenuPage::Main, 9) => {
+                    let _ = write!(label_buf, "{}MISE A JOUR", prefix);
+                    let _ = write!(val_buf, "{}", menu.update_label.as_str());
+                    match menu.update_state_kind {
+                        1 => [255, 210, 80, 255],
+                        2 => [90, 255, 130, 255],
+                        3 => [0, 235, 255, 255],
+                        4 => [255, 90, 90, 255],
+                        _ => [180, 195, 215, 255],
+                    }
                 }
                 (VrMenuPage::Main, _) => {
                     let _ = write!(label_buf, "{}QUITTER L'APP", prefix);

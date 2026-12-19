@@ -85,6 +85,13 @@ fn main() -> Result<()> {
         let mut engine = FpvEngineController::new(cfg.telemetry_enabled, cfg.head_tracking_enabled);
         let control = engine.control_handle();
         control.set_preview_active(false);
+        if cfg.vr_only && cfg.auto_check_updates {
+            control.update_manager().check_async(
+                cfg.update_include_prereleases,
+                Some(Duration::from_secs(2)),
+                true,
+            );
+        }
         engine.start(cfg);
 
         while !is_shutdown_requested()
@@ -93,10 +100,26 @@ fn main() -> Result<()> {
         {
             std::thread::sleep(Duration::from_millis(100));
         }
+        let relaunch = control.is_relaunch_requested();
         log::info!("[FPV] Arrêt demandé, fermeture sécurisée du moteur FPV...");
         engine.stop();
         GuiLogger::flush_blocking();
+        if relaunch {
+            log::info!("[Updater] Relance de la nouvelle version installée depuis le Menu VR...");
+            if let Err(e) = updater::spawn_relaunch_process() {
+                log::error!("[Updater] Impossible de relancer automatiquement : {:#}", e);
+            }
+        }
         return Ok(());
+    }
+
+    // En mode Bureau (GPUI, sans --vr-only), le mode VR OpenXR est désactivé par défaut
+    // sauf demande explicite via --vr. Il reste activable à chaud depuis l'interface.
+    if !cfg.vr {
+        cfg.headless = true;
+        log::info!("Mode Bureau GPUI : mode VR OpenXR désactivé par défaut (activable à chaud dans l'IHM ou via --vr / --vr-only).");
+    } else {
+        cfg.headless = false;
     }
 
     let res = ui::run_gpui_app(cfg, log_buffer);

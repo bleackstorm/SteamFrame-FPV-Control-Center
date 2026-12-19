@@ -141,7 +141,7 @@ impl SteamFrameGpuiApp {
         let last_config_revision = controls.config_revision();
         let target_port_buf = cfg.nomad_port.to_string();
         let initial_control_source = ControlSource::from_str(&cfg.control_source);
-        let update_manager = UpdateManager::new();
+        let update_manager = controls.update_manager();
         let update_snapshot = update_manager.snapshot();
         if cfg.auto_check_updates {
             update_manager.check_async(
@@ -1217,6 +1217,11 @@ pub fn run_gpui_app(cfg: AppConfig, log_buffer: Arc<Mutex<LogBuffer>>) -> Result
                                     if let Some(view) = weak_view.upgrade() {
                                         let mut exit_now = false;
                                         view.update(cx, |this, cx| {
+                                            if this.controls.is_relaunch_requested() {
+                                                this.relaunch_after_update();
+                                                exit_now = true;
+                                                return;
+                                            }
                                             if this.controls.is_exit_requested()
                                                 || crate::is_shutdown_requested()
                                             {
