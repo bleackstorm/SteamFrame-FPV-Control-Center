@@ -1,6 +1,7 @@
 mod controls_profiles;
 mod helpers;
 mod network_system;
+mod updates;
 mod video_vr;
 
 use super::theme::*;
@@ -84,7 +85,8 @@ impl SteamFrameGpuiApp {
                     .child(self.render_projection_optical_card(cx))
                     .child(self.render_gpu_image_enhance_card(cx))
                     .child(self.render_telemetry_card(cx))
-                    .child(self.render_dvr_card(cx)),
+                    .child(self.render_dvr_card(cx))
+                    .child(self.render_updates_card(cx)),
             )
     }
 }

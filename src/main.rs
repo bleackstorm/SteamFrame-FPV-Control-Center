@@ -9,6 +9,7 @@ mod logger;
 mod nomad_elrs;
 mod telemetry_osd;
 mod ui;
+mod updater;
 mod video_usb;
 mod vulkan_warp;
 mod vulkan_xr;
@@ -24,6 +25,10 @@ static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
+
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
 }
 
 extern "C" fn on_termination_signal(_sig: std::ffi::c_int) {

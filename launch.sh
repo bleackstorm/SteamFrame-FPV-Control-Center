@@ -45,10 +45,15 @@ export LD_LIBRARY_PATH="$HOME/.local/lib${CLEAN_LD_PATH:+:$CLEAN_LD_PATH}"
 mkdir -p "$HOME/.cache/gstreamer-1.0"
 export GST_REGISTRY="$HOME/.cache/gstreamer-1.0/steamframe-fpv-registry.bin"
 
-# Vérifier si le binaire release existe, sinon le compiler
-if [ ! -f "$DIR/target/release/steamframe-fpv" ]; then
-    echo "Compilation initiale de SteamFrame FPV en mode Release..."
-    cargo build --release
+# Localiser le binaire release (installation précompilée à la racine en priorité, sinon build cargo local)
+if [ -x "$DIR/steamframe-fpv" ]; then
+    BIN="$DIR/steamframe-fpv"
+else
+    if [ ! -f "$DIR/target/release/steamframe-fpv" ]; then
+        echo "Compilation initiale de SteamFrame FPV en mode Release..."
+        cargo build --release
+    fi
+    BIN="$DIR/target/release/steamframe-fpv"
 fi
 
-exec "$DIR/target/release/steamframe-fpv" "$@"
+exec "$BIN" "$@"

@@ -272,6 +272,14 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 70)]
     pub audio_volume_pct: u8,
 
+    /// Vérifier discrètement les mises à jour GitHub Releases au démarrage
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub auto_check_updates: bool,
+
+    /// Inclure les pré-versions (bêta / RC) lors de la recherche de mises à jour
+    #[arg(long, default_value_t = false)]
+    pub update_include_prereleases: bool,
+
     /// Chemin du fichier journal d'erreurs et de diagnostic
     #[arg(long, default_value = "steamframe_fpv.log")]
     pub log_file: String,
@@ -670,7 +678,9 @@ impl AppConfig {
              stereo_sbs = {}\n\
              zero_copy_dmabuf = {}\n\
              audio_alerts_enabled = {}\n\
-             audio_volume_pct = {}\n",
+             audio_volume_pct = {}\n\
+             auto_check_updates = {}\n\
+             update_include_prereleases = {}\n",
             esc(&self.usb_video_mode),
             esc(&self.uvc_device),
             esc(&self.usb_bind_ip),
@@ -733,6 +743,8 @@ impl AppConfig {
             self.zero_copy_dmabuf,
             self.audio_alerts_enabled,
             self.audio_volume_pct,
+            self.auto_check_updates,
+            self.update_include_prereleases,
         )
     }
 
@@ -884,6 +896,8 @@ impl AppConfig {
         load_parse!(zero_copy_dmabuf);
         load_parse!(audio_alerts_enabled);
         load_parse!(audio_volume_pct);
+        load_parse!(auto_check_updates);
+        load_parse!(update_include_prereleases);
 
         // Sécurité bornes numériques
         self.video_width = self.video_width.clamp(320, 3840);
