@@ -93,6 +93,7 @@ mod tests {
             audio_alerts_on: true,
             audio_volume_pct: 70,
             wifi_channel: 161,
+            vtx_tx_power_label: "15 (APP)",
             quit_confirm_pending: false,
             feedback_msg: Some((StackStr::from_truncated("TARE HT OK"), false)),
         };

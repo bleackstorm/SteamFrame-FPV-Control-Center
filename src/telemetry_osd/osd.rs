@@ -24,7 +24,7 @@ impl VrMenuPage {
 /// Nombre d'entrées dans le menu principal minimaliste VR (actions essentielles).
 pub const VR_MENU_MAIN_COUNT: usize = 10;
 /// Nombre d'entrées dans le sous-menu Avancé VR.
-pub const VR_MENU_ADV_COUNT: usize = 10;
+pub const VR_MENU_ADV_COUNT: usize = 11;
 
 /// Données d'affichage zéro-allocation (`Copy`) pour le Menu Minimaliste VR dans le casque.
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +49,7 @@ pub struct VrMenuRenderData {
     pub audio_alerts_on: bool,
     pub audio_volume_pct: u8,
     pub wifi_channel: u16,
+    pub vtx_tx_power_label: &'static str,
     pub quit_confirm_pending: bool,
     pub feedback_msg: Option<(StackStr<48>, bool)>,
 }
@@ -323,27 +324,54 @@ impl OsdOverlay {
         }
 
         if extra.show_video_stats && g29.vrx.is_live() {
-            let mut vrx_buf = StackStr::<48>::new();
-            if g29.vrx.temp_c >= 0.0 {
-                let _ = write!(
-                    vrx_buf,
-                    "VRX {:2.0}C {}/{}DBM FEC:{}",
-                    g29.vrx.temp_c, g29.vrx.rssi_a_dbm, g29.vrx.rssi_b_dbm, g29.vrx.fec_lost
-                );
-            } else {
-                let _ = write!(
-                    vrx_buf,
-                    "VRX {}/{}DBM FEC:{}",
-                    g29.vrx.rssi_a_dbm, g29.vrx.rssi_b_dbm, g29.vrx.fec_lost
-                );
+            let mut vrx_buf = StackStr::<64>::new();
+            match (g29.vrx.temp_c >= 0.0, g29.vrx.vtx_temp_c >= 0.0) {
+                (true, true) => {
+                    let _ = write!(
+                        vrx_buf,
+                        "VRX {:2.0}C VTX {:2.0}C {}/{}DBM FEC:{}",
+                        g29.vrx.temp_c,
+                        g29.vrx.vtx_temp_c,
+                        g29.vrx.rssi_a_dbm,
+                        g29.vrx.rssi_b_dbm,
+                        g29.vrx.fec_lost
+                    );
+                }
+                (true, false) => {
+                    let _ = write!(
+                        vrx_buf,
+                        "VRX {:2.0}C {}/{}DBM FEC:{}",
+                        g29.vrx.temp_c, g29.vrx.rssi_a_dbm, g29.vrx.rssi_b_dbm, g29.vrx.fec_lost
+                    );
+                }
+                (false, true) => {
+                    let _ = write!(
+                        vrx_buf,
+                        "VTX {:2.0}C {}/{}DBM FEC:{}",
+                        g29.vrx.vtx_temp_c,
+                        g29.vrx.rssi_a_dbm,
+                        g29.vrx.rssi_b_dbm,
+                        g29.vrx.fec_lost
+                    );
+                }
+                (false, false) => {
+                    let _ = write!(
+                        vrx_buf,
+                        "VRX {}/{}DBM FEC:{}",
+                        g29.vrx.rssi_a_dbm, g29.vrx.rssi_b_dbm, g29.vrx.fec_lost
+                    );
+                }
             }
             let rx = width
                 .saturating_sub((vrx_buf.as_str().chars().count() as u32) * 6 * scale + 32)
                 as i32;
             let ry = 28 + (18 * scale as i32);
-            let vrx_col = if g29.vrx.is_overheating() || g29.vrx.fec_lost > 0 {
+            let vrx_col = if g29.vrx.is_overheating()
+                || g29.vrx.is_vtx_overheating()
+                || g29.vrx.fec_lost > 0
+            {
                 [255, 70, 70, 255]
-            } else if g29.vrx.temp_c >= 65.0 {
+            } else if g29.vrx.temp_c >= 65.0 || g29.vrx.vtx_temp_c >= 65.0 {
                 [255, 190, 60, 245]
             } else {
                 [130, 225, 255, 240]
@@ -784,10 +812,19 @@ impl OsdOverlay {
                         [160, 175, 195, 255]
                     }
                 }
-                (VrMenuPage::Advanced, _) => {
+                (VrMenuPage::Advanced, 9) => {
                     let _ = write!(label_buf, "{}CANAL RADXA 5.8G", prefix);
                     let _ = write!(val_buf, "< CH {} >", menu.wifi_channel);
                     [255, 190, 60, 255]
+                }
+                (VrMenuPage::Advanced, _) => {
+                    let _ = write!(label_buf, "{}VTX TX POWER", prefix);
+                    let _ = write!(val_buf, "< {} >", menu.vtx_tx_power_label);
+                    if menu.vtx_tx_power_label == "AUTO" {
+                        [90, 255, 130, 255]
+                    } else {
+                        [255, 190, 60, 255]
+                    }
                 }
             };
 

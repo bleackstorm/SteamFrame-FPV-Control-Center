@@ -95,6 +95,8 @@ pub struct SteamFrameGpuiApp {
     profile_feedback: String,
     ping_result_text: Arc<Mutex<String>>,
     ping_busy: Arc<AtomicBool>,
+    vtx_tx_power: crate::engine::VtxTxPowerMode,
+    vtx_tx_power_feedback: Arc<Mutex<String>>,
     gps_copy_feedback: String,
     monitor_source_override: Option<ControlSource>,
     log_entries: Vec<LogEntry>,
@@ -182,6 +184,8 @@ impl SteamFrameGpuiApp {
             profile_feedback: String::new(),
             ping_result_text: Arc::new(Mutex::new("Non testé".to_string())),
             ping_busy: Arc::new(AtomicBool::new(false)),
+            vtx_tx_power: crate::engine::VtxTxPowerMode::default(),
+            vtx_tx_power_feedback: Arc::new(Mutex::new(String::new())),
             gps_copy_feedback: String::new(),
             monitor_source_override: None,
             log_entries: Vec::new(),
@@ -505,6 +509,43 @@ impl SteamFrameGpuiApp {
                 }
                 Err(err_msg) => {
                     log::warn!("[Radxa Zero 3W] Échec commande SSH ({})", err_msg);
+                }
+            }
+        });
+    }
+
+    fn apply_vtx_txpower_ssh(&mut self, mode: crate::engine::VtxTxPowerMode) {
+        if self.subprocess_busy.swap(true, Ordering::AcqRel) {
+            log::warn!("[VTX OpenIPC] Une opération système/SSH est déjà en cours.");
+            *self.vtx_tx_power_feedback.lock() = "SSH déjà en cours...".to_string();
+            return;
+        }
+        let Ok(ip) = self.cfg.radxa_vrx_ip.trim().parse::<std::net::IpAddr>() else {
+            self.subprocess_busy.store(false, Ordering::Release);
+            *self.vtx_tx_power_feedback.lock() = "IP Radxa invalide".to_string();
+            return;
+        };
+        self.vtx_tx_power = mode;
+        *self.vtx_tx_power_feedback.lock() = format!("Application {}...", mode.label());
+        log::info!(
+            "[VTX OpenIPC] Application à chaud TX Power={} via Radxa {}...",
+            mode.label(),
+            ip
+        );
+        let busy = Arc::clone(&self.subprocess_busy);
+        let fb = Arc::clone(&self.vtx_tx_power_feedback);
+        std::thread::spawn(move || {
+            let res = crate::engine::apply_vtx_txpower_ssh(mode, ip);
+            busy.store(false, Ordering::Release);
+            match res {
+                Ok(()) => {
+                    let msg = format!("OK : {} (à chaud)", mode.label());
+                    log::info!("[VTX OpenIPC] Puissance {} appliquée avec succès", mode.label());
+                    *fb.lock() = msg;
+                }
+                Err(err_msg) => {
+                    log::warn!("[VTX OpenIPC] Échec SSH puissance VTX ({})", err_msg);
+                    *fb.lock() = "Échec SSH VTX (voiture allumée ?)".to_string();
                 }
             }
         });

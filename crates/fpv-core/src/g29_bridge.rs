@@ -45,6 +45,7 @@ const TOAST_DURATION_MS: u64 = 1500;
 #[derive(Debug, Clone, Copy)]
 pub struct VrxLinkStats {
     pub temp_c: f32,
+    pub vtx_temp_c: f32,
     pub rssi_a_dbm: i16,
     pub rssi_b_dbm: i16,
     pub fec_recovered: u32,
@@ -58,6 +59,7 @@ impl Default for VrxLinkStats {
     fn default() -> Self {
         Self {
             temp_c: -1.0,
+            vtx_temp_c: -1.0,
             rssi_a_dbm: -127,
             rssi_b_dbm: -127,
             fec_recovered: 0,
@@ -80,6 +82,10 @@ impl VrxLinkStats {
 
     pub fn is_overheating(&self) -> bool {
         self.temp_c >= 75.0
+    }
+
+    pub fn is_vtx_overheating(&self) -> bool {
+        self.vtx_temp_c >= 75.0
     }
 }
 
@@ -419,6 +425,11 @@ impl G29BridgeReceiver {
         let Some(kbps) = parts.next().and_then(|s| s.trim().parse::<u32>().ok()) else {
             return;
         };
+        let vtx_temp_c = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (-40.0..=150.0).contains(v))
+            .unwrap_or(-1.0);
 
         let mut st = state.lock();
         st.vrx.temp_c = if temp_c.is_finite() && (-40.0..=150.0).contains(&temp_c) {
@@ -426,6 +437,7 @@ impl G29BridgeReceiver {
         } else {
             -1.0
         };
+        st.vrx.vtx_temp_c = vtx_temp_c;
         st.vrx.rssi_a_dbm = rssi_a.clamp(-127, 0);
         st.vrx.rssi_b_dbm = rssi_b.clamp(-127, 0);
         st.vrx.fec_recovered = fec_rec;
@@ -856,5 +868,12 @@ mod tests {
         assert_eq!(st.vrx.fec_lost, 1);
         assert_eq!(st.vrx.bitrate_kbps, 6400);
         assert_eq!(st.vrx.packets_received, 1);
+        assert!(st.vrx.vtx_temp_c < 0.0);
+        drop(st);
+
+        G29BridgeReceiver::process_line("$VRX,52.0,-44,-49,2,0,8200,77.5", &state, None, None);
+        let st = state.lock();
+        assert!((st.vrx.vtx_temp_c - 77.5).abs() < 0.05);
+        assert!(st.vrx.is_vtx_overheating());
     }
 }
