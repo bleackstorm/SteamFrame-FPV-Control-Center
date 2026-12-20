@@ -94,7 +94,7 @@ Téléchargez l'archive précompilée correspondant à votre machine dans [GitHu
 ./install.sh     # installe les raccourcis Bureau + Mode VR (optionnel: ./install.sh --udev)
 ./launch.sh      # ou ./launch_vr.sh pour le Mode VR natif direct
 ```
-Les mises à jour suivantes se font directement depuis l'onglet **⚙️ Réglages → Mises à jour** sans recompiler *(pour un dépôt GitHub privé, placez un token Fine-grained `Contents: Read-only` dans `~/.config/steamframe-fpv/github_token` ou `GITHUB_TOKEN`)*.
+Les mises à jour suivantes se font directement depuis l'onglet **⚙️ Réglages → Mises à jour** sans recompiler.
 
 ### 3. Compilation locale et Lancement
 ```bash
@@ -159,3 +159,9 @@ cargo test --workspace
 
 Le plan des prochaines évolutions dédiées à l'**expérience de pilotage VR & terrain** (profils véhicules dans le Menu VR, ancrage spatial `LOCAL`/amortissement, alertes audio et monitoring `wfb_rx` / thermique Radxa live) est documenté dans :
 - [evolution/plan_experience_vr_terrain.md](evolution/plan_experience_vr_terrain.md)
+
+---
+
+## Licence
+
+Ce projet est distribué sous licence **GNU General Public License v3.0 (GPL-3.0)** — voir le fichier [LICENSE](LICENSE) pour plus de détails.

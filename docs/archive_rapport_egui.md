@@ -1,6 +1,6 @@
 # Rapport d'Avancement & Contexte Technique — Projet `steamframe-fpv`
 
-> **Emplacement du projet :** `/home/bleack/projects/steamframe_fpv/`  
+> **Emplacement du projet :** `steamframe_fpv/`  
 > **Usage de ce fichier :** Fournissez ce fichier (`rapport.md`) au début d'une nouvelle conversation pour reprendre immédiatement le développement avec tout le contexte matériel et logiciel.
 
 ---
@@ -68,10 +68,10 @@ Développer une application native en **Rust** (avec interface graphique de moni
 
 ---
 
-## 4. Arborescence des Fichiers (`/home/bleack/projects/steamframe_fpv/`)
+## 4. Arborescence des Fichiers (`steamframe_fpv/`)
 
 ```text
-/home/bleack/projects/steamframe_fpv/
+steamframe_fpv/
 ├── Cargo.toml                             # Dépendances Rust (eframe, openxr loaded, ash, gstreamer, glam, clap, chrono)
 ├── README.md                              # Documentation utilisateur et guide d'installation
 ├── rapport.md                             # Ce rapport d'historique et de contexte
@@ -97,7 +97,7 @@ Développer une application native en **Rust** (avec interface graphique de moni
 
 ### Compiler et lancer l'interface sur le PC Ubuntu actuel :
 ```bash
-cd /home/bleack/projects/steamframe_fpv
+cd steamframe_fpv
 cargo run --release
 ```
 

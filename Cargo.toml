@@ -6,6 +6,8 @@ resolver = "2"
 name = "steamframe-fpv"
 version = "0.4.6"
 edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/bleackstorm/SteamFrame-FPV-Control-Center"
 description = "Application graphique et VR native Steam Frame (OpenXR + Vulkan + GPUI) pour Eachine Sphere Link (USB RNDIS) et Head-Tracking RadioMaster Nomad (ELRS Wi-Fi)"
 
 [dependencies]

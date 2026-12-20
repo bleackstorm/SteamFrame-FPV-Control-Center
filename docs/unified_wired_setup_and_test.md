@@ -60,7 +60,7 @@ arduino-cli upload --fqbn rp2040:rp2040:waveshare_rp2350_plus:usbstack=tinyusb -
 Branchez la Radxa Zero 3W en USB-C OTG sur votre PC :
 
 ```bash
-cd /home/bleack/projects/steamframe_fpv
+cd steamframe_fpv
 
 # 1. Monter l'interface usb0 (192.168.1.10/24 <-> Radxa 192.168.1.1)
 ./scripts/setup_usb_rndis.sh
@@ -85,12 +85,12 @@ Permet de valider le volant G29, les boutons OSD/DVR, le retour de télémétrie
 
 1. **Terminal 1 — Relais local** :
    ```bash
-   cd /home/bleack/projects/steamframe_fpv
+   cd steamframe_fpv
    STEAMFRAME_CASQUE_IP=127.0.0.1 python3 scripts/radxa_g29_relay.py
    ```
 2. **Terminal 2 — Lancer `steamframe-fpv` en Mode Bureau** :
    ```bash
-   cd /home/bleack/projects/steamframe_fpv
+   cd steamframe_fpv
    cargo run --release -- \
      --headless \
      --nomad-ip 127.0.0.1 \

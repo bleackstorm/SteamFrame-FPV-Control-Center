@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOTFS="${1:-/run/media/${USER:-bleack}/rootfs}"
+ROOTFS="${1:-/run/media/${USER:-$(whoami)}/rootfs}"
 
 if [ ! -d "${ROOTFS}/etc" ]; then
     echo "Erreur : La partition rootfs n'est pas montée dans ${ROOTFS}"

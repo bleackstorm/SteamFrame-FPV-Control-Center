@@ -2,6 +2,8 @@
 name = "fpv-android-ffi"
 version = "0.4.6"
 edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/bleackstorm/SteamFrame-FPV-Control-Center"
 description = "Bridge JNI Rust (fpv-core) -> Android (Galaxy Tab S8 Ultra) pour vidéo UDP basse latence, télémétrie CRSF/MAVLink et passerelle G29"
 
 [lib]
