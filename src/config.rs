@@ -581,16 +581,7 @@ impl VehicleProfile {
 impl AppConfig {
     /// Retourne le chemin XDG du fichier de configuration persistant (`~/.config/steamframe-fpv/config.toml`).
     pub fn default_config_path() -> Option<PathBuf> {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed).join("steamframe-fpv/config.toml"));
-            }
-        }
-        std::env::var("HOME")
-            .ok()
-            .filter(|h| !h.trim().is_empty())
-            .map(|h| PathBuf::from(h).join(".config/steamframe-fpv/config.toml"))
+        crate::platform::config_dir().map(|dir| dir.join("config.toml"))
     }
 
     /// Parse les arguments CLI en appliquant les réglages persistés de `config.toml`

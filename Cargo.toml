@@ -10,27 +10,33 @@ license = "GPL-3.0-only"
 repository = "https://github.com/bleackstorm/SteamFrame-FPV-Control-Center"
 description = "Application graphique et VR native Steam Frame (OpenXR + Vulkan + GPUI) pour Eachine Sphere Link (USB RNDIS) et Head-Tracking RadioMaster Nomad (ELRS Wi-Fi)"
 
+[features]
+default = ["gui", "vr", "updater"]
+gui = ["dep:gpui", "dep:image", "dep:smallvec"]
+vr = ["dep:openxr", "dep:ash", "dep:naga"]
+updater = ["dep:semver", "dep:serde", "dep:serde_json", "dep:sha2"]
+
 [dependencies]
 anyhow = "1.0"
-ash = "0.38"
+ash = { version = "0.38", optional = true }
 chrono = "0.4"
 clap = { version = "4.5", features = ["derive"] }
 fpv-core = { path = "crates/fpv-core" }
 glam = "0.29"
-gpui = "0.2.2"
+gpui = { version = "0.2.2", optional = true }
 gstreamer = "0.23"
 gstreamer-app = "0.23"
 gstreamer-video = "0.23"
-image = "0.25"
-log = "0.4"
-naga = { version = "25.0.1", default-features = false, features = ["wgsl-in", "spv-out"] }
-openxr = { version = "0.19", features = ["loaded"] }
+image = { version = "0.25", optional = true }
+log = { version = "0.4", features = ["std"] }
+naga = { version = "25.0.1", default-features = false, features = ["wgsl-in", "spv-out"], optional = true }
+openxr = { version = "0.19", features = ["loaded"], optional = true }
 parking_lot = "0.12"
-semver = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-smallvec = "1.16"
+semver = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
+smallvec = { version = "1.16", optional = true }
 
 [patch.crates-io]
 xattr = { path = "patches/xattr" }

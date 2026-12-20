@@ -7,11 +7,19 @@ mod engine;
 mod g29_bridge;
 mod logger;
 mod nomad_elrs;
+mod platform;
 mod telemetry_osd;
+#[cfg(feature = "gui")]
 mod ui;
+#[cfg(feature = "updater")]
+mod updater;
+#[cfg(not(feature = "updater"))]
+#[path = "updater_stub.rs"]
 mod updater;
 mod video_usb;
+#[cfg(feature = "vr")]
 mod vulkan_warp;
+#[cfg(feature = "vr")]
 mod vulkan_xr;
 
 use anyhow::Result;
@@ -61,9 +69,10 @@ fn main() -> Result<()> {
     }
     let log_buffer = GuiLogger::init(&cfg.log_file);
 
-    let mode_label = if cfg.vr_only {
+    let headless_cli_mode = cfg.no_gui || cfg.vr_only || !cfg!(feature = "gui");
+    let mode_label = if cfg.vr_only || (!cfg!(feature = "gui") && cfg!(feature = "vr") && !cfg.no_gui) {
         "VR-Only Natif (Mode Gaming OpenXR)"
-    } else if cfg.no_gui {
+    } else if headless_cli_mode {
         "CLI (--no-gui)"
     } else {
         "GPUI"
@@ -75,7 +84,14 @@ fn main() -> Result<()> {
         cfg.log_file
     );
 
-    if cfg.no_gui || cfg.vr_only {
+    if headless_cli_mode {
+        if !cfg!(feature = "gui") && !cfg.no_gui && !cfg.vr_only {
+            if cfg!(feature = "vr") {
+                cfg.vr_only = true;
+            } else {
+                cfg.no_gui = true;
+            }
+        }
         if cfg.vr_only {
             cfg.headless = false;
             log::info!("Mode VR natif direct (--vr-only) activé : session OpenXR plein casque sans fenêtre 2D.");
@@ -113,16 +129,24 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // En mode Bureau (GPUI, sans --vr-only), le mode VR OpenXR est désactivé par défaut
-    // sauf demande explicite via --vr. Il reste activable à chaud depuis l'interface.
-    if !cfg.vr {
-        cfg.headless = true;
-        log::info!("Mode Bureau GPUI : mode VR OpenXR désactivé par défaut (activable à chaud dans l'IHM ou via --vr / --vr-only).");
-    } else {
-        cfg.headless = false;
-    }
+    #[cfg(feature = "gui")]
+    {
+        // En mode Bureau (GPUI, sans --vr-only), le mode VR OpenXR est désactivé par défaut
+        // sauf demande explicite via --vr. Il reste activable à chaud depuis l'interface.
+        if !cfg.vr {
+            cfg.headless = true;
+            log::info!("Mode Bureau GPUI : mode VR OpenXR désactivé par défaut (activable à chaud dans l'IHM ou via --vr / --vr-only).");
+        } else {
+            cfg.headless = false;
+        }
 
-    let res = ui::run_gpui_app(cfg, log_buffer);
-    GuiLogger::flush_blocking();
-    res
+        let res = ui::run_gpui_app(cfg, log_buffer);
+        GuiLogger::flush_blocking();
+        res
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = log_buffer;
+        Ok(())
+    }
 }
