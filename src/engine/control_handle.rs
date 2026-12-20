@@ -4,9 +4,13 @@ use crate::audio_alerts::AudioAlertKind;
 use crate::config::{AppConfig, VehicleProfile};
 use crate::controller::{ControlSource, GearSpeedLimits};
 use crate::dome_projection::{ProjectionMode, VrLockMode};
-use crate::dvr::{DvrContainer, DvrMode};
-use crate::telemetry_osd::{StackStr, VrMenuPage, VrMenuRenderData};
+use crate::dvr::{delete_recording, format_file_size, DvrContainer, DvrMode, RecordingKind};
+use crate::telemetry_osd::{
+    StackStr, VrMenuPage, VrMenuRecordingItem, VrMenuRenderData, VR_MENU_REC_HEADER_COUNT,
+    VR_MENU_REC_SLOTS,
+};
 use crate::updater::{UpdateManager, UpdateStatus, CURRENT_VERSION};
+use std::fmt::Write as FmtWrite;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -533,6 +537,17 @@ impl EngineControlHandle {
         next
     }
 
+    fn current_dvr_dir_and_active(&self) -> (String, Option<String>) {
+        let dir = self.shared.dvr_config.lock().dir.clone();
+        let active = if self.shared.dvr_recording_flag.load(Ordering::Relaxed) {
+            let name = self.shared.monitor.lock().dvr_filename.clone();
+            (!name.is_empty()).then_some(name)
+        } else {
+            None
+        };
+        (dir, active)
+    }
+
     pub fn toggle_vr_menu(&self) -> bool {
         let active_name = self
             .shared
@@ -541,11 +556,13 @@ impl EngineControlHandle {
             .as_ref()
             .map(|c| c.active_profile.clone())
             .unwrap_or_default();
+        let (dvr_dir, active_dvr) = self.current_dvr_dir_and_active();
         let open = {
             let mut st = self.shared.vr_menu_state.lock();
             let is_open = st.toggle();
             if is_open {
                 st.refresh_profiles(&active_name);
+                st.refresh_recordings(&dvr_dir, active_dvr.as_deref());
             }
             is_open
         };
@@ -596,7 +613,7 @@ impl EngineControlHandle {
             if !st.open {
                 return;
             }
-            (st.page, st.selected_idx % st.page.item_count())
+            (st.page, st.selected_idx % st.current_item_count().max(1))
         };
         let step: i32 = if delta >= 0 { 1 } else { -1 };
 
@@ -716,6 +733,20 @@ impl EngineControlHandle {
                     .set_feedback(if rec { "DVR DEMARRE" } else { "DVR ARRETE" }, false);
             }
             (VrMenuPage::Main, 7) => {
+                if !is_activate {
+                    return;
+                }
+                let (dvr_dir, active_dvr) = self.current_dvr_dir_and_active();
+                let mut st = self.shared.vr_menu_state.lock();
+                st.page = VrMenuPage::Recordings;
+                st.selected_idx = 0;
+                st.rec_scroll = 0;
+                st.quit_confirm_until = None;
+                st.rec_delete_confirm = None;
+                st.feedback = None;
+                st.refresh_recordings(&dvr_dir, active_dvr.as_deref());
+            }
+            (VrMenuPage::Main, 8) => {
                 match self.toggle_vr_passthrough() {
                     Ok(on) => self.shared.vr_menu_state.lock().set_feedback(
                         if on { "PASSTHROUGH : ON" } else { "PASSTHROUGH : OFF" },
@@ -724,7 +755,7 @@ impl EngineControlHandle {
                     Err(msg) => self.shared.vr_menu_state.lock().set_feedback(msg, true),
                 }
             }
-            (VrMenuPage::Main, 8) => {
+            (VrMenuPage::Main, 9) => {
                 if !is_activate {
                     return;
                 }
@@ -734,7 +765,7 @@ impl EngineControlHandle {
                 st.quit_confirm_until = None;
                 st.feedback = None;
             }
-            (VrMenuPage::Main, 9) => {
+            (VrMenuPage::Main, 10) => {
                 if !is_activate {
                     return;
                 }
@@ -828,7 +859,7 @@ impl EngineControlHandle {
                 }
                 let mut st = self.shared.vr_menu_state.lock();
                 st.page = VrMenuPage::Main;
-                st.selected_idx = 8;
+                st.selected_idx = 9;
                 st.feedback = None;
             }
             (VrMenuPage::Advanced, 1) => {
@@ -1018,6 +1049,86 @@ impl EngineControlHandle {
                     self.shared.vr_menu_state.lock().cycle_vtx_tx_power(step);
                 }
             }
+            (VrMenuPage::Recordings, 0) => {
+                if !is_activate {
+                    return;
+                }
+                let mut st = self.shared.vr_menu_state.lock();
+                st.page = VrMenuPage::Main;
+                st.selected_idx = 7;
+                st.rec_delete_confirm = None;
+                st.feedback = None;
+            }
+            (VrMenuPage::Recordings, 1) => {
+                let rec = self.toggle_dvr();
+                let (dvr_dir, active_dvr) = self.current_dvr_dir_and_active();
+                let mut st = self.shared.vr_menu_state.lock();
+                st.refresh_recordings(&dvr_dir, active_dvr.as_deref());
+                st.set_feedback(if rec { "DVR DEMARRE" } else { "DVR ARRETE" }, false);
+            }
+            (VrMenuPage::Recordings, 2) => {
+                if !is_activate {
+                    return;
+                }
+                self.request_instant_replay();
+                self.shared
+                    .vr_menu_state
+                    .lock()
+                    .set_feedback("REPLAY 30S LANCE...", false);
+            }
+            (VrMenuPage::Recordings, 3) => {
+                if !is_activate {
+                    return;
+                }
+                let (dvr_dir, active_dvr) = self.current_dvr_dir_and_active();
+                let mut st = self.shared.vr_menu_state.lock();
+                st.refresh_recordings(&dvr_dir, active_dvr.as_deref());
+                let count = st.recordings.len();
+                st.set_feedback(format!("{} FICHIER(S)", count), false);
+            }
+            (VrMenuPage::Recordings, row_idx) => {
+                if !is_activate || row_idx < VR_MENU_REC_HEADER_COUNT {
+                    return;
+                }
+                let rec_idx = row_idx - VR_MENU_REC_HEADER_COUNT;
+                let maybe_action = {
+                    let mut st = self.shared.vr_menu_state.lock();
+                    let Some(entry) = st.recordings.get(rec_idx).cloned() else {
+                        return;
+                    };
+                    if entry.is_active {
+                        st.set_feedback("ENREGISTREMENT ACTIF!", true);
+                        None
+                    } else if st.rec_delete_confirm_pending(&entry.path) {
+                        st.rec_delete_confirm = None;
+                        Some(entry)
+                    } else {
+                        st.rec_delete_confirm =
+                            Some((entry.path.clone(), Instant::now() + Duration::from_secs(3)));
+                        st.set_feedback("REAPPUYER A POUR SUPPR.", true);
+                        None
+                    }
+                };
+                if let Some(entry) = maybe_action {
+                    let res = delete_recording(&entry);
+                    let (dvr_dir, active_dvr) = self.current_dvr_dir_and_active();
+                    let mut st = self.shared.vr_menu_state.lock();
+                    match res {
+                        Ok(n) => {
+                            log::info!(
+                                "[Menu VR] Enregistrement supprimé : '{}' ({} fichier(s))",
+                                entry.filename,
+                                n
+                            );
+                            st.refresh_recordings(&dvr_dir, active_dvr.as_deref());
+                            st.set_feedback("FICHIER SUPPRIME", false);
+                        }
+                        Err(_) => {
+                            st.set_feedback("ECHEC SUPPRESSION!", true);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1027,7 +1138,7 @@ impl EngineControlHandle {
             return None;
         }
         let page = st.page;
-        let selected_idx = st.selected_idx % page.item_count();
+        let selected_idx = st.visual_selected_idx();
         let profile_name = StackStr::<32>::from_truncated(st.selected_profile_name());
         let wifi_channel = st.wifi_channel;
         let vtx_tx_power_label = st.vtx_tx_power.label();
@@ -1035,6 +1146,55 @@ impl EngineControlHandle {
         let feedback_msg = st
             .active_feedback()
             .map(|(msg, is_err)| (StackStr::<48>::from_truncated(msg), is_err));
+
+        let rec_total_count = st.recordings.len().min(u16::MAX as usize) as u16;
+        let total_rec_bytes: u64 = st.recordings.iter().map(|e| e.size_bytes).sum();
+        let rec_total_size =
+            StackStr::<16>::from_truncated(&format_file_size(total_rec_bytes).to_ascii_uppercase());
+        let rec_scroll = st.rec_scroll.min(u16::MAX as usize) as u16;
+        let mut rec_items = [VrMenuRecordingItem::default(); VR_MENU_REC_SLOTS];
+        let mut rec_visible_count = 0u8;
+        if page == VrMenuPage::Recordings {
+            for (slot, entry) in st
+                .recordings
+                .iter()
+                .skip(st.rec_scroll)
+                .take(VR_MENU_REC_SLOTS)
+                .enumerate()
+            {
+                let mut lbl = StackStr::<24>::new();
+                let tag = if entry.is_active {
+                    "REC "
+                } else if entry.kind == RecordingKind::Replay {
+                    "RPL "
+                } else {
+                    ""
+                };
+                let _ = write!(lbl, "{}", tag);
+                for c in entry.stem.chars().take(20 - tag.len()) {
+                    let _ = write!(lbl, "{}", c.to_ascii_uppercase());
+                }
+
+                let mut meta = StackStr::<20>::new();
+                let sz = format_file_size(entry.size_bytes).to_ascii_uppercase();
+                let _ = write!(meta, "{}", sz);
+                if entry.srt_path.is_some() {
+                    let _ = write!(meta, " SRT");
+                }
+                if entry.gpx_path.is_some() {
+                    let _ = write!(meta, " GPX");
+                }
+
+                rec_items[slot] = VrMenuRecordingItem {
+                    label: lbl,
+                    meta,
+                    is_active: entry.is_active,
+                    is_replay: entry.kind == RecordingKind::Replay,
+                    delete_confirm: st.rec_delete_confirm_pending(&entry.path),
+                };
+                rec_visible_count += 1;
+            }
+        }
         drop(st);
 
         let opt = self.shared.optical_params.lock().clone();
@@ -1114,6 +1274,11 @@ impl EngineControlHandle {
             vtx_tx_power_label,
             quit_confirm_pending,
             feedback_msg,
+            rec_total_count,
+            rec_total_size,
+            rec_scroll,
+            rec_visible_count,
+            rec_items,
         })
     }
 

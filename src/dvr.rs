@@ -837,6 +837,315 @@ impl Drop for DvrRecorder {
     }
 }
 
+// =========================================================================
+// Gestionnaire d'Enregistrements DVR (Scan, Tri, Renommage, Suppression)
+// =========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingKind {
+    Dvr,
+    Replay,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingFilter {
+    All,
+    DvrOnly,
+    ReplayOnly,
+    WithGpx,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingSortOrder {
+    NewestFirst,
+    OldestFirst,
+    LargestFirst,
+    NameAsc,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordingEntry {
+    pub path: PathBuf,
+    pub filename: String,
+    pub stem: String,
+    pub extension: String,
+    pub kind: RecordingKind,
+    pub size_bytes: u64,
+    pub modified_secs: i64,
+    pub modified_display: String,
+    pub srt_path: Option<PathBuf>,
+    pub gpx_path: Option<PathBuf>,
+    pub is_active: bool,
+}
+
+impl RecordingEntry {
+    pub fn matches_filter(&self, filter: RecordingFilter) -> bool {
+        match filter {
+            RecordingFilter::All => true,
+            RecordingFilter::DvrOnly => self.kind == RecordingKind::Dvr,
+            RecordingFilter::ReplayOnly => self.kind == RecordingKind::Replay,
+            RecordingFilter::WithGpx => self.gpx_path.is_some(),
+        }
+    }
+
+    /// Taille cumulée du fichier vidéo et de ses fichiers compagnons (.srt / .gpx).
+    pub fn total_size_bytes(&self) -> u64 {
+        let mut total = self.size_bytes;
+        if let Some(ref srt) = self.srt_path {
+            if let Ok(m) = fs::metadata(srt) {
+                total = total.saturating_add(m.len());
+            }
+        }
+        if let Some(ref gpx) = self.gpx_path {
+            if let Ok(m) = fs::metadata(gpx) {
+                total = total.saturating_add(m.len());
+            }
+        }
+        total
+    }
+}
+
+/// Formate une taille en octets de façon lisible en français (o, Ko, Mo, Go).
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} Go", b / GB)
+    } else if b >= MB {
+        format!("{:.1} Mo", b / MB)
+    } else if b >= KB {
+        format!("{:.1} Ko", b / KB)
+    } else {
+        format!("{} o", bytes)
+    }
+}
+
+fn is_supported_video_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mkv" | "mp4" | "ts" | "mov" | "webm"
+    )
+}
+
+/// Scanne le répertoire DVR et retourne les enregistrements vidéo détectés (triés du plus récent au plus ancien).
+pub fn scan_recordings(dir: &str, active_filename: Option<&str>) -> Result<Vec<RecordingEntry>> {
+    let dir_path = Path::new(dir);
+    if !dir_path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let read_dir = fs::read_dir(dir_path)
+        .with_context(|| format!("Impossible de lire le répertoire DVR '{}'", dir))?;
+
+    let mut entries = Vec::new();
+    for item in read_dir.flatten() {
+        let path = item.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext_os) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !is_supported_video_extension(ext_os) {
+            continue;
+        }
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()).map(String::from) else {
+            continue;
+        };
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&filename)
+            .to_string();
+
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let size_bytes = meta.len();
+        let (modified_secs, modified_display) = match meta.modified() {
+            Ok(sys_time) => {
+                let dt: chrono::DateTime<Local> = sys_time.into();
+                (dt.timestamp(), dt.format("%d/%m/%Y %H:%M:%S").to_string())
+            }
+            Err(_) => (0, "Date inconnue".to_string()),
+        };
+
+        let lower_name = filename.to_ascii_lowercase();
+        let kind = if lower_name.starts_with("replay_") {
+            RecordingKind::Replay
+        } else if lower_name.starts_with("fpv_") {
+            RecordingKind::Dvr
+        } else {
+            RecordingKind::Other
+        };
+
+        let srt_candidate = path.with_extension("srt");
+        let srt_path = srt_candidate.is_file().then_some(srt_candidate);
+        let gpx_candidate = path.with_extension("gpx");
+        let gpx_path = gpx_candidate.is_file().then_some(gpx_candidate);
+
+        let is_active = active_filename
+            .map(|act| !act.is_empty() && act == filename)
+            .unwrap_or(false);
+
+        let extension = ext_os.to_ascii_uppercase();
+        entries.push(RecordingEntry {
+            path,
+            filename,
+            stem,
+            extension,
+            kind,
+            size_bytes,
+            modified_secs,
+            modified_display,
+            srt_path,
+            gpx_path,
+            is_active,
+        });
+    }
+
+    sort_recordings(&mut entries, RecordingSortOrder::NewestFirst);
+    Ok(entries)
+}
+
+/// Trie une liste d'enregistrements selon l'ordre demandé.
+pub fn sort_recordings(entries: &mut [RecordingEntry], order: RecordingSortOrder) {
+    match order {
+        RecordingSortOrder::NewestFirst => entries.sort_by(|a, b| {
+            b.modified_secs
+                .cmp(&a.modified_secs)
+                .then_with(|| b.filename.cmp(&a.filename))
+        }),
+        RecordingSortOrder::OldestFirst => entries.sort_by(|a, b| {
+            a.modified_secs
+                .cmp(&b.modified_secs)
+                .then_with(|| a.filename.cmp(&b.filename))
+        }),
+        RecordingSortOrder::LargestFirst => entries.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| b.modified_secs.cmp(&a.modified_secs))
+        }),
+        RecordingSortOrder::NameAsc => entries.sort_by(|a, b| {
+            a.filename
+                .to_ascii_lowercase()
+                .cmp(&b.filename.to_ascii_lowercase())
+        }),
+    }
+}
+
+/// Supprime un enregistrement vidéo ainsi que ses fichiers compagnons `.srt` et `.gpx`.
+/// Retourne le nombre total de fichiers supprimés.
+pub fn delete_recording(entry: &RecordingEntry) -> Result<usize> {
+    if entry.is_active {
+        return Err(anyhow!(
+            "Impossible de supprimer '{}' pendant que l'enregistrement est en cours",
+            entry.filename
+        ));
+    }
+    let mut removed = 0usize;
+    fs::remove_file(&entry.path)
+        .with_context(|| format!("Échec de suppression de '{}'", entry.filename))?;
+    removed += 1;
+
+    if let Some(ref srt) = entry.srt_path {
+        if srt.exists() && fs::remove_file(srt).is_ok() {
+            removed += 1;
+        }
+    }
+    if let Some(ref gpx) = entry.gpx_path {
+        if gpx.exists() && fs::remove_file(gpx).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Valide un nom de fichier de base (sans extension) pour le renommage d'un enregistrement.
+fn validate_recording_stem(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("Le nom de l'enregistrement ne peut pas être vide"));
+    }
+    if trimmed.len() > 120 {
+        return Err(anyhow!("Le nom est trop long (120 caractères max)"));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(anyhow!("Nom de fichier invalide"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err(anyhow!(
+            "Caractères interdits dans le nom (/, \\, :, *, ?, \", <, >, |)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Renomme un enregistrement vidéo (en conservant son extension) ainsi que ses compagnons `.srt` et `.gpx`.
+pub fn rename_recording(entry: &RecordingEntry, new_stem_raw: &str) -> Result<PathBuf> {
+    if entry.is_active {
+        return Err(anyhow!(
+            "Impossible de renommer '{}' pendant que l'enregistrement est en cours",
+            entry.filename
+        ));
+    }
+    let new_stem = validate_recording_stem(new_stem_raw)?;
+    if new_stem == entry.stem {
+        return Ok(entry.path.clone());
+    }
+
+    let parent = entry
+        .path
+        .parent()
+        .ok_or_else(|| anyhow!("Répertoire parent introuvable"))?;
+    let ext = entry
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mkv");
+    let new_video_path = parent.join(format!("{}.{}", new_stem, ext));
+    if new_video_path.exists() {
+        return Err(anyhow!(
+            "Un fichier nommé '{}.{}' existe déjà",
+            new_stem,
+            ext
+        ));
+    }
+
+    fs::rename(&entry.path, &new_video_path).with_context(|| {
+        format!(
+            "Échec du renommage de '{}' vers '{}.{}'",
+            entry.filename, new_stem, ext
+        )
+    })?;
+
+    if let Some(ref srt) = entry.srt_path {
+        if srt.exists() {
+            let new_srt = parent.join(format!("{}.srt", new_stem));
+            if !new_srt.exists() {
+                let _ = fs::rename(srt, new_srt);
+            }
+        }
+    }
+    if let Some(ref gpx) = entry.gpx_path {
+        if gpx.exists() {
+            let new_gpx = parent.join(format!("{}.gpx", new_stem));
+            if !new_gpx.exists() {
+                let _ = fs::rename(gpx, new_gpx);
+            }
+        }
+    }
+
+    Ok(new_video_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -921,6 +1230,79 @@ mod tests {
         assert!(gpx_content.contains("</gpx>"));
         let meta = fs::metadata(&path).expect("file metadata");
         assert!(meta.len() > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_recordings_scan_sort_rename_and_delete() {
+        let dir = format!("/tmp/test_dvr_mgr_{}", std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Créer un DVR avec .srt + .gpx, un Replay avec .srt, et un fichier non vidéo ignoré
+        let dvr_path = Path::new(&dir).join("fpv_20261220_100000.mkv");
+        fs::write(&dvr_path, vec![0u8; 2048]).unwrap();
+        fs::write(dvr_path.with_extension("srt"), "1\n00:00:00,000 --> 00:00:01,000\nBAT 15V\n").unwrap();
+        fs::write(dvr_path.with_extension("gpx"), "<gpx></gpx>").unwrap();
+
+        let replay_path = Path::new(&dir).join("replay_20261220_100500.mp4");
+        fs::write(&replay_path, vec![0u8; 512]).unwrap();
+        fs::write(replay_path.with_extension("srt"), "1\n").unwrap();
+
+        fs::write(Path::new(&dir).join("notes.txt"), "ignored").unwrap();
+
+        let mut list = scan_recordings(&dir, Some("replay_20261220_100500.mp4")).expect("scan");
+        assert_eq!(list.len(), 2);
+
+        let dvr_entry = list.iter().find(|e| e.kind == RecordingKind::Dvr).unwrap().clone();
+        assert_eq!(dvr_entry.extension, "MKV");
+        assert!(dvr_entry.srt_path.is_some());
+        assert!(dvr_entry.gpx_path.is_some());
+        assert!(!dvr_entry.is_active);
+        assert!(dvr_entry.matches_filter(RecordingFilter::DvrOnly));
+        assert!(dvr_entry.matches_filter(RecordingFilter::WithGpx));
+        assert!(!dvr_entry.matches_filter(RecordingFilter::ReplayOnly));
+
+        let replay_entry = list.iter().find(|e| e.kind == RecordingKind::Replay).unwrap().clone();
+        assert!(replay_entry.is_active);
+        // Impossible de supprimer ou renommer un fichier en cours d'enregistrement
+        assert!(delete_recording(&replay_entry).is_err());
+        assert!(rename_recording(&replay_entry, "new_name").is_err());
+
+        // Tri par taille décroissante
+        sort_recordings(&mut list, RecordingSortOrder::LargestFirst);
+        assert_eq!(list[0].kind, RecordingKind::Dvr);
+        assert_eq!(list[1].kind, RecordingKind::Replay);
+
+        // Renommage avec noms invalides rejeté
+        assert!(rename_recording(&dvr_entry, "").is_err());
+        assert!(rename_recording(&dvr_entry, "../hack").is_err());
+        assert!(rename_recording(&dvr_entry, "a/b").is_err());
+
+        // Renommage valide -> déplace aussi .srt et .gpx
+        let renamed_path = rename_recording(&dvr_entry, "session_foret_4s").expect("rename");
+        assert!(renamed_path.exists());
+        assert!(renamed_path.with_extension("srt").exists());
+        assert!(renamed_path.with_extension("gpx").exists());
+        assert!(!dvr_path.exists());
+
+        // Re-scan et suppression complète (vidéo + srt + gpx = 3 fichiers)
+        let list_after = scan_recordings(&dir, None).expect("rescan");
+        let renamed_entry = list_after
+            .iter()
+            .find(|e| e.stem == "session_foret_4s")
+            .unwrap();
+        let removed_count = delete_recording(renamed_entry).expect("delete");
+        assert_eq!(removed_count, 3);
+        assert!(!renamed_path.exists());
+        assert!(!renamed_path.with_extension("srt").exists());
+        assert!(!renamed_path.with_extension("gpx").exists());
+
+        assert_eq!(format_file_size(512), "512 o");
+        assert_eq!(format_file_size(2048), "2.0 Ko");
+        assert_eq!(format_file_size(5 * 1024 * 1024), "5.0 Mo");
+        assert_eq!(format_file_size(2 * 1024 * 1024 * 1024), "2.00 Go");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

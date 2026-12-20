@@ -1,6 +1,8 @@
 use crate::config::VehicleProfile;
+use crate::dvr::{scan_recordings, RecordingEntry};
 use crate::engine::radxa_ssh::{VtxTxPowerMode, VTX_TX_POWER_PRESETS};
-use crate::telemetry_osd::VrMenuPage;
+use crate::telemetry_osd::{VrMenuPage, VR_MENU_REC_HEADER_COUNT, VR_MENU_REC_SLOTS};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const RADXA_WIFI_CHANNELS: &[u16] = &[36, 40, 44, 48, 149, 153, 157, 161, 165];
@@ -17,6 +19,9 @@ pub struct VrMenuState {
     pub radxa_vrx_ip: String,
     pub quit_confirm_until: Option<Instant>,
     pub feedback: Option<(String, bool, Instant)>,
+    pub recordings: Vec<RecordingEntry>,
+    pub rec_scroll: usize,
+    pub rec_delete_confirm: Option<(PathBuf, Instant)>,
 }
 
 impl Default for VrMenuState {
@@ -32,6 +37,9 @@ impl Default for VrMenuState {
             radxa_vrx_ip: "192.168.1.1".to_string(),
             quit_confirm_until: None,
             feedback: None,
+            recordings: Vec::new(),
+            rec_scroll: 0,
+            rec_delete_confirm: None,
         }
     }
 }
@@ -93,11 +101,68 @@ impl VrMenuState {
             .unwrap_or(false)
     }
 
+    pub fn rec_delete_confirm_pending(&self, path: &Path) -> bool {
+        self.rec_delete_confirm
+            .as_ref()
+            .map(|(p, until)| p == path && Instant::now() < *until)
+            .unwrap_or(false)
+    }
+
+    pub fn refresh_recordings(&mut self, dir: &str, active_filename: Option<&str>) {
+        if let Ok(list) = scan_recordings(dir, active_filename) {
+            self.recordings = list;
+        }
+        let max_items = VR_MENU_REC_HEADER_COUNT + self.recordings.len();
+        if self.page == VrMenuPage::Recordings && self.selected_idx >= max_items {
+            self.selected_idx = max_items.saturating_sub(1);
+        }
+        self.sync_rec_scroll();
+    }
+
+    pub fn current_item_count(&self) -> usize {
+        match self.page {
+            VrMenuPage::Recordings => VR_MENU_REC_HEADER_COUNT + self.recordings.len(),
+            _ => self.page.item_count(),
+        }
+    }
+
+    pub fn sync_rec_scroll(&mut self) {
+        if self.recordings.len() <= VR_MENU_REC_SLOTS {
+            self.rec_scroll = 0;
+            return;
+        }
+        let max_scroll = self.recordings.len() - VR_MENU_REC_SLOTS;
+        self.rec_scroll = self.rec_scroll.min(max_scroll);
+        if self.selected_idx >= VR_MENU_REC_HEADER_COUNT {
+            let rec_idx = self.selected_idx - VR_MENU_REC_HEADER_COUNT;
+            if rec_idx < self.rec_scroll {
+                self.rec_scroll = rec_idx;
+            } else if rec_idx >= self.rec_scroll + VR_MENU_REC_SLOTS {
+                self.rec_scroll = (rec_idx + 1 - VR_MENU_REC_SLOTS).min(max_scroll);
+            }
+        }
+    }
+
+    pub fn visual_selected_idx(&self) -> usize {
+        match self.page {
+            VrMenuPage::Recordings => {
+                if self.selected_idx < VR_MENU_REC_HEADER_COUNT {
+                    self.selected_idx
+                } else {
+                    let rec_idx = self.selected_idx - VR_MENU_REC_HEADER_COUNT;
+                    VR_MENU_REC_HEADER_COUNT + rec_idx.saturating_sub(self.rec_scroll)
+                }
+            }
+            _ => self.selected_idx % self.page.item_count(),
+        }
+    }
+
     pub fn toggle(&mut self) -> bool {
         self.open = !self.open;
         self.page = VrMenuPage::Main;
         self.selected_idx = 0;
         self.quit_confirm_until = None;
+        self.rec_delete_confirm = None;
         if self.open {
             self.feedback = None;
         }
@@ -110,14 +175,24 @@ impl VrMenuState {
             return false;
         }
         self.quit_confirm_until = None;
-        if self.page == VrMenuPage::Advanced {
-            self.page = VrMenuPage::Main;
-            self.selected_idx = 8;
-            self.feedback = None;
-            true
-        } else {
-            self.open = false;
-            false
+        self.rec_delete_confirm = None;
+        match self.page {
+            VrMenuPage::Advanced => {
+                self.page = VrMenuPage::Main;
+                self.selected_idx = 9;
+                self.feedback = None;
+                true
+            }
+            VrMenuPage::Recordings => {
+                self.page = VrMenuPage::Main;
+                self.selected_idx = 7;
+                self.feedback = None;
+                true
+            }
+            VrMenuPage::Main => {
+                self.open = false;
+                false
+            }
         }
     }
 
@@ -126,8 +201,12 @@ impl VrMenuState {
             return;
         }
         self.quit_confirm_until = None;
-        let count = self.page.item_count() as isize;
+        self.rec_delete_confirm = None;
+        let count = self.current_item_count().max(1) as isize;
         self.selected_idx = (self.selected_idx as isize + delta).rem_euclid(count) as usize;
+        if self.page == VrMenuPage::Recordings {
+            self.sync_rec_scroll();
+        }
     }
 
     pub fn cycle_wifi_channel(&mut self, step: i32) {
@@ -170,13 +249,21 @@ mod tests {
         st.move_selection(1);
         assert_eq!(st.selected_idx, 0);
 
-        // Sous-menu Avancé -> Retour revient sur Main(8) sans fermer
+        // Sous-menu Avancé -> Retour revient sur Main(9) sans fermer
         st.page = VrMenuPage::Advanced;
         st.selected_idx = 2;
         assert!(st.back());
         assert!(st.open);
         assert_eq!(st.page, VrMenuPage::Main);
-        assert_eq!(st.selected_idx, 8);
+        assert_eq!(st.selected_idx, 9);
+
+        // Sous-menu Enregistrements -> Retour revient sur Main(7) sans fermer
+        st.page = VrMenuPage::Recordings;
+        st.selected_idx = 1;
+        assert!(st.back());
+        assert!(st.open);
+        assert_eq!(st.page, VrMenuPage::Main);
+        assert_eq!(st.selected_idx, 7);
 
         // Second back ferme le menu
         assert!(!st.back());
