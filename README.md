@@ -13,7 +13,7 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
 - **Acquisition Vidéo Résiliente & Décodage Matériel (`src/video_usb.rs`)** : Superviseur GStreamer dédié avec sondage matériel automatique (`v4l2h264dec` / `vah264dec` / `vaapih264dec`, idem H.265, repli automatique logiciel `avdec_*`), handoff triple-buffer O(1) (`FrameMailbox`), négociation **DMA-BUF zéro-copie** optionnelle (`--zero-copy-dmabuf`), reconnexion automatique et métriques live (`FPS`, `Jitter`, `Drops`).
 - **Rendu OpenXR + Vulkan GPU Compute (`src/vulkan_xr.rs`, `src/vulkan_warp.rs`, `src/engine/xr_session.rs`)** :
   - Support natif `XR_KHR_vulkan_enable2` avec double-buffering asynchrone (fences) et **Compute Shader Vulkan GPU** (WGSL → SPIR-V via `naga`) assurant en une passe : conversion **BT.709 NV12→RGBA/BGRA**, dé-distorsion radiale bilinéaire (`k1`, `k2`, FOV), **amélioration d'image temps réel** (luminosité, contraste, gamma, netteté CAS-lite), **stabilisation horizon 2D CRSF** et support **Caméra 3D Stéréo Side-by-Side (`--stereo-sbs`, `EyeVisibility::LEFT` / `RIGHT`)**.
-  - **Double couche OpenXR** : couche 0 vidéo (3 modes : **Dôme 140°** `Equirect2`, **Cylindre 140°** `Cylinder`, **Écran Plat** `Quad`) + couche 1 **OSD / Menu VR dédiée** (`CompositionLayerQuad` transparente, ≤ 20 Hz, texte parfaitement net hors distorsion optique) + bascule **Passthrough VR OpenXR** à chaud.
+  - **Double couche OpenXR** : couche 0 vidéo (3 modes : **Dôme 140°** `Equirect2`, **Cylindre 140°** `Cylinder`, **Écran Plat** `Quad`) + couche 1 **OSD / Menu VR dédiée** (**supersamplée ≥ 1080p**, **courbée en Cylindre** `CompositionLayerCylinderKHR` face au regard avec repli Quad, taille réglable `--vr-osd-scale` dans le *sweet spot* des lentilles, ≤ 20 Hz) + **décalage position écran X/Y** (`--screen-offset-x-deg` / `--screen-offset-y-deg`) + **Mire de test** de calibration intégrée + bascule **Passthrough VR OpenXR** (`ALPHA_BLEND`) à chaud.
   - Bascule à chaud **Mode VR ON / OFF** et repli automatique en **Mode Bureau / Simulation** si aucun runtime OpenXR (Monado / SteamVR) n'est actif.
 - **Suivi de Tête & Hub G29 Unifié (`src/nomad_elrs.rs`, `src/g29_bridge.rs`)** :
   - **`g29`** *(défaut)* : Envoi `$HT,<pan>,<tilt>,<roll>` vers `192.168.1.1:14552` (relais Radxa Zero 3W ➔ RP2350 `g29_crsf` sur **CH6–CH8**, avec recentrage auto à `500 ms` et zéro Wi-Fi).
@@ -21,7 +21,7 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
   - **`crsf`** : Trames `RC_CHANNELS_PACKED (0x16)` (11 bits `172..1811`).
   - **`mavlink`** : `MAVLink v1 RC_CHANNELS_OVERRIDE` + `HEARTBEAT` (ex. `elrs_txbp.local:14555`).
   - **Commandes volant G29 (`$G29` / `$G29_EVT`)** : Tare Head-Tracking (`Cross`/`PS`/`R3`), DVR (`Share`/`Circle`), OSD (`Triangle`), Projection VR (`Square`), Trim Pan/Tilt (`D-Pad`) et affichage rapport engagé / armement / pédales dans le HUD.
-  - **Support Steam Controller & Haptique 25 Hz (`src/controller/`, bascule à chaud G29 ⇄ Steam Controller)** : Lecture Linux **HIDRAW Ibex `0x42` natif** (`28de:1302..1305` / Puck, contournant le Lizard Mode) avec repli `evdev`, lecture **batterie Steam Controller** temps réel, boîte séquentielle `R/N/1/2/3`, sécurité d'armement (`View`/`Select`), injection `$SRC,EXT` / `$RC,...` à `100 Hz` vers la RP2350 et **retours haptiques natifs Output Report `0x80`** (armement, passages de rapports, ABS > 70 %, moteur/rugosité terrain CRSF `0x1E` + **alertes batterie critique & LQ < 50 %**).
+  - **Support Steam Controller & Haptique 25 Hz (`src/controller/`, bascule à chaud G29 ⇄ Steam Controller)** : Lecture Linux **HIDRAW Ibex `0x42`/`0x45` natif** (`28de:1302..1305` / Puck & Bluetooth, contournant le Lizard Mode) avec repli `evdev` (incluant D-Pad `ABS_HAT0X/Y` et stick gauche), lecture **batterie Steam Controller** (sysfs / BlueZ / UPower) + **batterie casque Steam Frame** dans l'OSD, **navigation simultanée dans le Menu VR avec G29 et Steam Controller** quelle que soit la source de conduite sélectionnée, boîte séquentielle `R/N/1/2/3`, sécurité d'armement (`View`/`Select`), injection `$SRC,EXT` / `$RC,...` à `100 Hz` vers la RP2350 et **retours haptiques natifs Output Report `0x80`** (armement, passages de rapports, ABS > 70 %, moteur/rugosité terrain CRSF `0x1E` + **alertes batterie critique & LQ < 50 %**).
 - **Télémétrie, Auto-LiPo, GPS Home & OSD Vectoriel (`src/telemetry_osd/`)** :
   - Décodage unifié depuis UDP `14552` (`$CRSF,<HEX>`) **et/ou** UDP `14551` (MAVLink v1/v2 & CRSF avec CRC-16 / CRC-8 DVB-S2, GPS `0x02`, Flight Mode `0x21`).
   - **Auto-détection LiPo (`2S`–`6S`)** avec seuils par cellule, **verrouillage automatique du point Home GPS** au premier armement (≥ 6 sats) et **flèche directionnelle + distance Home** sur l'OSD.
@@ -37,14 +37,14 @@ Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rus
 ## Interfaces Graphiques & Mode CLI
 
 1. **GPUI (Interface unique GPU-accélérée)** (`src/ui/`) : Interface GPU-accélérée organisée en 4 onglets :
-   - **`📹 Cockpit`** : Retour vidéo plein écran + bouton **`⏮ Replay 30s`** + bandeau HUD flottant activable/désactivable.
+   - **`📹 Cockpit`** : Retour vidéo plein écran + bouton **`⏮ Replay 30s`** + accès rapide **`📋 Menu VR`** et **`🧪 Mire`** (mire de calibration sans allumer le véhicule) + bandeau HUD flottant activable/désactivable.
    - **`⚙️ Réglages`** : Profils véhicules & LiPo (`Auto 2S–6S`), VRX/UVC + **puissance TX VTX à chaud & température VTX**, presets réseau Nomad, Mock Manuel Pan/Tilt/Roll, projection VR & optique, **Image GPU / Horizon CRSF / 3D SBS / DMA-BUF**, vitesses CRSF, DVR et **Mises à jour in-app (Stable / Pré-versions)**.
    - **`📊 Télémétrie`** : Jauges CRSF Pan/Tilt/Roll, tension/cellule LiPo, GPS + distance/cap Home, métriques lien vidéo (`FPS`, `Jitter`, `Drops`, décodeur, DMA-BUF, Replay RAM).
    - **`📜 Logs`** : Console filtrable (`Tous`, `Warn / Erreurs`, `Erreurs seules`) synchronisée sans verrou avec `steamframe_fpv.log`.
 2. **Menu Minimaliste VR dans le casque (OpenXR / Mode Gaming `--vr-only`)** :
    - Lancez `./launch_vr.sh` (ou ajoutez `steamframe-fpv-vr.desktop` en jeu non-Steam en Mode Gaming) pour démarrer directement en immersion OpenXR sans fenêtre 2D.
-   - Ouverture via `Options`/`L3` (G29), `Menu`/`Start` (Steam Controller) ou `Menu`/`Y` (contrôleurs VR OpenXR natifs).
-   - Menu principal compact (`Profil`, `Source`, `Tare HT`, `Projection`, `Distance`, `OSD`, `DVR`, `Passthrough VR`, `Avancé >`, `Mise à jour (version + MAJ in-app)`, `Quitter l'App` avec double confirmation) + sous-menu Avancé (`Ancrage VR`, `Amorti`, `Suivi tête`, `k1`, `FOV`, `Plafond 3e vitesse`, `Vibrations SC`, `Alertes audio`, `Canal Radxa 5.8 GHz`, `Puissance VTX`).
+   - Ouverture et navigation **simultanées** via `Options`/`L3` + D-Pad/Croix/Rond (G29), `Menu`/`Start` + D-Pad/Stick/A/B (Steam Controller) ou `Menu`/`Y` + Stick/A/B (contrôleurs VR OpenXR natifs), quelle que soit la source de conduite sélectionnée.
+   - Menu principal compact (`Profil`, `Source`, `Tare HT`, `Projection`, `Distance`, `OSD`, `DVR`, `Passthrough VR`, `Avancé >`, `Mise à jour (version + MAJ in-app)`, `Quitter l'App` avec double confirmation) + sous-menu Avancé (`Ancrage VR`, `Amorti`, `Position Y (H/B)`, `Position X (G/D)`, `Taille OSD`, `Mire de test`, `Suivi tête`, `k1`, `FOV`, `Plafond 3e vitesse`, `Vibrations SC`, `Alertes audio`, `Canal Radxa 5.8 GHz`, `Puissance VTX`).
 3. **Mode Ligne de Commande (`--no-gui`)** : Exécution sans fenêtre graphique pour bancs de test ou usage embarqué.
 
 ---
@@ -120,6 +120,8 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, lance
 | `--codec` / `--stream-transport` | `h264` / `raw` | Codec (`h264`, `h265`) et transport (`raw`, `rtp`) |
 | `--video-width` / `--video-height` | `1280` / `720` | Résolution cible de la swapchain / aperçu |
 | `--projection-mode` | `dome` | Projection VR : `dome`, `cylinder`, `flat` |
+| `--screen-offset-x-deg` / `--screen-offset-y-deg` | `0.0` / `0.0` | Décalage angulaire de l'écran VR (`-30°..+30°`, X = G/D, Y = Bas/Haut) |
+| `--vr-osd-scale` | `0.78` | Échelle angulaire de la couche OSD VR (`0.55..1.00`, dans le *sweet spot* des lentilles) |
 | `--camera-fov-deg` / `--lens-k1` / `--lens-k2` | `140.0` / `-0.14` / `0.03` | Paramètres optiques de dé-distorsion |
 | `--head-tracking-enabled` | `false` | Active l'envoi UDP vers le Nomad au démarrage |
 | `--ht-protocol` | `g29` | Protocole Head-Tracking : `g29` (pont unifié `$HT`), `msp`, `crsf`, `mavlink` |
@@ -144,8 +146,8 @@ Le script [launch.sh](launch.sh) prépare `libxkbcommon-x11.so` si besoin, lance
 Le dépôt intègre un pipeline **GitHub Actions** ([.github/workflows/ci.yml](.github/workflows/ci.yml)) vérifiant à chaque PR : `cargo clippy -- -D warnings`, `cargo test`, la syntaxe des scripts `bash`/`python` et la compilation `arduino-cli` du firmware RP2350.
 
 ```bash
-# Analyse statique stricte + tests unitaires (71 tests workspace)
-cargo clippy --no-deps --all-targets -- -D warnings
+# Analyse statique stricte + tests unitaires (78 tests workspace)
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Banc de validation complet OpenXR + Vulkan Compute + Head-Tracking (avec Monado simulé)
