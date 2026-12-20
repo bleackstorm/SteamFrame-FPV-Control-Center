@@ -228,6 +228,48 @@ self.render_settings_card(
                                                 .clamp(0.0, 1.0);
                                         },
                                         cx,
+                                    ))
+                                    .child(self.render_optical_stepper_row(
+                                        "opt_offset_y",
+                                        "Position Y (Haut/Bas)",
+                                        {
+                                            let y = self.cfg.screen_offset_y_deg.round() as i32;
+                                            if y > 0 {
+                                                format!("+{}° Haut", y)
+                                            } else if y < 0 {
+                                                format!("{}° Bas", y)
+                                            } else {
+                                                "0° Centre".to_string()
+                                            }
+                                        },
+                                        |cfg, step| {
+                                            cfg.screen_offset_y_deg = (cfg.screen_offset_y_deg
+                                                + step)
+                                                .round()
+                                                .clamp(-30.0, 30.0);
+                                        },
+                                        cx,
+                                    ))
+                                    .child(self.render_optical_stepper_row(
+                                        "opt_offset_x",
+                                        "Position X (G/D)",
+                                        {
+                                            let x = self.cfg.screen_offset_x_deg.round() as i32;
+                                            if x > 0 {
+                                                format!("+{}° Droite", x)
+                                            } else if x < 0 {
+                                                format!("{}° Gauche", x)
+                                            } else {
+                                                "0° Centre".to_string()
+                                            }
+                                        },
+                                        |cfg, step| {
+                                            cfg.screen_offset_x_deg = (cfg.screen_offset_x_deg
+                                                + step)
+                                                .round()
+                                                .clamp(-30.0, 30.0);
+                                        },
+                                        cx,
                                     )),
                             )),
                     )

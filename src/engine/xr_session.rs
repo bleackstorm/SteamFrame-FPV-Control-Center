@@ -581,13 +581,15 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                 None
             };
 
-            let layer_pose = spatial_anchor.update(
-                cur_opt.vr_lock_mode,
-                cur_opt.vr_hud_smoothing,
-                head_pose_local,
-                recenter_now,
-                spatial_dt,
-            );
+            let layer_pose = spatial_anchor
+                .update(
+                    cur_opt.vr_lock_mode,
+                    cur_opt.vr_hud_smoothing,
+                    head_pose_local,
+                    recenter_now,
+                    spatial_dt,
+                )
+                .with_screen_offset(cur_opt.screen_offset_x_deg, cur_opt.screen_offset_y_deg);
 
             if !xr_frame_state.should_render {
                 frame_stream.end(
@@ -961,16 +963,16 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
             };
             let video_center_pose = layer_pose.center_pose();
 
-            // Préparer l'éventuelle couche 1 OSD/Menu transparente (légèrement devant la vidéo)
+            // Préparer l'éventuelle couche 1 OSD/Menu transparente (strictement devant la vidéo,
+            // y compris dans les coins en mode Dôme 140° / Cylindre 140° pour éviter tout découpage 3D)
             let osd_quad_opt = if osd_layer_active && vk_xr.has_uploaded_osd {
                 vk_xr.osd_swapchain.as_ref().map(|osd_sc| {
                     let osd_sub = xr::SwapchainSubImage::new()
                         .swapchain(osd_sc)
                         .image_array_index(0)
                         .image_rect(image_rect);
-                    let hud_dist = (safe_distance_m * 0.85).clamp(0.8, 3.0);
-                    let hud_w = hud_dist * 1.45;
-                    let hud_h = hud_w / aspect;
+                    let (hud_dist, hud_w, hud_h) =
+                        compute_osd_quad_geometry(safe_distance_m, aspect, active_proj);
                     xr::CompositionLayerQuad::new()
                         .layer_flags(
                             xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
@@ -1441,6 +1443,48 @@ pub(crate) fn yaw_only_quat(q: Quat) -> Quat {
     }
 }
 
+/// Calcule `(hud_dist, hud_w, hud_h)` de la couche OSD Quad afin que :
+/// - en `Dome140` / `Cylinder140`, les 4 coins du quad OSD restent **strictement à l'intérieur**
+///   du rayon `safe_distance_m` de la sphère / du cylindre (évite le découpage des écritures
+///   en bord d'écran par la surface courbe) tout en gardant un FOV confortable (~62°).
+/// - en `FlatQuad`, le quad OSD reste strictement devant le plan vidéo.
+pub(crate) fn compute_osd_quad_geometry(
+    safe_distance_m: f32,
+    aspect: f32,
+    proj: ProjectionMode,
+) -> (f32, f32, f32) {
+    let safe_aspect = if aspect.is_finite() && aspect > 0.2 {
+        aspect
+    } else {
+        16.0 / 9.0
+    };
+    let safe_r = if safe_distance_m.is_finite() {
+        safe_distance_m.clamp(0.4, 10.0)
+    } else {
+        1.6
+    };
+    match proj {
+        ProjectionMode::Dome140 | ProjectionMode::Cylinder140 => {
+            // Ratio largeur/distance = 1.20 -> HFOV ~62°, lisible d'un bout à l'autre sans tourner les yeux.
+            let hud_w_ratio = 1.20_f32;
+            let half_w = hud_w_ratio * 0.5;
+            let half_h = half_w / safe_aspect;
+            let corner_factor = (1.0 + half_w * half_w + half_h * half_h).sqrt();
+            // Marge radiale de 10% aux coins extrêmes (garantit aucune intersection même avec l'IPD stéréo).
+            let hud_dist = ((safe_r * 0.90) / corner_factor).clamp(0.25, 3.0);
+            let hud_w = hud_dist * hud_w_ratio;
+            let hud_h = hud_w / safe_aspect;
+            (hud_dist, hud_w, hud_h)
+        }
+        ProjectionMode::FlatQuad => {
+            let hud_dist = (safe_r * 0.85).clamp(0.25, 3.0);
+            let hud_w = hud_dist * 1.30;
+            let hud_h = hud_w / safe_aspect;
+            (hud_dist, hud_w, hud_h)
+        }
+    }
+}
+
 /// Pose d'ancrage calculée pour soumettre les couches OpenXR (Vidéo + OSD / Menu VR).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LayerFramePose {
@@ -1455,6 +1499,29 @@ impl LayerFramePose {
         orientation: Quat::IDENTITY,
         position: Vec3::ZERO,
     };
+
+    /// Applique un décalage angulaire local (X = gauche/droite, Y = bas/haut, en degrés)
+    /// autour du centre de vue afin de repositionner l'écran VR (Dôme, Cylindre, Quad et OSD)
+    /// tout en conservant l'écran face au regard.
+    pub fn with_screen_offset(mut self, offset_x_deg: f32, offset_y_deg: f32) -> Self {
+        let ox = if offset_x_deg.is_finite() {
+            offset_x_deg.clamp(-30.0, 30.0)
+        } else {
+            0.0
+        };
+        let oy = if offset_y_deg.is_finite() {
+            offset_y_deg.clamp(-30.0, 30.0)
+        } else {
+            0.0
+        };
+        if ox.abs() > 1e-4 || oy.abs() > 1e-4 {
+            let offset_rot =
+                Quat::from_euler(EulerRot::YXZ, -ox.to_radians(), oy.to_radians(), 0.0);
+            self.orientation =
+                safe_normalize_quat(self.orientation * offset_rot, self.orientation);
+        }
+        self
+    }
 
     /// Pose du centre de la sphère / du cylindre dans l'espace cible.
     pub fn center_pose(self) -> xr::Posef {
@@ -1638,5 +1705,42 @@ mod tests {
         assert!(p1.position.x > 0.01 && p1.position.x < 0.95);
         let fwd1 = p1.orientation * Vec3::NEG_Z;
         assert!(fwd1.x < -0.01 && fwd1.z < -0.01);
+    }
+
+    #[test]
+    fn test_screen_offset_directions_up_down_left_right() {
+        let base = LayerFramePose::VIEW_IDENTITY;
+        let up = base.with_screen_offset(0.0, 10.0).quad_pose(2.0);
+        assert!(up.position.y > 0.3 && up.position.x.abs() < 1e-4 && up.position.z < -1.9);
+
+        let down = base.with_screen_offset(0.0, -10.0).quad_pose(2.0);
+        assert!(down.position.y < -0.3 && down.position.x.abs() < 1e-4);
+
+        let right = base.with_screen_offset(10.0, 0.0).quad_pose(2.0);
+        assert!(right.position.x > 0.3 && right.position.y.abs() < 1e-4);
+
+        let left = base.with_screen_offset(-10.0, 0.0).quad_pose(2.0);
+        assert!(left.position.x < -0.3 && left.position.y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_osd_quad_stays_strictly_inside_dome_and_cylinder() {
+        for proj in [ProjectionMode::Dome140, ProjectionMode::Cylinder140] {
+            for &dist in &[0.8_f32, 1.2, 1.6, 2.4, 4.0] {
+                for &aspect in &[4.0 / 3.0, 16.0 / 9.0] {
+                    let (hud_dist, hud_w, hud_h) = compute_osd_quad_geometry(dist, aspect, proj);
+                    let corner_radius = (hud_dist * hud_dist
+                        + (hud_w * 0.5).powi(2)
+                        + (hud_h * 0.5).powi(2))
+                    .sqrt();
+                    assert!(
+                        corner_radius < dist * 0.92,
+                        "OSD corner radius ({corner_radius:.3}m) must stay strictly inside {proj:?} radius ({dist:.3}m)"
+                    );
+                }
+            }
+        }
+        let (flat_d, _, _) = compute_osd_quad_geometry(1.6, 16.0 / 9.0, ProjectionMode::FlatQuad);
+        assert!(flat_d < 1.6);
     }
 }

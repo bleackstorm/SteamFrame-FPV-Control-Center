@@ -1,4 +1,4 @@
-# SteamFrame FPV (`steamframe-fpv` v0.4.3)
+# SteamFrame FPV (`steamframe-fpv` v0.4.4)
 
 Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rust**, conçue pour le casque **Steam Frame** avec :
 

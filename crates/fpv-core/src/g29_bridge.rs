@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 /// Interface générique pilotée par les événements boutons du volant G29 (`$G29_EVT`).
 /// Implémentée par `EngineControlHandle` sur Steam Frame et par le pont FFI sur Android.
 pub trait FpvControlTarget: Send + Sync + 'static {
+    fn active_control_source(&self) -> ControlSource {
+        ControlSource::G29
+    }
     fn is_vr_menu_open(&self) -> bool {
         false
     }
@@ -592,6 +595,9 @@ impl G29BridgeReceiver {
         log::info!("[G29 Bridge] Bouton volant reçu : {:?}", btn);
 
         let menu_open = control.map(|c| c.is_vr_menu_open()).unwrap_or(false);
+        let g29_is_active = control
+            .map(|c| c.active_control_source() == ControlSource::G29)
+            .unwrap_or(true);
         let toast = match btn {
             G29ButtonEvent::Options | G29ButtonEvent::L3 => {
                 if let Some(ctrl) = control {
@@ -639,6 +645,8 @@ impl G29BridgeReceiver {
                 }
                 None
             }
+            // Hors menu VR, les raccourcis cockpit du G29 ne s'exécutent que si le G29 est la source active
+            _ if !g29_is_active => None,
             G29ButtonEvent::Cross | G29ButtonEvent::Ps | G29ButtonEvent::R3 => {
                 if let Some(ctrl) = control {
                     ctrl.request_recenter();

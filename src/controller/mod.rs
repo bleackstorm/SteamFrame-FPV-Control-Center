@@ -564,7 +564,8 @@ impl SteamControllerWorker {
                     }
                 } else {
                     // Mode veille (G29 actif) : mise à jour lecture seule pour le moniteur des Réglages
-                    // sans armer, sans déclencher les actions cockpit et sans envoyer de trame $RC.
+                    // sans armer, sans passer de rapport et sans envoyer de trame $RC.
+                    // La navigation du Menu Rapide VR reste active en parallèle du G29.
                     let (throt_pct, _) = throttle_to_crsf(
                         throttle_norm,
                         cfg.trigger_deadzone,
@@ -572,22 +573,34 @@ impl SteamControllerWorker {
                         0,
                         current_gears,
                     );
-                    let mut st = state.lock();
-                    if let Some(&last_key) = pressed_keys.last() {
-                        st.last_button = key_code_label(last_key);
-                        st.last_button_at = Some(Instant::now());
-                    } else if clutch_pressed && st.clutch_pct == 0 {
-                        st.last_button = key_code_label(BTN_GRIPL2);
-                        st.last_button_at = Some(Instant::now());
+                    let mut deferred_menu_actions: Vec<DeferredControlAction> = Vec::new();
+                    {
+                        let mut st = state.lock();
+                        for &key in &pressed_keys {
+                            st.last_button = key_code_label(key);
+                            st.last_button_at = Some(Instant::now());
+                            if let Some(act) = Self::handle_standby_menu_key(key, menu_open) {
+                                deferred_menu_actions.push(act);
+                            }
+                        }
+                        if pressed_keys.is_empty() && clutch_pressed && st.clutch_pct == 0 {
+                            st.last_button = key_code_label(BTN_GRIPL2);
+                            st.last_button_at = Some(Instant::now());
+                        }
+                        st.steering_norm = steer_norm;
+                        st.throttle_pct = throt_pct;
+                        st.brake_pct = brake_pct;
+                        st.clutch_pct = clutch_pct;
+                        st.steer_crsf = steer_crsf;
+                        st.throttle_crsf = CRSF_CHANNEL_MID;
+                        st.brake_crsf = brake_crsf;
+                        st.clutch_crsf = clutch_crsf;
                     }
-                    st.steering_norm = steer_norm;
-                    st.throttle_pct = throt_pct;
-                    st.brake_pct = brake_pct;
-                    st.clutch_pct = clutch_pct;
-                    st.steer_crsf = steer_crsf;
-                    st.throttle_crsf = CRSF_CHANNEL_MID;
-                    st.brake_crsf = brake_crsf;
-                    st.clutch_crsf = clutch_crsf;
+                    for act in deferred_menu_actions {
+                        if let Some(toast) = Self::execute_control_action(act, &control) {
+                            state.lock().set_toast(toast);
+                        }
+                    }
                 }
             }
 
@@ -780,6 +793,22 @@ impl SteamControllerWorker {
             _ => {}
         }
         (false, None)
+    }
+
+    /// En mode veille (G29 sélectionné pour la conduite), le Steam Controller reste utilisable
+    /// pour ouvrir et naviguer dans le Menu Rapide VR sans jamais armer, changer de rapport
+    /// ni déclencher les raccourcis cockpit hors menu.
+    fn handle_standby_menu_key(key: u16, menu_open: bool) -> Option<DeferredControlAction> {
+        match key {
+            BTN_START => Some(DeferredControlAction::ToggleVrMenu),
+            BTN_SOUTH if menu_open => Some(DeferredControlAction::VrMenuActivate),
+            BTN_EAST if menu_open => Some(DeferredControlAction::VrMenuClose),
+            BTN_DPAD_UP if menu_open => Some(DeferredControlAction::VrMenuMove(-1)),
+            BTN_DPAD_DOWN if menu_open => Some(DeferredControlAction::VrMenuMove(1)),
+            BTN_DPAD_LEFT if menu_open => Some(DeferredControlAction::VrMenuAdjust(-1)),
+            BTN_DPAD_RIGHT if menu_open => Some(DeferredControlAction::VrMenuAdjust(1)),
+            _ => None,
+        }
     }
 
     fn execute_control_action(
@@ -1254,5 +1283,52 @@ mod tests {
             &mut haptics,
         );
         assert!(!st.armed);
+    }
+
+    #[test]
+    fn test_standby_mode_allows_vr_menu_navigation_only() {
+        // Menu fermé : seul BTN_START ouvre le menu ; armement/boîte/raccourcis ignorés
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_START, false),
+            Some(DeferredControlAction::ToggleVrMenu)
+        ));
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_SELECT, false).is_none());
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_TR, false).is_none());
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_TL, false).is_none());
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_SOUTH, false).is_none());
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_EAST, false).is_none());
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_DPAD_UP, false).is_none());
+
+        // Menu ouvert : navigation complète autorisée, armement/boîte toujours ignorés
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_START, true),
+            Some(DeferredControlAction::ToggleVrMenu)
+        ));
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_SOUTH, true),
+            Some(DeferredControlAction::VrMenuActivate)
+        ));
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_EAST, true),
+            Some(DeferredControlAction::VrMenuClose)
+        ));
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_DPAD_UP, true),
+            Some(DeferredControlAction::VrMenuMove(-1))
+        ));
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_DPAD_DOWN, true),
+            Some(DeferredControlAction::VrMenuMove(1))
+        ));
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_DPAD_LEFT, true),
+            Some(DeferredControlAction::VrMenuAdjust(-1))
+        ));
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_DPAD_RIGHT, true),
+            Some(DeferredControlAction::VrMenuAdjust(1))
+        ));
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_SELECT, true).is_none());
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_TR, true).is_none());
     }
 }

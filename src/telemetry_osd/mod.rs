@@ -86,6 +86,8 @@ mod tests {
             vr_lock_label: "WORLD",
             vr_hud_smoothing_pct: 35,
             screen_distance_m: 1.6,
+            screen_offset_x_deg: 0.0,
+            screen_offset_y_deg: 4.0,
             lens_k1: -0.14,
             camera_fov_deg: 140.0,
             dvr_recording: false,

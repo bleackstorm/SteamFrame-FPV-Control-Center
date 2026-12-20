@@ -1,6 +1,9 @@
 pub use fpv_core::g29_bridge::*;
 
 impl FpvControlTarget for crate::engine::EngineControlHandle {
+    fn active_control_source(&self) -> crate::controller::ControlSource {
+        self.active_control_source()
+    }
     fn is_vr_menu_open(&self) -> bool {
         self.is_vr_menu_open()
     }
@@ -95,6 +98,36 @@ mod tests {
         assert!(ctrl.vr_menu_render_data().unwrap().quit_confirm_pending);
         G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
         assert!(ctrl.is_exit_requested());
+        assert!(!ctrl.is_vr_menu_open());
+    }
+
+    #[test]
+    fn test_vr_menu_g29_navigation_while_steam_controller_is_active() {
+        let engine = crate::engine::FpvEngineController::new(true, true);
+        let ctrl = engine.control_handle();
+        ctrl.set_control_source(crate::controller::ControlSource::SteamController)
+            .unwrap();
+        let state = Arc::new(Mutex::new(G29State::default()));
+
+        // Hors menu, un raccourci cockpit G29 (ex. TRIANGLE = OSD) est ignoré quand le Steam Controller est actif
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=TRIANGLE", &state, Some(&ctrl), None);
+        assert_eq!(state.lock().active_toast(), None);
+
+        // En revanche, le G29 peut ouvrir et naviguer dans le Menu VR en parallèle
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=OPTIONS", &state, Some(&ctrl), None);
+        assert!(ctrl.is_vr_menu_open());
+
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
+        assert_eq!(ctrl.vr_menu_render_data().unwrap().selected_idx, 1);
+
+        // Bascule vers G29 depuis le Menu VR (index 1 : SOURCE CONTROLE)
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
+        assert_eq!(
+            ctrl.active_control_source(),
+            crate::controller::ControlSource::G29
+        );
+
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=CIRCLE", &state, Some(&ctrl), None);
         assert!(!ctrl.is_vr_menu_open());
     }
 }

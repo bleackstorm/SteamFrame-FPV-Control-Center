@@ -31,6 +31,8 @@ pub struct LiveOpticalParams {
     pub lens_k2: f32,
     pub screen_distance_m: f32,
     pub screen_width_m: f32,
+    pub screen_offset_x_deg: f32,
+    pub screen_offset_y_deg: f32,
     pub projection_mode: ProjectionMode,
     pub vr_lock_mode: VrLockMode,
     pub vr_hud_smoothing: f32,

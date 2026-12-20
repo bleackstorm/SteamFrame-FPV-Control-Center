@@ -455,8 +455,43 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
   {
     compteurRapportsOK++;
 
+    uint8_t b5 = report[5];
+    uint8_t boutonsEpaule = report[6];
+    uint8_t b7 = (len > 7) ? report[7] : 0;
+
+    // Détection des boutons libres du G29 pour piloter le Menu VR / casque SteamFrame FPV.
+    // Exécutée quelle que soit la source de conduite active (G29 ou Steam Controller) afin de
+    // permettre la navigation simultanée dans le menu VR avec les deux périphériques connectés.
+    {
+      uint16_t btnsActuels = 0;
+      if (b5 & BOUTON_CROIX_MASK)              btnsActuels |= EVT_BTN_CROSS;
+      if (b5 & BOUTON_ROND_MASK)               btnsActuels |= EVT_BTN_CIRCLE;
+      if (b5 & BOUTON_CARRE_MASK)              btnsActuels |= EVT_BTN_SQUARE;
+      if (b5 & BOUTON_TRIANGLE_MASK)           btnsActuels |= EVT_BTN_TRIANGLE;
+      if (boutonsEpaule & BOUTON_SHARE_MASK)   btnsActuels |= EVT_BTN_SHARE;
+      if (boutonsEpaule & BOUTON_OPTIONS_MASK) btnsActuels |= EVT_BTN_OPTIONS;
+      if (b7 & BOUTON_PS_MASK_B7)              btnsActuels |= EVT_BTN_PS;
+      if (boutonsEpaule & BOUTON_L3_MASK)      btnsActuels |= EVT_BTN_L3;
+      if (boutonsEpaule & BOUTON_R3_MASK)      btnsActuels |= EVT_BTN_R3;
+
+      uint8_t dpadActuel = (b5 & DPAD_MASK_B5);
+      if (etatDpadPrec != 0xFF && dpadActuel != etatDpadPrec) {
+        if (dpadActuel == 0)      btnsActuels |= EVT_BTN_DPAD_UP;
+        else if (dpadActuel == 4) btnsActuels |= EVT_BTN_DPAD_DOWN;
+        else if (dpadActuel == 6) btnsActuels |= EVT_BTN_DPAD_LEFT;
+        else if (dpadActuel == 2) btnsActuels |= EVT_BTN_DPAD_RIGHT;
+      }
+      etatDpadPrec = dpadActuel;
+
+      uint16_t frontsMontants = btnsActuels & ~etatBoutonsCockpitPrec;
+      if (frontsMontants != 0) {
+        __atomic_fetch_or(&evtBoutonsMasque, frontsMontants, __ATOMIC_ACQ_REL);
+      }
+      etatBoutonsCockpitPrec = btnsActuels & 0x01FF; // Mémorise uniquement les boutons (pas le D-Pad)
+    }
+
     // Si la source active est la manette externe (Steam Controller), on maintient la liaison USB
-    // mais on ignore les axes/boutons G29 pour éviter toute interférence.
+    // et la navigation menu ($G29_EVT), mais on ignore les axes/pédales/armement/boîte G29.
     if (sourceActive != SRC_G29) {
       dernierRapportUSB_ms = millis();
       tuh_hid_receive_report(dev_addr, instance);
@@ -473,7 +508,6 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     dernierFreinPct = (freinRaw > DEADZONE_PEDALE) ? (((float)(freinRaw - DEADZONE_PEDALE) / (float)(65535 - DEADZONE_PEDALE)) * 100.0f) : 0.0f;
     dernierEmbrayagePct = (embrayageRaw > DEADZONE_PEDALE) ? (((float)(embrayageRaw - DEADZONE_PEDALE) / (float)(65535 - DEADZONE_PEDALE)) * 100.0f) : 0.0f;
 
-    uint8_t boutonsEpaule = report[6];
     bool pPlusActuel  = (boutonsEpaule & PALETTE_PLUS_MASK);
     bool pMoinsActuel = (boutonsEpaule & PALETTE_MOINS_MASK);
     bool armActuel    = (boutonsEpaule & BOUTON_ARM_MASK);
@@ -543,7 +577,6 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     // Sur G29 en mode PS4 (PID 0xC260), la molette et les boutons +/- sont situés dans report[54].
     // On conserve également report[7] comme solution de secours universelle.
     uint8_t b54 = (len > 54) ? report[54] : 0;
-    uint8_t b7  = (len > 7)  ? report[7]  : 0;
 
     bool dialPlusActuel  = (b54 & DIAL_CW_MASK_B54)  || (b7 & DIAL_CW_MASK_B7);
     bool dialMoinsActuel = (b54 & DIAL_CCW_MASK_B54) || (b7 & DIAL_CCW_MASK_B7);
@@ -604,34 +637,6 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     } else if (!btnMoinsActuel && btnMoinsDejaEnfonce) {
       btnMoinsDejaEnfonce = false;
     }
-
-    // Détection des boutons libres du G29 pour piloter le casque SteamFrame FPV
-    uint8_t b5 = report[5];
-    uint16_t btnsActuels = 0;
-    if (b5 & BOUTON_CROIX_MASK)       btnsActuels |= EVT_BTN_CROSS;
-    if (b5 & BOUTON_ROND_MASK)        btnsActuels |= EVT_BTN_CIRCLE;
-    if (b5 & BOUTON_CARRE_MASK)       btnsActuels |= EVT_BTN_SQUARE;
-    if (b5 & BOUTON_TRIANGLE_MASK)    btnsActuels |= EVT_BTN_TRIANGLE;
-    if (boutonsEpaule & BOUTON_SHARE_MASK)   btnsActuels |= EVT_BTN_SHARE;
-    if (boutonsEpaule & BOUTON_OPTIONS_MASK) btnsActuels |= EVT_BTN_OPTIONS;
-    if (b7 & BOUTON_PS_MASK_B7)       btnsActuels |= EVT_BTN_PS;
-    if (boutonsEpaule & BOUTON_L3_MASK)      btnsActuels |= EVT_BTN_L3;
-    if (boutonsEpaule & BOUTON_R3_MASK)      btnsActuels |= EVT_BTN_R3;
-
-    uint8_t dpadActuel = (b5 & DPAD_MASK_B5);
-    if (etatDpadPrec != 0xFF && dpadActuel != etatDpadPrec) {
-      if (dpadActuel == 0)      btnsActuels |= EVT_BTN_DPAD_UP;
-      else if (dpadActuel == 4) btnsActuels |= EVT_BTN_DPAD_DOWN;
-      else if (dpadActuel == 6) btnsActuels |= EVT_BTN_DPAD_LEFT;
-      else if (dpadActuel == 2) btnsActuels |= EVT_BTN_DPAD_RIGHT;
-    }
-    etatDpadPrec = dpadActuel;
-
-    uint16_t frontsMontants = btnsActuels & ~etatBoutonsCockpitPrec;
-    if (frontsMontants != 0) {
-      __atomic_fetch_or(&evtBoutonsMasque, frontsMontants, __ATOMIC_ACQ_REL);
-    }
-    etatBoutonsCockpitPrec = btnsActuels & 0x01FF; // Mémorise uniquement les boutons (pas le D-Pad)
 
     // Sauvegarde en Flash protégée : nécessite un appui continu de 2 secondes sur Enter
     // véhicule à l'arrêt et désarmé, pour interdire tout gel Flash intempestif en manipulant la molette.

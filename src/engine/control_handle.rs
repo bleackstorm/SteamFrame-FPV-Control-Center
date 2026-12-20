@@ -69,6 +69,8 @@ impl EngineControlHandle {
                 cfg.lens_k2 = opt.lens_k2;
                 cfg.screen_distance_m = opt.screen_distance_m;
                 cfg.screen_width_m = opt.screen_width_m;
+                cfg.screen_offset_x_deg = opt.screen_offset_x_deg.clamp(-30.0, 30.0);
+                cfg.screen_offset_y_deg = opt.screen_offset_y_deg.clamp(-30.0, 30.0);
                 cfg.video_brightness = opt.brightness;
                 cfg.video_contrast = opt.contrast;
                 cfg.video_gamma = opt.gamma;
@@ -831,6 +833,50 @@ impl EngineControlHandle {
                 self.persist_live_config();
             }
             (VrMenuPage::Advanced, 3) => {
+                let next_y = {
+                    let mut opt = self.shared.optical_params.lock();
+                    opt.screen_offset_y_deg = if is_activate {
+                        0.0
+                    } else {
+                        (opt.screen_offset_y_deg + step as f32)
+                            .round()
+                            .clamp(-30.0, 30.0)
+                    };
+                    opt.screen_offset_y_deg
+                };
+                self.persist_live_config();
+                if is_activate {
+                    self.shared
+                        .vr_menu_state
+                        .lock()
+                        .set_feedback("POS Y : 0° (CENTRE)", false);
+                } else {
+                    log::debug!("[Menu VR] Décalage vertical écran VR : {:+.0}°", next_y);
+                }
+            }
+            (VrMenuPage::Advanced, 4) => {
+                let next_x = {
+                    let mut opt = self.shared.optical_params.lock();
+                    opt.screen_offset_x_deg = if is_activate {
+                        0.0
+                    } else {
+                        (opt.screen_offset_x_deg + step as f32)
+                            .round()
+                            .clamp(-30.0, 30.0)
+                    };
+                    opt.screen_offset_x_deg
+                };
+                self.persist_live_config();
+                if is_activate {
+                    self.shared
+                        .vr_menu_state
+                        .lock()
+                        .set_feedback("POS X : 0° (CENTRE)", false);
+                } else {
+                    log::debug!("[Menu VR] Décalage horizontal écran VR : {:+.0}°", next_x);
+                }
+            }
+            (VrMenuPage::Advanced, 5) => {
                 let next = !self.shared.head_tracking_enabled_flag.load(Ordering::Acquire);
                 self.set_head_tracking_enabled(next);
                 self.shared
@@ -838,7 +884,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback(if next { "SUIVI HT: ON" } else { "SUIVI HT: OFF" }, false);
             }
-            (VrMenuPage::Advanced, 4) => {
+            (VrMenuPage::Advanced, 6) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.lens_k1 = ((opt.lens_k1 + step as f32 * 0.02) * 100.0).round() / 100.0;
@@ -846,7 +892,7 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Advanced, 5) => {
+            (VrMenuPage::Advanced, 7) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.camera_fov_deg =
@@ -854,18 +900,18 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Advanced, 6) => {
+            (VrMenuPage::Advanced, 8) => {
                 let mut limits = *self.shared.gear_speed_limits.lock();
                 limits.forward_max[2] =
                     limits.forward_max[2].saturating_add_signed((step * 10) as i16);
                 self.set_gear_speed_limits(limits);
             }
-            (VrMenuPage::Advanced, 7) => {
+            (VrMenuPage::Advanced, 9) => {
                 let cur = self.shared.controller_vibration_pct.load(Ordering::Acquire) as i32;
                 let next = (cur + step * 10).clamp(0, 100) as u8;
                 self.set_controller_vibration_pct(next);
             }
-            (VrMenuPage::Advanced, 8) => {
+            (VrMenuPage::Advanced, 10) => {
                 if is_activate {
                     let next = !self.shared.audio_alerts.is_enabled();
                     if next && self.shared.audio_alerts.volume_pct() == 0 {
@@ -886,7 +932,7 @@ impl EngineControlHandle {
                     self.set_audio_volume_pct(next);
                 }
             }
-            (VrMenuPage::Advanced, 9) => {
+            (VrMenuPage::Advanced, 11) => {
                 if is_activate {
                     let (ch, ip_str) = {
                         let st = self.shared.vr_menu_state.lock();
@@ -995,6 +1041,8 @@ impl EngineControlHandle {
             vr_lock_label: opt.vr_lock_mode.label(),
             vr_hud_smoothing_pct: (opt.vr_hud_smoothing.clamp(0.0, 1.0) * 100.0).round() as u8,
             screen_distance_m: opt.screen_distance_m,
+            screen_offset_x_deg: opt.screen_offset_x_deg,
+            screen_offset_y_deg: opt.screen_offset_y_deg,
             lens_k1: opt.lens_k1,
             camera_fov_deg: opt.camera_fov_deg,
             dvr_recording: self.shared.dvr_recording_flag.load(Ordering::Relaxed),

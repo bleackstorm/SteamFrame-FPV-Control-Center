@@ -47,6 +47,8 @@ impl FpvEngineController {
             lens_k2: 0.03,
             screen_distance_m: 1.6,
             screen_width_m: 3.2,
+            screen_offset_x_deg: 0.0,
+            screen_offset_y_deg: 0.0,
             projection_mode: ProjectionMode::Dome140,
             vr_lock_mode: VrLockMode::Head,
             vr_hud_smoothing: 0.35,
@@ -229,6 +231,8 @@ impl FpvEngineController {
             lens_k2: cfg.lens_k2,
             screen_distance_m: cfg.screen_distance_m,
             screen_width_m: cfg.screen_width_m,
+            screen_offset_x_deg: cfg.screen_offset_x_deg.clamp(-30.0, 30.0),
+            screen_offset_y_deg: cfg.screen_offset_y_deg.clamp(-30.0, 30.0),
             projection_mode: ProjectionMode::from_str(&cfg.projection_mode),
             vr_lock_mode: VrLockMode::from_str(&cfg.vr_lock_mode),
             vr_hud_smoothing: cfg.vr_hud_smoothing.clamp(0.0, 1.0),
@@ -685,11 +689,31 @@ fn sync_controller_status(
 
     if active_src == ControlSource::SteamController {
         let hub_failsafe = !g29_snapshot.is_live() || g29_snapshot.failsafe;
-        let mut hud = ctrl_state.to_hud_g29_state(hub_failsafe);
-        hud.vrx = g29_snapshot.vrx;
-        hud
+        let mut h = ctrl_state.to_hud_g29_state(hub_failsafe);
+        h.vrx = g29_snapshot.vrx;
+        merge_fresher_toast(&mut h, &g29_snapshot.toast_text, g29_snapshot.toast_until);
+        h
     } else {
-        g29_snapshot.clone()
+        let mut h = g29_snapshot.clone();
+        merge_fresher_toast(&mut h, &ctrl_state.toast_text, ctrl_state.toast_until);
+        h
+    }
+}
+
+fn merge_fresher_toast(target: &mut G29State, other_text: &str, other_until: Option<Instant>) {
+    let now = Instant::now();
+    let Some(other_u) = other_until else {
+        return;
+    };
+    if other_u <= now || other_text.is_empty() {
+        return;
+    }
+    let target_is_fresher = target
+        .toast_until
+        .is_some_and(|u| u > now && !target.toast_text.is_empty() && u >= other_u);
+    if !target_is_fresher {
+        target.toast_text = other_text.to_string();
+        target.toast_until = Some(other_u);
     }
 }
 

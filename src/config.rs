@@ -156,6 +156,14 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 3.2)]
     pub screen_width_m: f32,
 
+    /// Décalage horizontal de l'écran VR en degrés (-30° gauche .. +30° droite)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    pub screen_offset_x_deg: f32,
+
+    /// Décalage vertical de l'écran VR en degrés (-30° bas .. +30° haut)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    pub screen_offset_y_deg: f32,
+
     /// Activer ou désactiver l'émetteur Head-Tracking vers le RadioMaster Nomad (ON/OFF)
     #[arg(long, default_value_t = false)]
     pub head_tracking_enabled: bool,
@@ -643,7 +651,9 @@ impl AppConfig {
              lens_k1 = {:.4}\n\
              lens_k2 = {:.4}\n\
              screen_distance_m = {:.3}\n\
-             screen_width_m = {:.3}\n\n\
+             screen_width_m = {:.3}\n\
+             screen_offset_x_deg = {:.2}\n\
+             screen_offset_y_deg = {:.2}\n\n\
              telemetry_enabled = {}\n\
              telemetry_udp_port = {}\n\
              head_tracking_enabled = {}\n\
@@ -708,6 +718,8 @@ impl AppConfig {
             self.lens_k2,
             self.screen_distance_m,
             self.screen_width_m,
+            self.screen_offset_x_deg,
+            self.screen_offset_y_deg,
             self.telemetry_enabled,
             self.telemetry_udp_port,
             self.head_tracking_enabled,
@@ -857,6 +869,8 @@ impl AppConfig {
         load_parse!(lens_k2);
         load_parse!(screen_distance_m);
         load_parse!(screen_width_m);
+        load_parse!(screen_offset_x_deg);
+        load_parse!(screen_offset_y_deg);
 
         load_parse!(telemetry_enabled);
         load_parse!(telemetry_udp_port);
@@ -913,6 +927,8 @@ impl AppConfig {
         self.camera_fov_deg = self.camera_fov_deg.clamp(60.0, 180.0);
         self.lens_k1 = self.lens_k1.clamp(-0.50, 0.25);
         self.screen_distance_m = self.screen_distance_m.clamp(0.5, 5.0);
+        self.screen_offset_x_deg = self.screen_offset_x_deg.clamp(-30.0, 30.0);
+        self.screen_offset_y_deg = self.screen_offset_y_deg.clamp(-30.0, 30.0);
         self.vr_hud_smoothing = self.vr_hud_smoothing.clamp(0.0, 1.0);
         self.controller_vibration = self.controller_vibration.min(100);
         self.audio_volume_pct = self.audio_volume_pct.min(100);
