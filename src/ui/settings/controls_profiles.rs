@@ -128,7 +128,7 @@ self.render_settings_card(
 
     pub(super) fn render_controller_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
 self.render_settings_card(
-                        "🎮 2b. Contrôleur de Conduite (Volant G29 / Steam Controller)",
+                        "🎮 2b. Contrôleur de Conduite (Volant G29 / Manette)",
                         COLOR_GREEN,
                         div()
                             .flex()
@@ -151,7 +151,7 @@ self.render_settings_card(
                                     ))
                                     .child(self.render_selectable_pill(
                                         "pill_ctrl_steam",
-                                        "🎮 Steam Controller (Boîte séq.)",
+                                        "🎮 Manette / Steam Controller (Boîte séq.)",
                                         self.active_control_source == ControlSource::SteamController,
                                         cx.listener(|this, _, _, cx| {
                                             this.switch_control_source(
@@ -176,7 +176,7 @@ self.render_settings_card(
                                 )
                             })
                             .child(self.render_setting_row(
-                                "État Steam Controller",
+                                "État Manette / Steam Controller",
                                 div()
                                     .text_xs()
                                     .text_color(if self.latest_controller.connected {
@@ -218,7 +218,7 @@ self.render_settings_card(
                                     }),
                             ))
                             .child(self.render_setting_row(
-                                "Sens Direction Steam Controller",
+                                "Sens Direction Manette",
                                 div()
                                     .flex()
                                     .flex_wrap()

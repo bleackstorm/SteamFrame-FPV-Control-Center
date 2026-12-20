@@ -1,10 +1,14 @@
 # SteamFrame FPV (`steamframe-fpv` v0.4.6)
 
-Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rust**, conçue pour le casque **Steam Frame** avec :
+> 🇫🇷 **Français** | 🇬🇧 **[English](README.en.md)**
+
+Application graphique et VR native **Linux / SteamOS (ARM64 & x86_64)** en **Rust**, conçue pour le casque **Steam Frame** (et tout casque **OpenXR** compatible Linux/SteamVR/Monado) avec :
 
 - **Récepteur Eachine Sphere Link VRX** : Carte **Radxa Zero 3W** (`OpenIPC` / `RubyFPV` avec adaptateur **RTL8812EU** 5.8 GHz, canal par défaut `161`, profils `720p60`, `1080p60`, `1080p90`, `720p120`), via **USB-C OTG RNDIS** (`usb0` sur `192.168.1.1`) ou **Mini-HDMI + carte capture USB-C UVC**.
 - **Station Tout-en-un 100 % Filaire (Zéro Wi-Fi) + Charge PD** : Un **Splitter USB-C (Data + Charge PD)** relie le casque Steam Frame à la Radxa Zero 3W (`usb0`) tout en rechargeant le casque en continu. La **Waveshare RP2350 ([firmware/g29_crsf](firmware/g29_crsf/README.md))** centralise le volant **Logitech G29 (`CH1..CH5`)**, le **Head-Tracking (`CH6..CH8` via `$HT`)**, l'émission CRSF 166,7 Hz vers le **RadioMaster Nomad** et la remontée télémétrique (`$G29`, `$G29_EVT`, `$CRSF`) vers l'OSD sur un seul port UDP **`14552`**.
 - **Module RadioMaster Nomad (ExpressLRS)** : Piloté directement en CRSF filaire via `g29_crsf` (mode recommandé **`g29`**, Wi-Fi Backpack coupé) ou en Wi-Fi UDP autonome (`MSPv2 0x0383`, `CRSF 0x16`, `MAVLink v1 RC Override`).
+
+> **Modulaire & utilisable sans matériel complet :** chaque brique est indépendante. Vous pouvez l'utiliser uniquement avec une clé **HDMI-UVC** (Walksnail, HDZero, DJI, analogique), n'importe quelle **manette Linux (`evdev`)** (Xbox, DualSense, 8BitDo, Steam Controller), n'importe quel **casque OpenXR**, ou simplement sur un PC Linux en mode **Bureau + `🧪 Mire` de test** sans véhicule ni VRX.
 
 ---
 
@@ -164,6 +168,8 @@ Le plan des prochaines évolutions dédiées à l'**expérience de pilotage VR &
 
 ---
 
-## Licence
+## Contribuer & Licence
+
+Les contributions (profils véhicules, support de nouveaux contrôleurs/VRX, portabilité, correctifs) sont les bienvenues ! Consultez [CONTRIBUTING.md](CONTRIBUTING.md) et [AGENTS.md](AGENTS.md) pour les conventions et la procédure de test.
 
 Ce projet est distribué sous licence **GNU General Public License v3.0 (GPL-3.0)** — voir le fichier [LICENSE](LICENSE) pour plus de détails.
