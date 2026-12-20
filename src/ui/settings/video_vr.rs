@@ -270,6 +270,23 @@ self.render_settings_card(
                                                 .clamp(-30.0, 30.0);
                                         },
                                         cx,
+                                    ))
+                                    .child(self.render_optical_stepper_row(
+                                        "opt_osd_scale",
+                                        "Taille OSD VR",
+                                        format!(
+                                            "{:.0}%",
+                                            self.cfg.vr_osd_scale.clamp(0.55, 1.0) * 100.0
+                                        ),
+                                        |cfg, step| {
+                                            cfg.vr_osd_scale = (((cfg.vr_osd_scale
+                                                + step * 0.05)
+                                                * 100.0)
+                                                .round()
+                                                / 100.0)
+                                                .clamp(0.55, 1.0);
+                                        },
+                                        cx,
                                     )),
                             )),
                     )

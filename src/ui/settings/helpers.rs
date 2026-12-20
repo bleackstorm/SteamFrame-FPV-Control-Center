@@ -157,6 +157,7 @@ impl SteamFrameGpuiApp {
             screen_width_m: self.cfg.screen_width_m,
             screen_offset_x_deg: self.cfg.screen_offset_x_deg.clamp(-30.0, 30.0),
             screen_offset_y_deg: self.cfg.screen_offset_y_deg.clamp(-30.0, 30.0),
+            vr_osd_scale: self.cfg.vr_osd_scale.clamp(0.55, 1.0),
             brightness: self.cfg.video_brightness,
             contrast: self.cfg.video_contrast,
             gamma: self.cfg.video_gamma,

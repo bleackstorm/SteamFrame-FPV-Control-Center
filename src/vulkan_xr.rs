@@ -148,6 +148,8 @@ pub struct VulkanXrContext {
     pub session: Option<xr::Session<xr::Vulkan>>,
     pub width: u32,
     pub height: u32,
+    pub osd_width: u32,
+    pub osd_height: u32,
 }
 
 /// Garde RAII empêchant toute fuite de ressources Vulkan/OpenXR si `VulkanXrContext::new` échoue en cours d'initialisation.
@@ -428,17 +430,29 @@ impl VulkanXrContext {
             .collect();
         init.swapchain = Some(swapchain);
 
-        // Seconde Swapchain dédiée à l'OSD et au Menu VR (CompositionLayerQuad transparent net en résolution native)
+        // Seconde Swapchain dédiée à l'OSD et au Menu VR (supersamplée >= 1080p pour des polices ultra-nettes)
+        let (osd_width, osd_height) = if height < 1080 {
+            let target_h = 1080u32;
+            let target_w = ((width as u64 * target_h as u64) / height.max(1) as u64) as u32;
+            ((target_w + 3) & !3, target_h)
+        } else {
+            (width, height)
+        };
+        let osd_sc_info = xr::SwapchainCreateInfo {
+            width: osd_width,
+            height: osd_height,
+            ..sc_info
+        };
         let (osd_swapchain, osd_swapchain_images) =
-            match init.session.as_ref().unwrap().create_swapchain(&sc_info) {
+            match init.session.as_ref().unwrap().create_swapchain(&osd_sc_info) {
                 Ok(osd_sc) => match osd_sc.enumerate_images() {
                     Ok(imgs) => {
                         let vk_imgs: Vec<vk::Image> =
                             imgs.into_iter().map(vk::Image::from_raw).collect();
                         log::info!(
                             "[VulkanXrContext] Couche OpenXR OSD/Menu dédiée initialisée ({}x{}).",
-                            width,
-                            height
+                            osd_width,
+                            osd_height
                         );
                         (Some(osd_sc), vk_imgs)
                     }
@@ -510,7 +524,8 @@ impl VulkanXrContext {
             init.video_slots.push(slot);
         }
 
-        // 2 slots OSD/Menu (TRANSFER_SRC)
+        // 2 slots OSD/Menu (TRANSFER_SRC, dimensionnés à osd_width × osd_height)
+        let osd_staging_size = (osd_width as usize) * (osd_height as usize) * 4;
         for _ in 0..2 {
             let slot = unsafe {
                 StagingSlot::create(
@@ -518,7 +533,7 @@ impl VulkanXrContext {
                     phys_device,
                     vk_device_ref,
                     command_pool,
-                    staging_size,
+                    osd_staging_size,
                     vk::BufferUsageFlags::TRANSFER_SRC,
                 )?
             };
@@ -594,6 +609,8 @@ impl VulkanXrContext {
             has_cleared_passthrough: false,
             width,
             height,
+            osd_width,
+            osd_height,
         })
     }
 
@@ -977,8 +994,8 @@ impl VulkanXrContext {
                 slot.command_buffer,
                 slot.buffer,
                 target_image,
-                self.width,
-                self.height,
+                self.osd_width,
+                self.osd_height,
             );
 
             self.vk_device.end_command_buffer(slot.command_buffer)?;

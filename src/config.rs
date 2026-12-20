@@ -164,6 +164,10 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     pub screen_offset_y_deg: f32,
 
+    /// Échelle angulaire de la couche OSD VR (0.55..=1.00 ; défaut 0.78 = dans le sweet spot des lentilles)
+    #[arg(long, default_value_t = 0.78)]
+    pub vr_osd_scale: f32,
+
     /// Activer ou désactiver l'émetteur Head-Tracking vers le RadioMaster Nomad (ON/OFF)
     #[arg(long, default_value_t = false)]
     pub head_tracking_enabled: bool,
@@ -653,7 +657,8 @@ impl AppConfig {
              screen_distance_m = {:.3}\n\
              screen_width_m = {:.3}\n\
              screen_offset_x_deg = {:.2}\n\
-             screen_offset_y_deg = {:.2}\n\n\
+             screen_offset_y_deg = {:.2}\n\
+             vr_osd_scale = {:.3}\n\n\
              telemetry_enabled = {}\n\
              telemetry_udp_port = {}\n\
              head_tracking_enabled = {}\n\
@@ -720,6 +725,7 @@ impl AppConfig {
             self.screen_width_m,
             self.screen_offset_x_deg,
             self.screen_offset_y_deg,
+            self.vr_osd_scale,
             self.telemetry_enabled,
             self.telemetry_udp_port,
             self.head_tracking_enabled,
@@ -871,6 +877,7 @@ impl AppConfig {
         load_parse!(screen_width_m);
         load_parse!(screen_offset_x_deg);
         load_parse!(screen_offset_y_deg);
+        load_parse!(vr_osd_scale);
 
         load_parse!(telemetry_enabled);
         load_parse!(telemetry_udp_port);
@@ -929,6 +936,7 @@ impl AppConfig {
         self.screen_distance_m = self.screen_distance_m.clamp(0.5, 5.0);
         self.screen_offset_x_deg = self.screen_offset_x_deg.clamp(-30.0, 30.0);
         self.screen_offset_y_deg = self.screen_offset_y_deg.clamp(-30.0, 30.0);
+        self.vr_osd_scale = self.vr_osd_scale.clamp(0.55, 1.0);
         self.vr_hud_smoothing = self.vr_hud_smoothing.clamp(0.0, 1.0);
         self.controller_vibration = self.controller_vibration.min(100);
         self.audio_volume_pct = self.audio_volume_pct.min(100);

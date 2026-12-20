@@ -280,7 +280,9 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
     let mut cpu_rgba_buf: Vec<u8> = vec![0u8; frame_bytes];
     let mut warped_rgba: Vec<u8> = vec![0u8; frame_bytes];
     let mut composited_rgba: Vec<u8> = vec![0u8; frame_bytes];
-    let mut osd_layer_rgba: Vec<u8> = vec![0u8; frame_bytes];
+    let osd_w = vk_xr.osd_width;
+    let osd_h = vk_xr.osd_height;
+    let mut osd_layer_rgba: Vec<u8> = vec![0u8; (osd_w * osd_h * 4) as usize];
     let mut last_preview_push: Option<Instant> = None;
     let mut last_osd_upload: Option<Instant> = None;
     let mut last_uploaded_opt: (f32, f32, f32, GpuImageEnhanceParams) = (
@@ -885,8 +887,8 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                     if telem_on {
                         OsdOverlay::render(
                             &mut osd_layer_rgba,
-                            ctx.cfg.video_width,
-                            ctx.cfg.video_height,
+                            osd_w,
+                            osd_h,
                             &telem_snapshot,
                             &hud_ctrl_snapshot,
                             current_pose.pan_deg,
@@ -903,15 +905,15 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                     if let Some(ref menu) = vr_menu_data {
                         OsdOverlay::render_vr_menu(
                             &mut osd_layer_rgba,
-                            ctx.cfg.video_width,
-                            ctx.cfg.video_height,
+                            osd_w,
+                            osd_h,
                             menu,
                         );
                     } else if show_standby_bar {
                         OsdOverlay::render_vr_standby_bar(
                             &mut osd_layer_rgba,
-                            ctx.cfg.video_width,
-                            ctx.cfg.video_height,
+                            osd_w,
+                            osd_h,
                             has_video_stream,
                             ctx.control.active_control_source(),
                             dvr_rec,
@@ -985,33 +987,66 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
             };
             let video_center_pose = layer_pose.center_pose();
 
-            // Préparer l'éventuelle couche 1 OSD/Menu transparente (strictement devant la vidéo,
-            // y compris dans les coins en mode Dôme 140° / Cylindre 140° pour éviter tout découpage 3D)
-            let osd_quad_opt = if osd_layer_active && vk_xr.has_uploaded_osd {
+            // Préparer l'éventuelle couche 1 OSD/Menu transparente (supersamplée >= 1080p,
+            // courbée en Cylindre face au regard si supporté, sinon Quad sécurisé, redimensionnée
+            // dans le sweet spot des lentilles via `vr_osd_scale`).
+            let osd_image_rect = xr::Rect2Di {
+                offset: xr::Offset2Di { x: 0, y: 0 },
+                extent: xr::Extent2Di {
+                    width: osd_w as i32,
+                    height: osd_h as i32,
+                },
+            };
+            let osd_aspect = osd_w as f32 / osd_h.max(1) as f32;
+            let osd_scale = cur_opt.vr_osd_scale.clamp(0.55, 1.0);
+            let osd_layer_holder = if osd_layer_active && vk_xr.has_uploaded_osd {
                 vk_xr.osd_swapchain.as_ref().map(|osd_sc| {
                     let osd_sub = xr::SwapchainSubImage::new()
                         .swapchain(osd_sc)
                         .image_array_index(0)
-                        .image_rect(image_rect);
-                    let (hud_dist, hud_w, hud_h) =
-                        compute_osd_quad_geometry(safe_distance_m, aspect, active_proj);
-                    xr::CompositionLayerQuad::new()
-                        .layer_flags(
-                            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                                | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                        .image_rect(osd_image_rect);
+                    let osd_flags = xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                        | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA;
+                    if enabled_extensions.khr_composition_layer_cylinder {
+                        let (hud_radius, hud_angle_rad) =
+                            compute_osd_cylinder_geometry(safe_distance_m, osd_scale);
+                        OsdXrLayer::Cylinder(
+                            xr::CompositionLayerCylinderKHR::new()
+                                .layer_flags(osd_flags)
+                                .space(layer_space)
+                                .eye_visibility(xr::EyeVisibility::BOTH)
+                                .sub_image(osd_sub)
+                                .pose(video_center_pose)
+                                .radius(hud_radius)
+                                .central_angle(hud_angle_rad)
+                                .aspect_ratio(osd_aspect),
                         )
-                        .space(layer_space)
-                        .eye_visibility(xr::EyeVisibility::BOTH)
-                        .sub_image(osd_sub)
-                        .pose(layer_pose.quad_pose(hud_dist))
-                        .size(xr::Extent2Df {
-                            width: hud_w,
-                            height: hud_h,
-                        })
+                    } else {
+                        let (hud_dist, hud_w, hud_h) = compute_osd_quad_geometry(
+                            safe_distance_m,
+                            osd_aspect,
+                            active_proj,
+                            osd_scale,
+                        );
+                        OsdXrLayer::Quad(
+                            xr::CompositionLayerQuad::new()
+                                .layer_flags(osd_flags)
+                                .space(layer_space)
+                                .eye_visibility(xr::EyeVisibility::BOTH)
+                                .sub_image(osd_sub)
+                                .pose(layer_pose.quad_pose(hud_dist))
+                                .size(xr::Extent2Df {
+                                    width: hud_w,
+                                    height: hud_h,
+                                }),
+                        )
+                    }
                 })
             } else {
                 None
             };
+            let osd_quad_opt: Option<&xr::CompositionLayerBase<'_, xr::Vulkan>> =
+                osd_layer_holder.as_ref().map(OsdXrLayer::as_base);
 
             let frame_stream = vk_xr
                 .frame_stream
@@ -1054,7 +1089,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                                 .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
                                 .space(&local_space)
                                 .views(&proj_views);
-                            if let Some(ref osd_q) = osd_quad_opt {
+                            if let Some(osd_q) = osd_quad_opt {
                                 frame_stream.end(
                                     xr_frame_state.predicted_display_time,
                                     *bm,
@@ -1067,7 +1102,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                                     &[&proj_layer],
                                 )?;
                             }
-                        } else if let Some(ref osd_q) = osd_quad_opt {
+                        } else if let Some(osd_q) = osd_quad_opt {
                             frame_stream.end(
                                 xr_frame_state.predicted_display_time,
                                 *bm,
@@ -1096,7 +1131,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                             &*(&raw_pt as *const xr::sys::CompositionLayerPassthroughFB
                                 as *const xr::CompositionLayerBase<'_, xr::Vulkan>)
                         };
-                        if let Some(ref osd_q) = osd_quad_opt {
+                        if let Some(osd_q) = osd_quad_opt {
                             frame_stream.end(
                                 xr_frame_state.predicted_display_time,
                                 xr::EnvironmentBlendMode::OPAQUE,
@@ -1162,7 +1197,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                             .central_horizontal_angle(horizontal_fov_rad)
                             .upper_vertical_angle(sbs_half_vert)
                             .lower_vertical_angle(-sbs_half_vert);
-                        if let Some(ref osd_q) = osd_quad_opt {
+                        if let Some(osd_q) = osd_quad_opt {
                             frame_stream.end(
                                 xr_frame_state.predicted_display_time,
                                 xr::EnvironmentBlendMode::OPAQUE,
@@ -1193,7 +1228,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                             .radius(safe_distance_m)
                             .central_angle(horizontal_fov_rad)
                             .aspect_ratio(sbs_aspect);
-                        if let Some(ref osd_q) = osd_quad_opt {
+                        if let Some(osd_q) = osd_quad_opt {
                             frame_stream.end(
                                 xr_frame_state.predicted_display_time,
                                 xr::EnvironmentBlendMode::OPAQUE,
@@ -1225,7 +1260,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                             .sub_image(sub_right)
                             .pose(pose)
                             .size(sz);
-                        if let Some(ref osd_q) = osd_quad_opt {
+                        if let Some(osd_q) = osd_quad_opt {
                             frame_stream.end(
                                 xr_frame_state.predicted_display_time,
                                 xr::EnvironmentBlendMode::OPAQUE,
@@ -1252,7 +1287,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                             .central_horizontal_angle(horizontal_fov_rad)
                             .upper_vertical_angle(half_vert_fov_rad)
                             .lower_vertical_angle(-half_vert_fov_rad);
-                        if let Some(ref osd_q) = osd_quad_opt {
+                        if let Some(osd_q) = osd_quad_opt {
                             frame_stream.end(
                                 xr_frame_state.predicted_display_time,
                                 xr::EnvironmentBlendMode::OPAQUE,
@@ -1275,7 +1310,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                             .radius(safe_distance_m)
                             .central_angle(horizontal_fov_rad)
                             .aspect_ratio(aspect);
-                        if let Some(ref osd_q) = osd_quad_opt {
+                        if let Some(osd_q) = osd_quad_opt {
                             frame_stream.end(
                                 xr_frame_state.predicted_display_time,
                                 xr::EnvironmentBlendMode::OPAQUE,
@@ -1299,7 +1334,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                                 width: safe_width_m,
                                 height: screen_height_m,
                             });
-                        if let Some(ref osd_q) = osd_quad_opt {
+                        if let Some(osd_q) = osd_quad_opt {
                             frame_stream.end(
                                 xr_frame_state.predicted_display_time,
                                 xr::EnvironmentBlendMode::OPAQUE,
@@ -1465,15 +1500,52 @@ pub(crate) fn yaw_only_quat(q: Quat) -> Quat {
     }
 }
 
-/// Calcule `(hud_dist, hud_w, hud_h)` de la couche OSD Quad afin que :
+enum OsdXrLayer<'a> {
+    Cylinder(xr::CompositionLayerCylinderKHR<'a, xr::Vulkan>),
+    Quad(xr::CompositionLayerQuad<'a, xr::Vulkan>),
+}
+
+impl<'a> OsdXrLayer<'a> {
+    fn as_base(&self) -> &xr::CompositionLayerBase<'a, xr::Vulkan> {
+        match self {
+            Self::Cylinder(c) => c,
+            Self::Quad(q) => q,
+        }
+    }
+}
+
+/// Calcule `(hud_radius_m, central_angle_rad)` pour une couche OSD courbée en Cylindre :
+/// - Les bords gauche/droite restent perpendiculaires au regard et à distance focale constante
+///   (supprime le flou oblique des bords sur un quad plat).
+/// - `osd_scale` (`0.55..=1.0`, défaut `0.78`) ajuste le champ angulaire (34°..62° ; ~48° par défaut
+///   dans le sweet spot optique des lentilles VR).
+/// - Le rayon `0.85 * safe_distance_m` garantit que l'OSD reste strictement devant la vidéo
+///   en Dôme 140°, Cylindre 140° et Écran Plat.
+pub(crate) fn compute_osd_cylinder_geometry(safe_distance_m: f32, osd_scale: f32) -> (f32, f32) {
+    let safe_r = if safe_distance_m.is_finite() {
+        safe_distance_m.clamp(0.4, 10.0)
+    } else {
+        1.6
+    };
+    let s = if osd_scale.is_finite() {
+        osd_scale.clamp(0.55, 1.0)
+    } else {
+        0.78
+    };
+    let hud_radius = (safe_r * 0.85).clamp(0.30, 3.0);
+    let central_angle_rad = (62.0_f32 * s).to_radians();
+    (hud_radius, central_angle_rad)
+}
+
+/// Calcule `(hud_dist, hud_w, hud_h)` de la couche OSD Quad (repli si Cylindre indisponible) afin que :
 /// - en `Dome140` / `Cylinder140`, les 4 coins du quad OSD restent **strictement à l'intérieur**
-///   du rayon `safe_distance_m` de la sphère / du cylindre (évite le découpage des écritures
-///   en bord d'écran par la surface courbe) tout en gardant un FOV confortable (~62°).
+///   du rayon `safe_distance_m` de la sphère / du cylindre tout en respectant `osd_scale`.
 /// - en `FlatQuad`, le quad OSD reste strictement devant le plan vidéo.
 pub(crate) fn compute_osd_quad_geometry(
     safe_distance_m: f32,
     aspect: f32,
     proj: ProjectionMode,
+    osd_scale: f32,
 ) -> (f32, f32, f32) {
     let safe_aspect = if aspect.is_finite() && aspect > 0.2 {
         aspect
@@ -1485,14 +1557,17 @@ pub(crate) fn compute_osd_quad_geometry(
     } else {
         1.6
     };
+    let s = if osd_scale.is_finite() {
+        osd_scale.clamp(0.55, 1.0)
+    } else {
+        0.78
+    };
     match proj {
         ProjectionMode::Dome140 | ProjectionMode::Cylinder140 => {
-            // Ratio largeur/distance = 1.20 -> HFOV ~62°, lisible d'un bout à l'autre sans tourner les yeux.
-            let hud_w_ratio = 1.20_f32;
+            let hud_w_ratio = 1.20_f32 * s;
             let half_w = hud_w_ratio * 0.5;
             let half_h = half_w / safe_aspect;
             let corner_factor = (1.0 + half_w * half_w + half_h * half_h).sqrt();
-            // Marge radiale de 10% aux coins extrêmes (garantit aucune intersection même avec l'IPD stéréo).
             let hud_dist = ((safe_r * 0.90) / corner_factor).clamp(0.25, 3.0);
             let hud_w = hud_dist * hud_w_ratio;
             let hud_h = hud_w / safe_aspect;
@@ -1500,7 +1575,7 @@ pub(crate) fn compute_osd_quad_geometry(
         }
         ProjectionMode::FlatQuad => {
             let hud_dist = (safe_r * 0.85).clamp(0.25, 3.0);
-            let hud_w = hud_dist * 1.30;
+            let hud_w = hud_dist * (1.30 * s);
             let hud_h = hud_w / safe_aspect;
             (hud_dist, hud_w, hud_h)
         }
@@ -1750,19 +1825,29 @@ mod tests {
         for proj in [ProjectionMode::Dome140, ProjectionMode::Cylinder140] {
             for &dist in &[0.8_f32, 1.2, 1.6, 2.4, 4.0] {
                 for &aspect in &[4.0 / 3.0, 16.0 / 9.0] {
-                    let (hud_dist, hud_w, hud_h) = compute_osd_quad_geometry(dist, aspect, proj);
-                    let corner_radius = (hud_dist * hud_dist
-                        + (hud_w * 0.5).powi(2)
-                        + (hud_h * 0.5).powi(2))
-                    .sqrt();
-                    assert!(
-                        corner_radius < dist * 0.92,
-                        "OSD corner radius ({corner_radius:.3}m) must stay strictly inside {proj:?} radius ({dist:.3}m)"
-                    );
+                    for &scale in &[0.55_f32, 0.78, 1.0] {
+                        let (hud_dist, hud_w, hud_h) =
+                            compute_osd_quad_geometry(dist, aspect, proj, scale);
+                        let corner_radius = (hud_dist * hud_dist
+                            + (hud_w * 0.5).powi(2)
+                            + (hud_h * 0.5).powi(2))
+                        .sqrt();
+                        assert!(
+                            corner_radius < dist * 0.92,
+                            "OSD corner radius ({corner_radius:.3}m) must stay strictly inside {proj:?} radius ({dist:.3}m)"
+                        );
+                    }
                 }
             }
         }
-        let (flat_d, _, _) = compute_osd_quad_geometry(1.6, 16.0 / 9.0, ProjectionMode::FlatQuad);
+        let (flat_d, _, _) =
+            compute_osd_quad_geometry(1.6, 16.0 / 9.0, ProjectionMode::FlatQuad, 0.78);
         assert!(flat_d < 1.6);
+
+        // Vérifier que le cylindre OSD reste strictement dans la sphère Dôme (y compris à 100%)
+        let (cyl_r, cyl_ang) = compute_osd_cylinder_geometry(1.6, 1.0);
+        let half_h = (cyl_r * cyl_ang) / (2.0 * (16.0 / 9.0));
+        let cyl_corner = (cyl_r * cyl_r + half_h * half_h).sqrt();
+        assert!(cyl_corner < 1.6 * 0.92);
     }
 }

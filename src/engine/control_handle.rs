@@ -71,6 +71,7 @@ impl EngineControlHandle {
                 cfg.screen_width_m = opt.screen_width_m;
                 cfg.screen_offset_x_deg = opt.screen_offset_x_deg.clamp(-30.0, 30.0);
                 cfg.screen_offset_y_deg = opt.screen_offset_y_deg.clamp(-30.0, 30.0);
+                cfg.vr_osd_scale = opt.vr_osd_scale.clamp(0.55, 1.0);
                 cfg.video_brightness = opt.brightness;
                 cfg.video_contrast = opt.contrast;
                 cfg.video_gamma = opt.gamma;
@@ -897,13 +898,37 @@ impl EngineControlHandle {
                 }
             }
             (VrMenuPage::Advanced, 5) => {
+                let next_scale = {
+                    let mut opt = self.shared.optical_params.lock();
+                    opt.vr_osd_scale = if is_activate {
+                        0.78
+                    } else {
+                        (((opt.vr_osd_scale + step as f32 * 0.05) * 100.0).round() / 100.0)
+                            .clamp(0.55, 1.0)
+                    };
+                    opt.vr_osd_scale
+                };
+                self.persist_live_config();
+                if is_activate {
+                    self.shared
+                        .vr_menu_state
+                        .lock()
+                        .set_feedback("TAILLE OSD : 78%", false);
+                } else {
+                    log::debug!(
+                        "[Menu VR] Taille OSD VR : {:.0}%",
+                        next_scale * 100.0
+                    );
+                }
+            }
+            (VrMenuPage::Advanced, 6) => {
                 let next = self.toggle_test_pattern();
                 self.shared
                     .vr_menu_state
                     .lock()
                     .set_feedback(if next { "MIRE TEST : ON" } else { "MIRE TEST : OFF" }, false);
             }
-            (VrMenuPage::Advanced, 6) => {
+            (VrMenuPage::Advanced, 7) => {
                 let next = !self.shared.head_tracking_enabled_flag.load(Ordering::Acquire);
                 self.set_head_tracking_enabled(next);
                 self.shared
@@ -911,7 +936,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback(if next { "SUIVI HT: ON" } else { "SUIVI HT: OFF" }, false);
             }
-            (VrMenuPage::Advanced, 7) => {
+            (VrMenuPage::Advanced, 8) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.lens_k1 = ((opt.lens_k1 + step as f32 * 0.02) * 100.0).round() / 100.0;
@@ -919,7 +944,7 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Advanced, 8) => {
+            (VrMenuPage::Advanced, 9) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.camera_fov_deg =
@@ -927,18 +952,18 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Advanced, 9) => {
+            (VrMenuPage::Advanced, 10) => {
                 let mut limits = *self.shared.gear_speed_limits.lock();
                 limits.forward_max[2] =
                     limits.forward_max[2].saturating_add_signed((step * 10) as i16);
                 self.set_gear_speed_limits(limits);
             }
-            (VrMenuPage::Advanced, 10) => {
+            (VrMenuPage::Advanced, 11) => {
                 let cur = self.shared.controller_vibration_pct.load(Ordering::Acquire) as i32;
                 let next = (cur + step * 10).clamp(0, 100) as u8;
                 self.set_controller_vibration_pct(next);
             }
-            (VrMenuPage::Advanced, 11) => {
+            (VrMenuPage::Advanced, 12) => {
                 if is_activate {
                     let next = !self.shared.audio_alerts.is_enabled();
                     if next && self.shared.audio_alerts.volume_pct() == 0 {
@@ -959,7 +984,7 @@ impl EngineControlHandle {
                     self.set_audio_volume_pct(next);
                 }
             }
-            (VrMenuPage::Advanced, 12) => {
+            (VrMenuPage::Advanced, 13) => {
                 if is_activate {
                     let (ch, ip_str) = {
                         let st = self.shared.vr_menu_state.lock();
@@ -1070,6 +1095,7 @@ impl EngineControlHandle {
             screen_distance_m: opt.screen_distance_m,
             screen_offset_x_deg: opt.screen_offset_x_deg,
             screen_offset_y_deg: opt.screen_offset_y_deg,
+            vr_osd_scale_pct: (opt.vr_osd_scale.clamp(0.55, 1.0) * 100.0).round() as u8,
             test_pattern_on: self.is_test_pattern_enabled(),
             lens_k1: opt.lens_k1,
             camera_fov_deg: opt.camera_fov_deg,
