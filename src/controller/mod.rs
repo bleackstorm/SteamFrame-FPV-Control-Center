@@ -206,6 +206,7 @@ impl SteamControllerWorker {
         let mut pressed_keys: Vec<u16> = Vec::with_capacity(16);
         let mut haptics = SteamHapticsSynthesizer::new();
         let mut last_haptics_tick: Option<Instant> = None;
+        let mut last_stick_menu_nav: Option<Instant> = None;
         let mut rumble_is_zero = true;
         let mut consecutive_send_errors: u32 = 0;
 
@@ -433,6 +434,26 @@ impl SteamControllerWorker {
             if let Some(ref gp) = gamepad {
                 let menu_open = control.is_vr_menu_open();
                 let steer_norm = gp.steer_norm();
+                let stick_y_norm = gp.stick_y_norm();
+                // Navigation au stick gauche lorsque le Menu VR est ouvert (en mode actif ET en mode veille G29)
+                if menu_open
+                    && last_stick_menu_nav
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(200))
+                {
+                    if stick_y_norm > 0.60 {
+                        pressed_keys.push(BTN_DPAD_UP);
+                        last_stick_menu_nav = Some(Instant::now());
+                    } else if stick_y_norm < -0.60 {
+                        pressed_keys.push(BTN_DPAD_DOWN);
+                        last_stick_menu_nav = Some(Instant::now());
+                    } else if steer_norm < -0.60 {
+                        pressed_keys.push(BTN_DPAD_LEFT);
+                        last_stick_menu_nav = Some(Instant::now());
+                    } else if steer_norm > 0.60 {
+                        pressed_keys.push(BTN_DPAD_RIGHT);
+                        last_stick_menu_nav = Some(Instant::now());
+                    }
+                }
                 // Sécurité : couper l'accélérateur lorsque le Menu Rapide VR est ouvert
                 let throttle_norm = if menu_open { 0.0 } else { gp.throttle_norm() };
                 let brake_norm = gp.brake_norm();
@@ -818,6 +839,11 @@ impl SteamControllerWorker {
         match action {
             DeferredControlAction::ToggleVrMenu => {
                 let open = control.toggle_vr_menu();
+                log::info!(
+                    "[Steam Controller] Menu VR {} (source active: {})",
+                    if open { "OUVERT" } else { "FERMÉ" },
+                    control.active_control_source().label()
+                );
                 Some(if open { "MENU VR ON" } else { "MENU VR OFF" }.to_string())
             }
             DeferredControlAction::VrMenuActivate => {

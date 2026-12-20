@@ -93,12 +93,34 @@ pub fn run_desktop_fallback_loop(ctx: &mut EngineWorkerRefs<'_>) {
             }
         }
 
+        let test_pattern_active = ctx.control.is_test_pattern_enabled();
         let mut has_new_raw_frame = false;
         let mut has_video_stream = false;
         let mut frame_fmt = PixelFormat::Rgba;
         let mut frame_received_at: Option<Instant> = None;
 
-        if let Some(rx) = ctx.video_rx_opt {
+        if test_pattern_active {
+            has_video_stream = true;
+            let test_due = raw_frame_buf.len() != frame_bytes
+                || last_standby_draw.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
+            if test_due {
+                last_standby_draw = Some(Instant::now());
+                standby_tick = standby_tick.wrapping_add(1);
+                if raw_frame_buf.len() != frame_bytes {
+                    raw_frame_buf.resize(frame_bytes, 255);
+                }
+                UsbVideoReceiver::render_test_pattern(
+                    ctx.cfg.video_width,
+                    ctx.cfg.video_height,
+                    standby_tick,
+                    &mut raw_frame_buf,
+                );
+                frame_fmt = PixelFormat::Rgba;
+                frame_received_at = Some(Instant::now());
+                fps_counter += 1;
+                has_new_raw_frame = true;
+            }
+        } else if let Some(rx) = ctx.video_rx_opt {
             let (live, taken) = rx.take_latest_frame(
                 &mut raw_frame_buf,
                 last_frame_id,

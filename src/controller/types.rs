@@ -9,8 +9,11 @@ pub(super) const EV_KEY: u16 = 0x01;
 pub(super) const EV_ABS: u16 = 0x03;
 
 pub(super) const ABS_X: u16 = 0x00;
+pub(super) const ABS_Y: u16 = 0x01;
 pub(super) const ABS_Z: u16 = 0x02;
 pub(super) const ABS_RZ: u16 = 0x05;
+pub(super) const ABS_HAT0X: u16 = 0x10; // 16 : D-Pad horizontal sur evdev / XInput / Steam Virtual Pad
+pub(super) const ABS_HAT0Y: u16 = 0x11; // 17 : D-Pad vertical sur evdev / XInput / Steam Virtual Pad
 pub(super) const ABS_HAT2X: u16 = 0x14; // 20 : Gâchette droite (R2) sur hid-steam (Steam Controller / Deck)
 pub(super) const ABS_HAT2Y: u16 = 0x15; // 21 : Gâchette gauche (L2) sur hid-steam (Steam Controller / Deck)
 

@@ -1056,6 +1056,20 @@ impl SteamFrameGpuiApp {
                     )
                     .child(
                         div()
+                            .id("btn_test_pattern_quick")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controls.toggle_test_pattern();
+                                cx.notify();
+                            }))
+                            .child(self.render_toggle_pill(
+                                "🧪 Mire",
+                                self.controls.is_test_pattern_enabled(),
+                                rgb(COLOR_GREEN),
+                            )),
+                    )
+                    .child(
+                        div()
                             .id("btn_tare_quick")
                             .px_2p5()
                             .py_1()

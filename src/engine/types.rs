@@ -161,6 +161,7 @@ pub struct EngineSharedState {
     pub preview_active_flag: Arc<AtomicBool>,
     pub vr_passthrough_enabled: Arc<AtomicBool>,
     pub vr_passthrough_supported: Arc<AtomicBool>,
+    pub test_pattern_enabled: Arc<AtomicBool>,
     pub exit_requested_flag: Arc<AtomicBool>,
     pub relaunch_requested_flag: Arc<AtomicBool>,
     pub update_manager: UpdateManager,

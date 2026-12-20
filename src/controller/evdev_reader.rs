@@ -190,9 +190,12 @@ pub(super) struct OpenEvdevGamepad {
     throttle_code: u16,
     brake_code: u16,
     pub(super) steer_axis: AxisRange,
+    pub(super) stick_y_axis: AxisRange,
     pub(super) throttle_axis: AxisRange,
     pub(super) brake_axis: AxisRange,
     pub(super) clutch_pressed: bool,
+    hat0_x: i32,
+    hat0_y: i32,
 }
 
 impl OpenEvdevGamepad {
@@ -203,6 +206,12 @@ impl OpenEvdevGamepad {
             .open(&info.path)?;
 
         let steer_info = Self::query_abs(&file, ABS_X).unwrap_or(LinuxInputAbsInfo {
+            value: 0,
+            minimum: -32767,
+            maximum: 32767,
+            ..Default::default()
+        });
+        let stick_y_info = Self::query_abs(&file, ABS_Y).unwrap_or(LinuxInputAbsInfo {
             value: 0,
             minimum: -32767,
             maximum: 32767,
@@ -251,6 +260,11 @@ impl OpenEvdevGamepad {
                 steer_info.maximum,
                 steer_info.value,
             ),
+            stick_y_axis: AxisRange::centered(
+                stick_y_info.minimum,
+                stick_y_info.maximum,
+                stick_y_info.value,
+            ),
             throttle_axis: AxisRange::centered(
                 throttle_info.minimum,
                 throttle_info.maximum,
@@ -262,6 +276,8 @@ impl OpenEvdevGamepad {
                 initial_brake_val,
             ),
             clutch_pressed: false,
+            hat0_x: 0,
+            hat0_y: 0,
         })
     }
 
@@ -305,10 +321,26 @@ impl OpenEvdevGamepad {
                             EV_ABS => {
                                 if ev.code == ABS_X {
                                     self.steer_axis.current = ev.value;
+                                } else if ev.code == ABS_Y {
+                                    self.stick_y_axis.current = ev.value;
                                 } else if ev.code == self.throttle_code {
                                     self.throttle_axis.current = ev.value;
                                 } else if ev.code == self.brake_code {
                                     self.brake_axis.current = ev.value;
+                                } else if ev.code == ABS_HAT0X {
+                                    if ev.value < 0 && self.hat0_x >= 0 {
+                                        out_pressed_keys.push(BTN_DPAD_LEFT);
+                                    } else if ev.value > 0 && self.hat0_x <= 0 {
+                                        out_pressed_keys.push(BTN_DPAD_RIGHT);
+                                    }
+                                    self.hat0_x = ev.value;
+                                } else if ev.code == ABS_HAT0Y {
+                                    if ev.value < 0 && self.hat0_y >= 0 {
+                                        out_pressed_keys.push(BTN_DPAD_UP);
+                                    } else if ev.value > 0 && self.hat0_y <= 0 {
+                                        out_pressed_keys.push(BTN_DPAD_DOWN);
+                                    }
+                                    self.hat0_y = ev.value;
                                 }
                             }
                             EV_KEY => {

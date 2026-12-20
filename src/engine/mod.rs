@@ -86,6 +86,7 @@ impl FpvEngineController {
             preview_active_flag: Arc::new(AtomicBool::new(true)),
             vr_passthrough_enabled: Arc::new(AtomicBool::new(false)),
             vr_passthrough_supported: Arc::new(AtomicBool::new(false)),
+            test_pattern_enabled: Arc::new(AtomicBool::new(false)),
             exit_requested_flag: Arc::new(AtomicBool::new(false)),
             relaunch_requested_flag: Arc::new(AtomicBool::new(false)),
             update_manager: UpdateManager::new(),

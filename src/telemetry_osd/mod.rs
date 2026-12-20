@@ -88,6 +88,7 @@ mod tests {
             screen_distance_m: 1.6,
             screen_offset_x_deg: 0.0,
             screen_offset_y_deg: 4.0,
+            test_pattern_on: false,
             lens_k1: -0.14,
             camera_fov_deg: 140.0,
             dvr_recording: false,

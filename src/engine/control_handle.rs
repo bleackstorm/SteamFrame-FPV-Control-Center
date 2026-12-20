@@ -512,6 +512,26 @@ impl EngineControlHandle {
         self.shared.vr_menu_state.lock().open
     }
 
+    pub fn is_test_pattern_enabled(&self) -> bool {
+        self.shared.test_pattern_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_test_pattern_enabled(&self, enabled: bool) {
+        self.shared
+            .test_pattern_enabled
+            .store(enabled, Ordering::Release);
+        log::info!(
+            "[Affichage] Mire de test {}",
+            if enabled { "ACTIVÉE" } else { "DÉSACTIVÉE" }
+        );
+    }
+
+    pub fn toggle_test_pattern(&self) -> bool {
+        let next = !self.is_test_pattern_enabled();
+        self.set_test_pattern_enabled(next);
+        next
+    }
+
     pub fn toggle_vr_menu(&self) -> bool {
         let active_name = self
             .shared
@@ -877,6 +897,13 @@ impl EngineControlHandle {
                 }
             }
             (VrMenuPage::Advanced, 5) => {
+                let next = self.toggle_test_pattern();
+                self.shared
+                    .vr_menu_state
+                    .lock()
+                    .set_feedback(if next { "MIRE TEST : ON" } else { "MIRE TEST : OFF" }, false);
+            }
+            (VrMenuPage::Advanced, 6) => {
                 let next = !self.shared.head_tracking_enabled_flag.load(Ordering::Acquire);
                 self.set_head_tracking_enabled(next);
                 self.shared
@@ -884,7 +911,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback(if next { "SUIVI HT: ON" } else { "SUIVI HT: OFF" }, false);
             }
-            (VrMenuPage::Advanced, 6) => {
+            (VrMenuPage::Advanced, 7) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.lens_k1 = ((opt.lens_k1 + step as f32 * 0.02) * 100.0).round() / 100.0;
@@ -892,7 +919,7 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Advanced, 7) => {
+            (VrMenuPage::Advanced, 8) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.camera_fov_deg =
@@ -900,18 +927,18 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Advanced, 8) => {
+            (VrMenuPage::Advanced, 9) => {
                 let mut limits = *self.shared.gear_speed_limits.lock();
                 limits.forward_max[2] =
                     limits.forward_max[2].saturating_add_signed((step * 10) as i16);
                 self.set_gear_speed_limits(limits);
             }
-            (VrMenuPage::Advanced, 9) => {
+            (VrMenuPage::Advanced, 10) => {
                 let cur = self.shared.controller_vibration_pct.load(Ordering::Acquire) as i32;
                 let next = (cur + step * 10).clamp(0, 100) as u8;
                 self.set_controller_vibration_pct(next);
             }
-            (VrMenuPage::Advanced, 10) => {
+            (VrMenuPage::Advanced, 11) => {
                 if is_activate {
                     let next = !self.shared.audio_alerts.is_enabled();
                     if next && self.shared.audio_alerts.volume_pct() == 0 {
@@ -932,7 +959,7 @@ impl EngineControlHandle {
                     self.set_audio_volume_pct(next);
                 }
             }
-            (VrMenuPage::Advanced, 11) => {
+            (VrMenuPage::Advanced, 12) => {
                 if is_activate {
                     let (ch, ip_str) = {
                         let st = self.shared.vr_menu_state.lock();
@@ -1043,6 +1070,7 @@ impl EngineControlHandle {
             screen_distance_m: opt.screen_distance_m,
             screen_offset_x_deg: opt.screen_offset_x_deg,
             screen_offset_y_deg: opt.screen_offset_y_deg,
+            test_pattern_on: self.is_test_pattern_enabled(),
             lens_k1: opt.lens_k1,
             camera_fov_deg: opt.camera_fov_deg,
             dvr_recording: self.shared.dvr_recording_flag.load(Ordering::Relaxed),

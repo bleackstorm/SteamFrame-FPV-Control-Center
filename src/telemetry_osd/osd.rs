@@ -24,7 +24,7 @@ impl VrMenuPage {
 /// Nombre d'entrées dans le menu principal minimaliste VR (actions essentielles).
 pub const VR_MENU_MAIN_COUNT: usize = 11;
 /// Nombre d'entrées dans le sous-menu Avancé VR.
-pub const VR_MENU_ADV_COUNT: usize = 13;
+pub const VR_MENU_ADV_COUNT: usize = 14;
 
 /// Données d'affichage zéro-allocation (`Copy`) pour le Menu Minimaliste VR dans le casque.
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +45,7 @@ pub struct VrMenuRenderData {
     pub screen_distance_m: f32,
     pub screen_offset_x_deg: f32,
     pub screen_offset_y_deg: f32,
+    pub test_pattern_on: bool,
     pub lens_k1: f32,
     pub camera_fov_deg: f32,
     pub dvr_recording: bool,
@@ -834,6 +835,19 @@ impl OsdOverlay {
                     }
                 }
                 (VrMenuPage::Advanced, 5) => {
+                    let _ = write!(label_buf, "{}MIRE DE TEST", prefix);
+                    let _ = write!(
+                        val_buf,
+                        "{}",
+                        if menu.test_pattern_on { "< ON >" } else { "< OFF >" }
+                    );
+                    if menu.test_pattern_on {
+                        [90, 255, 130, 255]
+                    } else {
+                        [160, 175, 195, 255]
+                    }
+                }
+                (VrMenuPage::Advanced, 6) => {
                     let _ = write!(label_buf, "{}SUIVI TETE (HT)", prefix);
                     let _ = write!(
                         val_buf,
@@ -846,27 +860,27 @@ impl OsdOverlay {
                         [160, 175, 195, 255]
                     }
                 }
-                (VrMenuPage::Advanced, 6) => {
+                (VrMenuPage::Advanced, 7) => {
                     let _ = write!(label_buf, "{}CORRECTION K1", prefix);
                     let _ = write!(val_buf, "< {:+.2} >", menu.lens_k1);
                     [235, 240, 250, 255]
                 }
-                (VrMenuPage::Advanced, 7) => {
+                (VrMenuPage::Advanced, 8) => {
                     let _ = write!(label_buf, "{}FOV CAMERA", prefix);
                     let _ = write!(val_buf, "< {:.0}° >", menu.camera_fov_deg);
                     [235, 240, 250, 255]
                 }
-                (VrMenuPage::Advanced, 8) => {
+                (VrMenuPage::Advanced, 9) => {
                     let _ = write!(label_buf, "{}PLAFOND 3E VIT.", prefix);
                     let _ = write!(val_buf, "< {} >", menu.gear_3_max);
                     [255, 190, 60, 255]
                 }
-                (VrMenuPage::Advanced, 9) => {
+                (VrMenuPage::Advanced, 10) => {
                     let _ = write!(label_buf, "{}VIBRATIONS SC", prefix);
                     let _ = write!(val_buf, "< {}% >", menu.vibration_pct);
                     [100, 225, 255, 255]
                 }
-                (VrMenuPage::Advanced, 10) => {
+                (VrMenuPage::Advanced, 11) => {
                     let _ = write!(label_buf, "{}ALERTES AUDIO", prefix);
                     if menu.audio_alerts_on && menu.audio_volume_pct > 0 {
                         let _ = write!(val_buf, "< {}% >", menu.audio_volume_pct);
@@ -876,7 +890,7 @@ impl OsdOverlay {
                         [160, 175, 195, 255]
                     }
                 }
-                (VrMenuPage::Advanced, 11) => {
+                (VrMenuPage::Advanced, 12) => {
                     let _ = write!(label_buf, "{}CANAL RADXA 5.8G", prefix);
                     let _ = write!(val_buf, "< CH {} >", menu.wifi_channel);
                     [255, 190, 60, 255]

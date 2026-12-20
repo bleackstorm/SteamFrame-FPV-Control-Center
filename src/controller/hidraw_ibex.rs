@@ -38,6 +38,7 @@ const IBEX_BUTTON_MAP: &[(usize, u8, u16)] = &[
 
 pub(super) struct IbexParsedReport {
     pub(super) steer_raw: i32,    // -32767..=32767
+    pub(super) stick_y_raw: i32,  // -32767..=32767 (+ = haut)
     pub(super) throttle_raw: i32, // 0..=32767
     pub(super) brake_raw: i32,    // 0..=32767
     pub(super) clutch_pressed: bool,
@@ -53,11 +54,13 @@ pub(super) fn parse_ibex_hidraw_report(data: &[u8]) -> Option<IbexParsedReport> 
     let brake_raw = i16::from_le_bytes([data[6], data[7]]).max(0) as i32;
     let throttle_raw = i16::from_le_bytes([data[8], data[9]]).max(0) as i32;
     let steer_raw = (i16::from_le_bytes([data[10], data[11]]) as i32).max(-32767);
+    let stick_y_raw = (i16::from_le_bytes([data[12], data[13]]) as i32).max(-32767);
     let btn_bytes = [data[2], data[3], data[4], data[5]];
     let clutch_pressed = (data[4] & 0x04) != 0; // BTN_GRIPL2 (L5)
 
     Some(IbexParsedReport {
         steer_raw,
+        stick_y_raw,
         throttle_raw,
         brake_raw,
         clutch_pressed,
@@ -73,6 +76,7 @@ pub(super) struct OpenIbexHidraw {
     vendor: u16,
     product: u16,
     steer_axis: AxisRange,
+    stick_y_axis: AxisRange,
     throttle_axis: AxisRange,
     brake_axis: AxisRange,
     clutch_pressed: bool,
@@ -146,6 +150,7 @@ impl OpenIbexHidraw {
                             vendor,
                             product,
                             steer_axis: AxisRange::centered(-32767, 32767, parsed.steer_raw),
+                        stick_y_axis: AxisRange::centered(-32767, 32767, parsed.stick_y_raw),
                             throttle_axis: AxisRange::centered(0, 32767, parsed.throttle_raw),
                             brake_axis: AxisRange::centered(0, 32767, parsed.brake_raw),
                             clutch_pressed: parsed.clutch_pressed,
@@ -247,6 +252,7 @@ impl OpenIbexHidraw {
                     if let Some(parsed) = parse_ibex_hidraw_report(&buf[..n]) {
                         self.last_report_at = Instant::now();
                         self.steer_axis.current = parsed.steer_raw;
+                        self.stick_y_axis.current = parsed.stick_y_raw;
                         self.throttle_axis.current = parsed.throttle_raw;
                         self.brake_axis.current = parsed.brake_raw;
                         self.clutch_pressed = parsed.clutch_pressed;
@@ -362,6 +368,15 @@ impl OpenGamepad {
         match self {
             Self::IbexHidraw(h) => h.steer_axis.normalized_signed(),
             Self::Evdev(e) => e.steer_axis.normalized_signed(),
+        }
+    }
+
+    /// Axe vertical du stick gauche normalisé (`+1.0` = haut, `-1.0` = bas).
+    pub(super) fn stick_y_norm(&self) -> f32 {
+        match self {
+            Self::IbexHidraw(h) => h.stick_y_axis.normalized_signed(),
+            // Sur Linux evdev, ABS_Y est négatif vers le haut -> on inverse pour +1.0 = haut.
+            Self::Evdev(e) => -e.stick_y_axis.normalized_signed(),
         }
     }
 

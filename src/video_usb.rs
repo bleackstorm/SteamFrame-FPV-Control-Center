@@ -392,6 +392,151 @@ impl UsbVideoReceiver {
             }
         }
     }
+
+    /// Génère une mire de calibration VR/FPV complète (grille 16×9, cercles concentriques,
+    /// repères d'angles aux 4 coins, barres couleurs SMPTE, rampe de gris et curseur animé)
+    /// pour régler projection Dôme/Cylindre/Flat, distorsion k1/k2, position X/Y, image GPU et OSD
+    /// sans allumer le véhicule.
+    pub fn render_test_pattern(width: u32, height: u32, tick: u32, data: &mut [u8]) {
+        let expected_len = (width * height * 4) as usize;
+        if data.len() < expected_len || width < 16 || height < 16 {
+            return;
+        }
+        let w = width as i32;
+        let h = height as i32;
+        let cx = w / 2;
+        let cy = h / 2;
+        let cell_x = (w / 16).max(8);
+        let cell_y = (h / 9).max(8);
+        let border = (h / 180).clamp(2, 6);
+        let corner_len = (h / 9).max(24);
+        let r_inner = h / 6;
+        let r_outer = (h * 42) / 100;
+
+        // Bande barres couleurs SMPTE (haut-centre) & rampe de gris (bas-centre)
+        let bar_x0 = w / 5;
+        let bar_x1 = (w * 4) / 5;
+        let bar_w = (bar_x1 - bar_x0).max(8);
+        let smpte_y0 = (h * 20) / 100;
+        let smpte_y1 = (h * 30) / 100;
+        let gray_y0 = (h * 70) / 100;
+        let gray_y1 = (h * 78) / 100;
+
+        // Barre animée pour vérifier la fluidité 30–90 Hz
+        let scan_y0 = (h * 84) / 100;
+        let scan_y1 = (h * 86) / 100;
+        let phase = (tick % 120) as i32;
+        let norm_pos = if phase < 60 { phase } else { 120 - phase };
+        let scan_cx = bar_x0 + (bar_w * norm_pos) / 60;
+        let scan_half = (bar_w / 18).max(8);
+
+        const SMPTE: [[u8; 3]; 8] = [
+            [235, 235, 235], // Blanc
+            [235, 235, 16],  // Jaune
+            [16, 235, 235],  // Cyan
+            [16, 235, 16],   // Vert
+            [235, 16, 235],  // Magenta
+            [235, 16, 16],   // Rouge
+            [16, 16, 235],   // Bleu
+            [24, 24, 28],    // Noir
+        ];
+
+        for y in 0..h {
+            let dy = y - cy;
+            let on_horiz_grid = (y % cell_y) == 0;
+            let on_horiz_axis = dy.abs() <= 1;
+            let on_top_bot_border = y < border || y >= h - border;
+            let near_v_corner = y < corner_len || y >= h - corner_len;
+            let in_smpte = y >= smpte_y0 && y < smpte_y1;
+            let in_gray = y >= gray_y0 && y < gray_y1;
+            let in_scan = y >= scan_y0 && y < scan_y1;
+
+            for x in 0..w {
+                let idx = ((y as u32 * width + x as u32) * 4) as usize;
+                let dx = x - cx;
+                let on_left_right_border = x < border || x >= w - border;
+                let near_h_corner = x < corner_len || x >= w - corner_len;
+
+                // 1. Repères jaunes vifs aux 4 coins + cadre cyan extérieur
+                if (on_top_bot_border && near_h_corner) || (on_left_right_border && near_v_corner) {
+                    data[idx] = 255;
+                    data[idx + 1] = 220;
+                    data[idx + 2] = 40;
+                    data[idx + 3] = 255;
+                    continue;
+                }
+                if on_top_bot_border || on_left_right_border {
+                    data[idx] = 0;
+                    data[idx + 1] = 215;
+                    data[idx + 2] = 255;
+                    data[idx + 3] = 255;
+                    continue;
+                }
+
+                // 2. Barres couleurs SMPTE & rampe de gris
+                if x >= bar_x0 && x < bar_x1 {
+                    if in_smpte {
+                        let slot = (((x - bar_x0) * 8) / bar_w).clamp(0, 7) as usize;
+                        let c = SMPTE[slot];
+                        data[idx] = c[0];
+                        data[idx + 1] = c[1];
+                        data[idx + 2] = c[2];
+                        data[idx + 3] = 255;
+                        continue;
+                    }
+                    if in_gray {
+                        let slot = (((x - bar_x0) * 8) / bar_w).clamp(0, 7);
+                        let v = (16 + slot * 31).min(245) as u8;
+                        data[idx] = v;
+                        data[idx + 1] = v;
+                        data[idx + 2] = v;
+                        data[idx + 3] = 255;
+                        continue;
+                    }
+                    if in_scan {
+                        let active = (x - scan_cx).abs() <= scan_half;
+                        data[idx] = if active { 0 } else { 24 };
+                        data[idx + 1] = if active { 235 } else { 32 };
+                        data[idx + 2] = if active { 255 } else { 44 };
+                        data[idx + 3] = 255;
+                        continue;
+                    }
+                }
+
+                // 3. Cercles concentriques + axes centraux + grille 16×9
+                let dist_sq = dx * dx + dy * dy;
+                let on_inner_circle = (dist_sq - r_inner * r_inner).abs() < r_inner * 3;
+                let on_outer_circle = (dist_sq - r_outer * r_outer).abs() < r_outer * 3;
+                let on_vert_axis = dx.abs() <= 1;
+                let on_vert_grid = (x % cell_x) == 0;
+
+                if on_inner_circle || on_outer_circle {
+                    data[idx] = 0;
+                    data[idx + 1] = 225;
+                    data[idx + 2] = 255;
+                    data[idx + 3] = 255;
+                } else if on_horiz_axis || on_vert_axis {
+                    data[idx] = 220;
+                    data[idx + 1] = 235;
+                    data[idx + 2] = 250;
+                    data[idx + 3] = 255;
+                } else if on_horiz_grid || on_vert_grid {
+                    data[idx] = 52;
+                    data[idx + 1] = 72;
+                    data[idx + 2] = 96;
+                    data[idx + 3] = 255;
+                } else {
+                    // Fond damier très subtil pour percevoir la netteté et le contraste
+                    let checker = ((x / cell_x) + (y / cell_y)) & 1;
+                    let base = if checker == 0 { 16u8 } else { 22u8 };
+                    data[idx] = base;
+                    data[idx + 1] = base + 4;
+                    data[idx + 2] = base + 10;
+                    data[idx + 3] = 255;
+                }
+            }
+        }
+    }
 }
 
 impl Drop for UsbVideoReceiver {
@@ -1249,5 +1394,18 @@ mod tests {
         assert!((out[0] as i32 - out[1] as i32).abs() <= 2);
         assert!((out[1] as i32 - out[2] as i32).abs() <= 2);
         assert_eq!(out[3], 255);
+    }
+
+    #[test]
+    fn test_render_test_pattern_corners_and_center() {
+        let (w, h) = (320u32, 180u32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        UsbVideoReceiver::render_test_pattern(w, h, 15, &mut buf);
+        // Coin supérieur gauche : repère jaune vif (255, 220, 40, 255)
+        assert_eq!(&buf[0..4], &[255, 220, 40, 255]);
+        // Centre : axe blanc/gris clair opaque
+        let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        assert_eq!(buf[center_idx + 3], 255);
+        assert!(buf[center_idx] > 200);
     }
 }
