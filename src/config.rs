@@ -168,6 +168,10 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 0.78)]
     pub vr_osd_scale: f32,
 
+    /// Opacité du fond semi-transparent derrière les textes OSD (0 = transparent, 100 = opaque)
+    #[arg(long, default_value_t = 0)]
+    pub osd_bg_opacity_pct: u8,
+
     /// Activer ou désactiver l'émetteur Head-Tracking vers le RadioMaster Nomad (ON/OFF)
     #[arg(long, default_value_t = false)]
     pub head_tracking_enabled: bool,
@@ -649,7 +653,8 @@ impl AppConfig {
              screen_width_m = {:.3}\n\
              screen_offset_x_deg = {:.2}\n\
              screen_offset_y_deg = {:.2}\n\
-             vr_osd_scale = {:.3}\n\n\
+             vr_osd_scale = {:.3}\n\
+             osd_bg_opacity_pct = {}\n\n\
              telemetry_enabled = {}\n\
              telemetry_udp_port = {}\n\
              head_tracking_enabled = {}\n\
@@ -717,6 +722,7 @@ impl AppConfig {
             self.screen_offset_x_deg,
             self.screen_offset_y_deg,
             self.vr_osd_scale,
+            self.osd_bg_opacity_pct,
             self.telemetry_enabled,
             self.telemetry_udp_port,
             self.head_tracking_enabled,
@@ -869,6 +875,7 @@ impl AppConfig {
         load_parse!(screen_offset_x_deg);
         load_parse!(screen_offset_y_deg);
         load_parse!(vr_osd_scale);
+        load_parse!(osd_bg_opacity_pct);
 
         load_parse!(telemetry_enabled);
         load_parse!(telemetry_udp_port);
@@ -928,6 +935,7 @@ impl AppConfig {
         self.screen_offset_x_deg = self.screen_offset_x_deg.clamp(-30.0, 30.0);
         self.screen_offset_y_deg = self.screen_offset_y_deg.clamp(-30.0, 30.0);
         self.vr_osd_scale = self.vr_osd_scale.clamp(0.55, 1.0);
+        self.osd_bg_opacity_pct = self.osd_bg_opacity_pct.min(100);
         self.vr_hud_smoothing = self.vr_hud_smoothing.clamp(0.0, 1.0);
         self.controller_vibration = self.controller_vibration.min(100);
         self.audio_volume_pct = self.audio_volume_pct.min(100);

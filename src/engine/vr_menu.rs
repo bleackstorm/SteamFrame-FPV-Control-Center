@@ -177,13 +177,25 @@ impl VrMenuState {
         self.quit_confirm_until = None;
         self.rec_delete_confirm = None;
         match self.page {
-            VrMenuPage::Advanced => {
+            VrMenuPage::Display => {
                 self.page = VrMenuPage::Main;
-                self.selected_idx = 9;
+                self.selected_idx = 4;
+                self.feedback = None;
+                true
+            }
+            VrMenuPage::Driving => {
+                self.page = VrMenuPage::Main;
+                self.selected_idx = 5;
                 self.feedback = None;
                 true
             }
             VrMenuPage::Recordings => {
+                self.page = VrMenuPage::Main;
+                self.selected_idx = 6;
+                self.feedback = None;
+                true
+            }
+            VrMenuPage::System => {
                 self.page = VrMenuPage::Main;
                 self.selected_idx = 7;
                 self.feedback = None;
@@ -249,16 +261,32 @@ mod tests {
         st.move_selection(1);
         assert_eq!(st.selected_idx, 0);
 
-        // Sous-menu Avancé -> Retour revient sur Main(9) sans fermer
-        st.page = VrMenuPage::Advanced;
+        // Sous-menu Affichage -> Retour revient sur Main(4) sans fermer
+        st.page = VrMenuPage::Display;
         st.selected_idx = 2;
         assert!(st.back());
         assert!(st.open);
         assert_eq!(st.page, VrMenuPage::Main);
-        assert_eq!(st.selected_idx, 9);
+        assert_eq!(st.selected_idx, 4);
 
-        // Sous-menu Enregistrements -> Retour revient sur Main(7) sans fermer
+        // Sous-menu Pilotage -> Retour revient sur Main(5) sans fermer
+        st.page = VrMenuPage::Driving;
+        st.selected_idx = 3;
+        assert!(st.back());
+        assert!(st.open);
+        assert_eq!(st.page, VrMenuPage::Main);
+        assert_eq!(st.selected_idx, 5);
+
+        // Sous-menu Enregistrements -> Retour revient sur Main(6) sans fermer
         st.page = VrMenuPage::Recordings;
+        st.selected_idx = 1;
+        assert!(st.back());
+        assert!(st.open);
+        assert_eq!(st.page, VrMenuPage::Main);
+        assert_eq!(st.selected_idx, 6);
+
+        // Sous-menu Système -> Retour revient sur Main(7) sans fermer
+        st.page = VrMenuPage::System;
         st.selected_idx = 1;
         assert!(st.back());
         assert!(st.open);

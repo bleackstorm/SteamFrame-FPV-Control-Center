@@ -5,9 +5,11 @@ mod recordings;
 mod settings;
 mod telemetry;
 mod theme;
+mod video_player;
 mod widgets;
 
 use theme::*;
+use video_player::InAppVideoPlayer;
 use crate::config::AppConfig;
 use crate::controller::{ControlSource, SteamControllerState};
 use crate::dvr::{RecordingEntry, RecordingFilter, RecordingSortOrder};
@@ -46,6 +48,15 @@ pub enum ActiveTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCategory {
+    VehicleControls,
+    DisplayOsd,
+    NetworkRadio,
+    DvrSystem,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetEditField {
     Ip,
     Port,
@@ -63,6 +74,7 @@ pub struct SteamFrameGpuiApp {
     images_to_drop: Vec<Arc<RenderImage>>,
     last_frame_seq: u64,
     active_tab: ActiveTab,
+    settings_category: SettingsCategory,
     show_hud_overlay: bool,
     // Snapshots pour l'affichage réactif
     usb_status: SubsystemStatus,
@@ -140,6 +152,14 @@ pub struct SteamFrameGpuiApp {
     recording_delete_confirm: Option<PathBuf>,
     recordings_feedback: Option<(String, bool)>,
     recording_focus_handle: Option<FocusHandle>,
+    // Lecteur vidéo intégré dans l'onglet Enregistrements
+    in_app_player: Option<InAppVideoPlayer>,
+    player_render_image: Option<Arc<RenderImage>>,
+    player_images_to_drop: Vec<Arc<RenderImage>>,
+    player_last_frame_seq: u64,
+    player_pos_secs: f64,
+    player_dur_secs: f64,
+    player_show_subtitles: bool,
 }
 
 impl SteamFrameGpuiApp {
@@ -177,6 +197,7 @@ impl SteamFrameGpuiApp {
             images_to_drop: Vec::new(),
             last_frame_seq: 0,
             active_tab: ActiveTab::Cockpit,
+            settings_category: SettingsCategory::VehicleControls,
             show_hud_overlay: true,
             usb_status: SubsystemStatus::Starting,
             xr_status: SubsystemStatus::Starting,
@@ -250,6 +271,13 @@ impl SteamFrameGpuiApp {
             recording_delete_confirm: None,
             recordings_feedback: None,
             recording_focus_handle: None,
+            in_app_player: None,
+            player_render_image: None,
+            player_images_to_drop: Vec::new(),
+            player_last_frame_seq: 0,
+            player_pos_secs: 0.0,
+            player_dur_secs: 0.0,
+            player_show_subtitles: true,
         }
     }
 
@@ -459,6 +487,54 @@ impl SteamFrameGpuiApp {
                     let old_img = self.images_to_drop.remove(0);
                     let _ = window.drop_image(old_img);
                 }
+            }
+        }
+
+        // 2b. Synchronisation du lecteur vidéo intégré (onglet Enregistrements)
+        if self.active_tab != ActiveTab::Recordings {
+            if let Some(ref mut player) = self.in_app_player {
+                if !player.is_paused() {
+                    player.set_paused(true);
+                }
+            }
+            for old in self.player_images_to_drop.drain(..) {
+                let _ = window.drop_image(old);
+            }
+        } else if let Some(ref mut player) = self.in_app_player {
+            if player.poll_bus() {
+                changed = true;
+            }
+            if let Some((w, h, bgra_buf, seq)) =
+                player.take_frame_if_newer(self.player_last_frame_seq)
+            {
+                if let Some(img_buf) = RgbaImage::from_raw(w, h, bgra_buf) {
+                    let frame = Frame::new(img_buf);
+                    let new_img = Arc::new(RenderImage::new(smallvec![frame]));
+                    if let Some(old) = self.player_render_image.take() {
+                        self.player_images_to_drop.push(old);
+                    }
+                    self.player_render_image = Some(new_img);
+                    self.player_last_frame_seq = seq;
+                    changed = true;
+                }
+            }
+            let (pos, dur) = player.position_and_duration_secs();
+            if (pos - self.player_pos_secs).abs() >= 0.2 || (dur - self.player_dur_secs).abs() >= 0.2
+            {
+                self.player_pos_secs = pos;
+                self.player_dur_secs = dur;
+                changed = true;
+            }
+            while self.player_images_to_drop.len() > 2 {
+                let old_img = self.player_images_to_drop.remove(0);
+                let _ = window.drop_image(old_img);
+            }
+        } else {
+            if let Some(old) = self.player_render_image.take() {
+                let _ = window.drop_image(old);
+            }
+            for old in self.player_images_to_drop.drain(..) {
+                let _ = window.drop_image(old);
             }
         }
 
@@ -1181,16 +1257,16 @@ impl SteamFrameGpuiApp {
         div()
             .id(tab_id)
             .px_3()
-            .py_1()
+            .py_1p5()
             .rounded_md()
             .text_xs()
             .font_weight(if is_active {
                 gpui::FontWeight::BOLD
             } else {
-                gpui::FontWeight::NORMAL
+                gpui::FontWeight::MEDIUM
             })
             .bg(if is_active {
-                rgb(0x1a2638)
+                rgb(0x162b42)
             } else {
                 rgba(0x00000000)
             })
