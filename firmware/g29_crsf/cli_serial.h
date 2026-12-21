@@ -309,17 +309,9 @@ void traiterLigneSerie(char* commande, bool depuisUsb) {
 
       if (modifie) {
         if (estActuellementArme()) {
-          // Sécurité : jamais d'idleOtherCore / EEPROM.commit() en conduite armée (gel Flash 50-100 ms).
-          // On applique les plafonds en RAM et on diffère l'écriture Flash au désarmement.
-          configSysteme.gazAvantMin    = vFMin;
-          configSysteme.gazAvantMax[0] = vG1;
-          configSysteme.gazAvantMax[1] = vG2;
-          configSysteme.gazAvantMax[2] = vG3;
-          configSysteme.gazArriereMin  = vRMin;
-          configSysteme.gazArriereMax  = vRMax;
-          sauvegardeDifferee = true;
-          Serial.printf(">> [VITESSES] Maj RAM (Flash differee au desarmement) : AV_MIN=%u | 1=%u | 2=%u | 3=%u | AR_MIN=%u | AR_MAX=%u\n",
-                        vFMin, vG1, vG2, vG3, vRMin, vRMax);
+          // Sécurité : refuser la modification multi-champs de `configSysteme` pendant l'armement
+          // (évite à la fois le gel Flash et une lecture déchirée sur Core 1).
+          Serial.println(F(">> [VITESSES] REFUSE : desarmez d'abord le vehicule avant de modifier $GEARS !"));
         } else {
           rp2040.idleOtherCore();
           configSysteme.gazAvantMin    = vFMin;
