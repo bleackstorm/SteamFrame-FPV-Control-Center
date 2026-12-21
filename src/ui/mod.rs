@@ -1,6 +1,7 @@
 mod cockpit;
 mod controller_monitor;
 mod logs;
+mod recordings;
 mod settings;
 mod telemetry;
 mod theme;
@@ -9,6 +10,7 @@ mod widgets;
 use theme::*;
 use crate::config::AppConfig;
 use crate::controller::{ControlSource, SteamControllerState};
+use crate::dvr::{RecordingEntry, RecordingFilter, RecordingSortOrder};
 use crate::engine::{
     EngineControlHandle, FpvEngineController, RuntimeMonitor, SubsystemStatus,
 };
@@ -25,6 +27,7 @@ use gpui::{
 use image::{Frame, RgbaImage};
 use parking_lot::Mutex;
 use smallvec::smallvec;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -36,6 +39,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Cockpit,
+    Recordings,
     Settings,
     Telemetry,
     Logs,
@@ -127,6 +131,15 @@ pub struct SteamFrameGpuiApp {
     update_snapshot: UpdateSnapshot,
     last_update_revision: u64,
     update_notice_dismissed: bool,
+    // Gestionnaire d'enregistrements DVR
+    recordings_list: Vec<RecordingEntry>,
+    recordings_filter: RecordingFilter,
+    recordings_sort: RecordingSortOrder,
+    recording_rename_target: Option<PathBuf>,
+    recording_rename_buf: String,
+    recording_delete_confirm: Option<PathBuf>,
+    recordings_feedback: Option<(String, bool)>,
+    recording_focus_handle: Option<FocusHandle>,
 }
 
 impl SteamFrameGpuiApp {
@@ -229,6 +242,14 @@ impl SteamFrameGpuiApp {
             update_snapshot,
             last_update_revision: 0,
             update_notice_dismissed: false,
+            recordings_list: Vec::new(),
+            recordings_filter: RecordingFilter::All,
+            recordings_sort: RecordingSortOrder::NewestFirst,
+            recording_rename_target: None,
+            recording_rename_buf: String::new(),
+            recording_delete_confirm: None,
+            recordings_feedback: None,
+            recording_focus_handle: None,
         }
     }
 
@@ -249,6 +270,8 @@ impl SteamFrameGpuiApp {
         }
 
         // 1. Snapshot rapide avec maintien minimal du verrou monitor
+        let prev_dvr_recording = self.dvr_recording;
+        let prev_replay_status = self.replay_status_text.clone();
         let (preview_frame_seq, new_frame_data) = {
             let mon = self.engine_monitor.lock();
 
@@ -387,6 +410,15 @@ impl SteamFrameGpuiApp {
 
             (mon.preview_frame_seq, frame_data)
         }; // Verrou `engine_monitor` immédiatement libéré !
+
+        // Actualiser automatiquement la liste DVR si un enregistrement démarre/s'arrête ou un Replay est sauvegardé
+        if self.active_tab == ActiveTab::Recordings
+            && (prev_dvr_recording != self.dvr_recording
+                || prev_replay_status != self.replay_status_text)
+        {
+            self.refresh_recordings();
+            changed = true;
+        }
 
         // Libérer immédiatement les textures GPU lorsqu'on quitte l'onglet Cockpit
         if self.active_tab != ActiveTab::Cockpit {
@@ -854,6 +886,9 @@ impl Render for SteamFrameGpuiApp {
         if self.target_focus_handle.is_none() {
             self.target_focus_handle = Some(cx.focus_handle());
         }
+        if self.recording_focus_handle.is_none() {
+            self.recording_focus_handle = Some(cx.focus_handle());
+        }
         div()
             .flex()
             .flex_col()
@@ -878,6 +913,7 @@ impl Render for SteamFrameGpuiApp {
                     .overflow_hidden()
                     .child(match self.active_tab {
                         ActiveTab::Cockpit => self.render_cockpit_view(cx).into_any_element(),
+                        ActiveTab::Recordings => self.render_recordings_view(cx).into_any_element(),
                         ActiveTab::Settings => self.render_settings_view(cx).into_any_element(),
                         ActiveTab::Telemetry => self.render_telemetry_view(cx).into_any_element(),
                         ActiveTab::Logs => self.render_logs_view(cx).into_any_element(),
@@ -936,6 +972,7 @@ impl SteamFrameGpuiApp {
                     .border_1()
                     .border_color(rgb(COLOR_BORDER_SUBTLE))
                     .child(self.render_nav_tab("📹 Cockpit", ActiveTab::Cockpit, cx))
+                    .child(self.render_nav_tab("🎬 Enregistrements", ActiveTab::Recordings, cx))
                     .child(self.render_nav_tab("⚙️ Réglages", ActiveTab::Settings, cx))
                     .child(self.render_nav_tab("📊 Télémétrie", ActiveTab::Telemetry, cx))
                     .child(self.render_nav_tab(
@@ -1136,6 +1173,7 @@ impl SteamFrameGpuiApp {
         let is_active = self.active_tab == tab;
         let tab_id = match tab {
             ActiveTab::Cockpit => "tab_btn_cockpit",
+            ActiveTab::Recordings => "tab_btn_recordings",
             ActiveTab::Settings => "tab_btn_settings",
             ActiveTab::Telemetry => "tab_btn_telemetry",
             ActiveTab::Logs => "tab_btn_logs",
@@ -1170,6 +1208,9 @@ impl SteamFrameGpuiApp {
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_tab = tab;
+                if tab == ActiveTab::Recordings {
+                    this.refresh_recordings();
+                }
                 cx.notify();
             }))
             .child(label.to_string())

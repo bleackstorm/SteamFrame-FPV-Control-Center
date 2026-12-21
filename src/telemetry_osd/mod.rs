@@ -1,4 +1,7 @@
-pub use fpv_core::osd::{OsdExtraOptions, OsdOverlay, StackStr, VrMenuPage, VrMenuRenderData};
+pub use fpv_core::osd::{
+    OsdExtraOptions, OsdOverlay, StackStr, VrMenuPage, VrMenuRecordingItem, VrMenuRenderData,
+    VR_MENU_REC_HEADER_COUNT, VR_MENU_REC_SLOTS,
+};
 pub use fpv_core::telemetry::{TelemetryReceiver, TelemetryState};
 
 
@@ -55,6 +58,11 @@ mod tests {
             vtx_tx_power_label: "15 (APP)",
             quit_confirm_pending: false,
             feedback_msg: Some((StackStr::from_truncated("TARE HT OK"), false)),
+            rec_total_count: 1,
+            rec_total_size: StackStr::from_truncated("12.4 Mo"),
+            rec_scroll: 0,
+            rec_visible_count: 1,
+            rec_items: [VrMenuRecordingItem::default(); VR_MENU_REC_SLOTS],
         };
         OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
         let center_idx = ((720 / 2) * 1280 + (1280 / 2)) * 4;
@@ -62,6 +70,17 @@ mod tests {
 
         menu.page = VrMenuPage::Advanced;
         menu.selected_idx = 6;
+        OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
+
+        menu.page = VrMenuPage::Recordings;
+        menu.selected_idx = 4;
+        menu.rec_items[0] = VrMenuRecordingItem {
+            label: StackStr::from_truncated("fpv_20261220_1000"),
+            meta: StackStr::from_truncated("12.4Mo SRT"),
+            is_active: false,
+            is_replay: false,
+            delete_confirm: false,
+        };
         OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
         OsdOverlay::render_vr_standby_bar(
             &mut rgba,

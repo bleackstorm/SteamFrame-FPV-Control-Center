@@ -55,6 +55,7 @@ pub enum VrMenuPage {
     #[default]
     Main,
     Advanced,
+    Recordings,
 }
 
 impl VrMenuPage {
@@ -62,14 +63,31 @@ impl VrMenuPage {
         match self {
             Self::Main => VR_MENU_MAIN_COUNT,
             Self::Advanced => VR_MENU_ADV_COUNT,
+            Self::Recordings => VR_MENU_REC_COUNT,
         }
     }
 }
 
 /// Nombre d'entrées dans le menu principal minimaliste VR (actions essentielles).
-pub const VR_MENU_MAIN_COUNT: usize = 11;
+pub const VR_MENU_MAIN_COUNT: usize = 12;
 /// Nombre d'entrées dans le sous-menu Avancé VR.
 pub const VR_MENU_ADV_COUNT: usize = 15;
+/// Nombre d'actions fixes en tête de la page Enregistrements VR.
+pub const VR_MENU_REC_HEADER_COUNT: usize = 4;
+/// Nombre maximal de fichiers visibles simultanément dans la page Enregistrements VR.
+pub const VR_MENU_REC_SLOTS: usize = 6;
+/// Nombre maximal de lignes dans la page Enregistrements VR.
+pub const VR_MENU_REC_COUNT: usize = VR_MENU_REC_HEADER_COUNT + VR_MENU_REC_SLOTS;
+
+/// Entrée d'enregistrement zéro-allocation (`Copy`) pour la sous-page Enregistrements VR.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VrMenuRecordingItem {
+    pub label: StackStr<24>,
+    pub meta: StackStr<20>,
+    pub is_active: bool,
+    pub is_replay: bool,
+    pub delete_confirm: bool,
+}
 
 /// Données d'affichage zéro-allocation (`Copy`) pour le Menu Minimaliste VR dans le casque.
 #[derive(Debug, Clone, Copy)]
@@ -105,6 +123,11 @@ pub struct VrMenuRenderData {
     pub vtx_tx_power_label: &'static str,
     pub quit_confirm_pending: bool,
     pub feedback_msg: Option<(StackStr<48>, bool)>,
+    pub rec_total_count: u16,
+    pub rec_total_size: StackStr<16>,
+    pub rec_scroll: u16,
+    pub rec_visible_count: u8,
+    pub rec_items: [VrMenuRecordingItem; VR_MENU_REC_SLOTS],
 }
 
 /// Options d'affichage avancées pour le moteur OSD (cellules LiPo, stats vidéo, GPS/Mode).
@@ -630,7 +653,12 @@ impl OsdOverlay {
         let s = scale as i32;
         let char_w = 6 * s;
         let row_h = 12 * s;
-        let item_count = menu.page.item_count();
+        let item_count = match menu.page {
+            VrMenuPage::Recordings => {
+                VR_MENU_REC_HEADER_COUNT + (menu.rec_visible_count as usize).clamp(1, VR_MENU_REC_SLOTS)
+            }
+            _ => menu.page.item_count(),
+        };
 
         let panel_w = (304 * s).min(width as i32 - 16).max(180);
         let header_h = 18 * s;
@@ -686,6 +714,24 @@ impl OsdOverlay {
             VrMenuPage::Advanced => {
                 let _ = write!(title_buf, "[ MENU VR AVANCE v{} ]", menu.app_version);
             }
+            VrMenuPage::Recordings => {
+                if menu.rec_total_count > VR_MENU_REC_SLOTS as u16 && menu.rec_visible_count > 0 {
+                    let first = menu.rec_scroll as usize + 1;
+                    let last = (menu.rec_scroll as usize + menu.rec_visible_count as usize)
+                        .min(menu.rec_total_count as usize);
+                    let _ = write!(
+                        title_buf,
+                        "[ ENREGISTREMENTS {}-{}/{} ]",
+                        first, last, menu.rec_total_count
+                    );
+                } else {
+                    let _ = write!(
+                        title_buf,
+                        "[ ENREGISTREMENTS ({}) ]",
+                        menu.rec_total_count
+                    );
+                }
+            }
         }
         let title = title_buf.as_str();
         let title_x = px0 + (panel_w - (title.len() as i32 * char_w)) / 2;
@@ -710,7 +756,11 @@ impl OsdOverlay {
             let is_sel = idx == selected;
             if is_sel {
                 let is_quit_row = menu.page == VrMenuPage::Main && idx == VR_MENU_MAIN_COUNT - 1;
-                let row_bg = if is_quit_row && menu.quit_confirm_pending {
+                let is_rec_del_confirm = menu.page == VrMenuPage::Recordings
+                    && idx >= VR_MENU_REC_HEADER_COUNT
+                    && (idx - VR_MENU_REC_HEADER_COUNT) < (menu.rec_visible_count as usize)
+                    && menu.rec_items[idx - VR_MENU_REC_HEADER_COUNT].delete_confirm;
+                let row_bg = if (is_quit_row && menu.quit_confirm_pending) || is_rec_del_confirm {
                     [120, 24, 24, 255]
                 } else {
                     [20, 58, 86, 255]
@@ -798,6 +848,15 @@ impl OsdOverlay {
                     }
                 }
                 (VrMenuPage::Main, 7) => {
+                    let _ = write!(label_buf, "{}ENREGISTREMENTS", prefix);
+                    if menu.rec_total_count > 0 {
+                        let _ = write!(val_buf, "[ {} > ]", menu.rec_total_count);
+                    } else {
+                        let _ = write!(val_buf, "[ OUVRIR > ]");
+                    }
+                    [110, 235, 255, 255]
+                }
+                (VrMenuPage::Main, 8) => {
                     let _ = write!(label_buf, "{}PASSTHROUGH VR", prefix);
                     if !menu.passthrough_supported {
                         let _ = write!(val_buf, "< N/A >");
@@ -810,12 +869,12 @@ impl OsdOverlay {
                         [160, 175, 195, 255]
                     }
                 }
-                (VrMenuPage::Main, 8) => {
+                (VrMenuPage::Main, 9) => {
                     let _ = write!(label_buf, "{}REGLAGES AVANCES", prefix);
                     let _ = write!(val_buf, "[ OUVRIR > ]");
                     [160, 215, 255, 255]
                 }
-                (VrMenuPage::Main, 9) => {
+                (VrMenuPage::Main, 10) => {
                     let _ = write!(label_buf, "{}MISE A JOUR", prefix);
                     let _ = write!(val_buf, "{}", menu.update_label.as_str());
                     match menu.update_state_kind {
@@ -955,6 +1014,64 @@ impl OsdOverlay {
                         [255, 190, 60, 255]
                     }
                 }
+                // --- SOUS-MENU ENREGISTREMENTS DVR ---
+                (VrMenuPage::Recordings, 0) => {
+                    let _ = write!(label_buf, "{}< RETOUR MENU", prefix);
+                    let _ = write!(val_buf, "[ B / RETOUR ]");
+                    [0, 235, 255, 255]
+                }
+                (VrMenuPage::Recordings, 1) => {
+                    let _ = write!(label_buf, "{}ENREGISTREUR DVR", prefix);
+                    let _ = write!(
+                        val_buf,
+                        "{}",
+                        if menu.dvr_recording { "< REC >" } else { "< STOP >" }
+                    );
+                    if menu.dvr_recording {
+                        [255, 70, 70, 255]
+                    } else {
+                        [180, 190, 205, 255]
+                    }
+                }
+                (VrMenuPage::Recordings, 2) => {
+                    let _ = write!(label_buf, "{}INSTANT REPLAY 30S", prefix);
+                    let _ = write!(val_buf, "[ SAUVER ]");
+                    [255, 190, 60, 255]
+                }
+                (VrMenuPage::Recordings, 3) => {
+                    let _ = write!(label_buf, "{}ACTUALISER LISTE", prefix);
+                    let sz = menu.rec_total_size.as_str();
+                    if sz.is_empty() {
+                        let _ = write!(val_buf, "[ {} ]", menu.rec_total_count);
+                    } else {
+                        let _ = write!(val_buf, "[ {} ]", sz);
+                    }
+                    [110, 255, 175, 255]
+                }
+                (VrMenuPage::Recordings, row_i) => {
+                    let slot = row_i - VR_MENU_REC_HEADER_COUNT;
+                    if menu.rec_visible_count == 0 || slot >= menu.rec_visible_count as usize {
+                        let _ = write!(label_buf, "  AUCUN ENREGISTREMENT");
+                        let _ = write!(val_buf, "[ VIDE ]");
+                        [140, 150, 165, 255]
+                    } else {
+                        let item = menu.rec_items[slot];
+                        let _ = write!(label_buf, "{}{}", prefix, item.label.as_str());
+                        if item.delete_confirm {
+                            let _ = write!(val_buf, "[ SUPPRIMER ! ]");
+                            [255, 80, 80, 255]
+                        } else {
+                            let _ = write!(val_buf, "{}", item.meta.as_str());
+                            if item.is_active {
+                                [255, 75, 75, 255]
+                            } else if item.is_replay {
+                                [255, 190, 60, 255]
+                            } else {
+                                [170, 215, 245, 255]
+                            }
+                        }
+                    }
+                }
             };
 
             let lbl_color = if is_sel {
@@ -1011,6 +1128,7 @@ impl OsdOverlay {
             let help = match menu.page {
                 VrMenuPage::Main => "STICK/DPAD:CHOIX  A/G/D:REGLER  B:FERMER",
                 VrMenuPage::Advanced => "G/D:CHANGER  A:APPLIQUER  B:RETOUR MENU",
+                VrMenuPage::Recordings => "HAUT/BAS:CHOIX  A:ACT/SUPPR  B:RETOUR",
             };
             let hx = px0 + (panel_w - (help.len() as i32 * char_w)) / 2;
             Self::draw_text(
