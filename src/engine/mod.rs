@@ -3,9 +3,20 @@ mod desktop_loop;
 mod radxa_ssh;
 mod types;
 pub mod vr_menu;
+#[cfg(feature = "vr")]
 mod xr_session;
+#[cfg(not(feature = "vr"))]
+mod xr_session {
+    use super::EngineWorkerRefs;
+    use anyhow::{bail, Result};
+
+    pub fn try_run_openxr_session(_ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
+        bail!("Support OpenXR/VR désactivé à la compilation (feature `vr`)")
+    }
+}
 
 pub use control_handle::EngineControlHandle;
+#[cfg(feature = "gui")]
 pub use radxa_ssh::{
     apply_radxa_wifi_channel_ssh, apply_vtx_txpower_ssh, VtxTxPowerMode, VTX_TX_POWER_PRESETS,
 };

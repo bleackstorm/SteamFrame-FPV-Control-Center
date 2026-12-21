@@ -1,8 +1,53 @@
-use super::TelemetryState;
-use super::StackStr;
-use crate::controller::ControlSource;
+use crate::control_source::ControlSource;
 use crate::g29_bridge::G29State;
+use crate::telemetry::TelemetryState;
 use std::fmt::Write as FmtWrite;
+
+/// Tampon de formatage rapide sur la pile pour éliminer toute allocation sur le tas dans l'OSD.
+#[derive(Debug, Clone, Copy)]
+pub struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    #[inline]
+    pub fn new() -> Self {
+        Self { buf: [0u8; N], len: 0 }
+    }
+
+    #[inline]
+    pub fn from_truncated(s: &str) -> Self {
+        let mut out = Self::new();
+        let _ = std::fmt::Write::write_str(&mut out, s);
+        out
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> Default for StackStr<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackStr<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let avail = N.saturating_sub(self.len);
+        let mut to_copy = s.len().min(avail);
+        while to_copy > 0 && !s.is_char_boundary(to_copy) {
+            to_copy -= 1;
+        }
+        self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
+        self.len += to_copy;
+        Ok(())
+    }
+}
 
 /// Pages du Menu Minimaliste VR intégré à l'OSD OpenXR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

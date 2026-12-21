@@ -1,3 +1,4 @@
+mod backend;
 mod battery;
 mod evdev_reader;
 mod gearbox;
@@ -21,9 +22,9 @@ use crate::g29_bridge::G29State;
 use crate::nomad_elrs::{CRSF_CHANNEL_MAX, CRSF_CHANNEL_MID};
 use crate::telemetry_osd::TelemetryState;
 use anyhow::{anyhow, Result};
+use backend::{open_best_backend, open_ibex_backend, GamepadBackend};
 pub use battery::read_host_battery_cached;
 use battery::read_steam_controller_battery;
-use hidraw_ibex::OpenGamepad;
 use parking_lot::Mutex;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -197,7 +198,7 @@ impl SteamControllerWorker {
         state: Arc<Mutex<SteamControllerState>>,
         stop_flag: Arc<AtomicBool>,
     ) {
-        let mut gamepad: Option<OpenGamepad> = None;
+        let mut gamepad: Option<Box<dyn GamepadBackend>> = None;
         let mut last_scan: Option<Instant> = None;
         let mut last_battery_poll: Option<Instant> = None;
         let battery_poll_busy = Arc::new(AtomicBool::new(false));
@@ -324,7 +325,7 @@ impl SteamControllerWorker {
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(DEVICE_RESCAN_INTERVAL_MS));
             if gamepad.is_none() && rescan_due {
                 last_scan = Some(Instant::now());
-                if let Some(opened) = OpenGamepad::open_best(cfg.device_override.as_deref()) {
+                if let Some(opened) = open_best_backend(cfg.device_override.as_deref()) {
                     log::info!("[Steam Controller] Connecté : {}", opened.summary_log());
                     spawn_battery_poll(
                         opened.path().to_string(),
@@ -344,11 +345,11 @@ impl SteamControllerWorker {
                     rumble_is_zero = true;
                 }
             } else if !is_local_armed
-                && gamepad.as_ref().is_some_and(OpenGamepad::is_evdev)
+                && gamepad.as_deref().is_some_and(GamepadBackend::is_evdev)
                 && rescan_due
             {
                 last_scan = Some(Instant::now());
-                if let Some(ibex) = OpenGamepad::open_ibex_only(cfg.device_override.as_deref()) {
+                if let Some(ibex) = open_ibex_backend(cfg.device_override.as_deref()) {
                     log::info!(
                         "[Steam Controller] Promotion à chaud evdev -> HIDRAW Ibex : {}",
                         ibex.summary_log()

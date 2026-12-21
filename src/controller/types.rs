@@ -1,5 +1,5 @@
 use crate::g29_bridge::G29State;
-use crate::nomad_elrs::{CRSF_CHANNEL_MAX, CRSF_CHANNEL_MID, CRSF_CHANNEL_MIN};
+use crate::nomad_elrs::CRSF_CHANNEL_MID;
 use std::time::{Duration, Instant};
 
 // =========================================================================
@@ -39,55 +39,7 @@ pub(super) const INPUT_PROP_ACCELEROMETER: usize = 6;
 pub(super) const VALVE_VENDOR_ID: u16 = 0x28de;
 pub(super) const O_NONBLOCK_FLAG: i32 = 0x800; // O_NONBLOCK sur Linux x86_64 et aarch64
 
-// Plages de gaz progressives identiques au firmware RP2350 (g29_crsf.ino) — WLToys 144010
-pub(super) const GAZ_AVANT_MIN: u16 = 1105;
-pub(super) const GAZ_AVANT_MAX_PAR_VITESSE: [u16; 3] = [
-    1160, // 1ère vitesse (Manœuvre)
-    1250, // 2ème vitesse (Normale)
-    1400, // 3ème vitesse (Rapide)
-];
-pub(super) const GAZ_ARRIERE_MIN: u16 = 875;
-pub(super) const GAZ_ARRIERE_MAX: u16 = 750;
-
-/// Bornes CRSF configurables de la boîte séquentielle (marche avant 1/2/3 et marche arrière R).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GearSpeedLimits {
-    pub forward_min: u16,
-    pub forward_max: [u16; 3],
-    pub reverse_min: u16,
-    pub reverse_max: u16,
-}
-
-impl Default for GearSpeedLimits {
-    fn default() -> Self {
-        Self {
-            forward_min: GAZ_AVANT_MIN,
-            forward_max: GAZ_AVANT_MAX_PAR_VITESSE,
-            reverse_min: GAZ_ARRIERE_MIN,
-            reverse_max: GAZ_ARRIERE_MAX,
-        }
-    }
-}
-
-impl GearSpeedLimits {
-    /// Contraint chaque valeur dans les bornes CRSF valides et cohérentes.
-    pub fn sanitized(self) -> Self {
-        let forward_min = self.forward_min.clamp(CRSF_CHANNEL_MID, CRSF_CHANNEL_MAX);
-        let forward_max = [
-            self.forward_max[0].clamp(forward_min, CRSF_CHANNEL_MAX),
-            self.forward_max[1].clamp(forward_min, CRSF_CHANNEL_MAX),
-            self.forward_max[2].clamp(forward_min, CRSF_CHANNEL_MAX),
-        ];
-        let reverse_min = self.reverse_min.clamp(CRSF_CHANNEL_MIN, CRSF_CHANNEL_MID);
-        let reverse_max = self.reverse_max.clamp(CRSF_CHANNEL_MIN, reverse_min);
-        Self {
-            forward_min,
-            forward_max,
-            reverse_min,
-            reverse_max,
-        }
-    }
-}
+pub use fpv_core::gearbox::GearSpeedLimits;
 
 pub(super) const TOAST_DURATION_MS: u64 = 1500;
 pub(super) const RC_SEND_INTERVAL_MS: u64 = 10; // 100 Hz vers RP2350
@@ -103,7 +55,6 @@ pub(super) const IBEX_REPORT_ID: u8 = 0x42;
 pub(super) const IBEX_REPORT_LEN: usize = 54;
 pub(super) const IBEX_BT_REPORT_ID: u8 = 0x45;
 pub(super) const IBEX_BT_REPORT_LEN: usize = 46;
-pub(super) const IBEX_RUMBLE_REPORT_ID: u8 = 0x80;
 
 extern "C" {
     pub(super) fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
