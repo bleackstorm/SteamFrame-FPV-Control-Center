@@ -1004,9 +1004,22 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                 .image_array_index(0)
                 .image_rect(image_rect);
 
-            let safe_distance_m = cur_opt.screen_distance_m.clamp(0.4, 10.0);
-            let safe_width_m = cur_opt.screen_width_m.clamp(0.4, 10.0);
-            let horizontal_fov_rad = cur_opt.camera_fov_deg.clamp(40.0, 180.0).to_radians();
+            let safe_distance_m = if cur_opt.screen_distance_m.is_finite() {
+                cur_opt.screen_distance_m.clamp(0.4, 10.0)
+            } else {
+                1.6
+            };
+            let safe_width_m = if cur_opt.screen_width_m.is_finite() {
+                cur_opt.screen_width_m.clamp(0.4, 10.0)
+            } else {
+                3.2
+            };
+            let horizontal_fov_rad = if cur_opt.camera_fov_deg.is_finite() {
+                cur_opt.camera_fov_deg.clamp(40.0, 180.0)
+            } else {
+                140.0
+            }
+            .to_radians();
             let max_vert_rad = std::f32::consts::FRAC_PI_2 - 0.01;
             let half_vert_fov_rad = ((horizontal_fov_rad / aspect) * 0.5).clamp(0.1, max_vert_rad);
             let screen_height_m = safe_width_m / aspect;

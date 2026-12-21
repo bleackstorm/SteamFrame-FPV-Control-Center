@@ -139,13 +139,19 @@ impl EngineControlHandle {
             let mut opt = self.shared.optical_params.lock();
             opt.projection_mode = ProjectionMode::from_str(&profile.projection_mode);
             opt.vr_lock_mode = VrLockMode::from_str(&profile.vr_lock_mode);
-            opt.camera_fov_deg = profile.camera_fov_deg;
-            opt.lens_k1 = profile.lens_k1;
-            opt.screen_distance_m = profile.screen_distance_m;
+            if profile.camera_fov_deg.is_finite() {
+                opt.camera_fov_deg = profile.camera_fov_deg.clamp(60.0, 180.0);
+            }
+            if profile.lens_k1.is_finite() {
+                opt.lens_k1 = profile.lens_k1.clamp(-0.50, 0.25);
+            }
+            if profile.screen_distance_m.is_finite() {
+                opt.screen_distance_m = profile.screen_distance_m.clamp(0.5, 5.0);
+            }
         }
         {
             let mut bat = self.shared.battery_params.lock();
-            bat.0 = profile.battery_cells;
+            bat.0 = profile.battery_cells.min(6);
         }
         {
             let mut guard = self.shared.persisted_cfg.lock();
@@ -348,6 +354,12 @@ impl EngineControlHandle {
         ControlSource::from_u8(self.shared.control_source_flag.load(Ordering::Acquire))
     }
 
+    pub fn set_controller_armed(&self, armed: bool) {
+        self.shared
+            .controller_armed_flag
+            .store(armed, Ordering::Release);
+    }
+
     pub fn set_control_source(&self, target: ControlSource) -> Result<(), String> {
         let current = self.active_control_source();
         if current == target {
@@ -355,8 +367,14 @@ impl EngineControlHandle {
         }
         let mut mon = self.shared.monitor.lock();
         let armed_now = match current {
-            ControlSource::G29 => mon.latest_g29.is_live() && mon.latest_g29.armed,
-            ControlSource::SteamController => mon.latest_controller.armed,
+            ControlSource::G29 => {
+                self.shared.g29_armed_flag.load(Ordering::Acquire)
+                    || (mon.latest_g29.is_live() && mon.latest_g29.armed)
+            }
+            ControlSource::SteamController => {
+                self.shared.controller_armed_flag.load(Ordering::Acquire)
+                    || mon.latest_controller.armed
+            }
         };
         if armed_now {
             let msg = format!(
@@ -696,8 +714,14 @@ impl EngineControlHandle {
         let current = self.active_control_source();
         let mon = self.shared.monitor.lock();
         match current {
-            ControlSource::G29 => mon.latest_g29.is_live() && mon.latest_g29.armed,
-            ControlSource::SteamController => mon.latest_controller.armed,
+            ControlSource::G29 => {
+                self.shared.g29_armed_flag.load(Ordering::Acquire)
+                    || (mon.latest_g29.is_live() && mon.latest_g29.armed)
+            }
+            ControlSource::SteamController => {
+                self.shared.controller_armed_flag.load(Ordering::Acquire)
+                    || mon.latest_controller.armed
+            }
         }
     }
 
@@ -1413,34 +1437,40 @@ impl EngineControlHandle {
 
         let opt = self.shared.optical_params.lock().clone();
         let limits = *self.shared.gear_speed_limits.lock();
-        let (update_label, update_state_kind) = match self.shared.update_manager.snapshot().status {
-            UpdateStatus::Idle => (
-                StackStr::<24>::from_truncated(&format!("[ v{} VERIF. ]", CURRENT_VERSION)),
-                0u8,
-            ),
+        let (update_label, update_state_kind) = match self.shared.update_manager.status_clone() {
+            UpdateStatus::Idle => {
+                use std::fmt::Write;
+                let mut s = StackStr::<24>::new();
+                let _ = write!(s, "[ v{} VERIF. ]", CURRENT_VERSION);
+                (s, 0u8)
+            }
             UpdateStatus::Checking => (StackStr::<24>::from_truncated("[ RECHERCHE... ]"), 1u8),
-            UpdateStatus::UpToDate { .. } => (
-                StackStr::<24>::from_truncated(&format!("[ v{} A JOUR ]", CURRENT_VERSION)),
-                2u8,
-            ),
-            UpdateStatus::Available(info) => (
-                StackStr::<24>::from_truncated(&format!("[ MAJ -> {} ]", info.tag_name)),
-                3u8,
-            ),
+            UpdateStatus::UpToDate { .. } => {
+                use std::fmt::Write;
+                let mut s = StackStr::<24>::new();
+                let _ = write!(s, "[ v{} A JOUR ]", CURRENT_VERSION);
+                (s, 2u8)
+            }
+            UpdateStatus::Available(info) => {
+                use std::fmt::Write;
+                let mut s = StackStr::<24>::new();
+                let _ = write!(s, "[ MAJ -> {} ]", info.tag_name);
+                (s, 3u8)
+            }
             UpdateStatus::Downloading {
                 downloaded_bytes,
                 total_bytes,
                 ..
             } => {
+                use std::fmt::Write;
                 let pct = downloaded_bytes
                     .saturating_mul(100)
                     .checked_div(total_bytes)
                     .unwrap_or(0)
                     .min(100);
-                (
-                    StackStr::<24>::from_truncated(&format!("[ DL {}% ... ]", pct)),
-                    1u8,
-                )
+                let mut s = StackStr::<24>::new();
+                let _ = write!(s, "[ DL {}% ... ]", pct);
+                (s, 1u8)
             }
             UpdateStatus::Installing { .. } => {
                 (StackStr::<24>::from_truncated("[ INSTALL... ]"), 1u8)

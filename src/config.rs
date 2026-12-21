@@ -535,10 +535,28 @@ impl VehicleProfile {
         if let Some(v) = map.get("gear_reverse_max").and_then(|s| s.parse().ok()) { base.gear_reverse_max = v; }
         if let Some(v) = map.get("projection_mode") { base.projection_mode = v.clone(); }
         if let Some(v) = map.get("vr_lock_mode") { base.vr_lock_mode = v.clone(); }
-        if let Some(v) = map.get("camera_fov_deg").and_then(|s| s.parse().ok()) { base.camera_fov_deg = v; }
-        if let Some(v) = map.get("lens_k1").and_then(|s| s.parse().ok()) { base.lens_k1 = v; }
-        if let Some(v) = map.get("screen_distance_m").and_then(|s| s.parse().ok()) { base.screen_distance_m = v; }
-        if let Some(v) = map.get("battery_cells").and_then(|s| s.parse().ok()) { base.battery_cells = v; }
+        if let Some(v) = map.get("camera_fov_deg").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()) {
+            base.camera_fov_deg = v.clamp(60.0, 180.0);
+        }
+        if let Some(v) = map.get("lens_k1").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()) {
+            base.lens_k1 = v.clamp(-0.50, 0.25);
+        }
+        if let Some(v) = map.get("screen_distance_m").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()) {
+            base.screen_distance_m = v.clamp(0.5, 5.0);
+        }
+        if let Some(v) = map.get("battery_cells").and_then(|s| s.parse::<u8>().ok()) {
+            base.battery_cells = v.min(6);
+        }
+        base.controller_expo = if base.controller_expo.is_finite() {
+            base.controller_expo.clamp(0.0, 0.8)
+        } else {
+            0.35
+        };
+        base.controller_deadzone = if base.controller_deadzone.is_finite() {
+            base.controller_deadzone.clamp(0.0, 0.3)
+        } else {
+            0.08
+        };
         Some(base)
     }
 
@@ -613,6 +631,7 @@ impl AppConfig {
                 cfg.video_height = h;
             }
         }
+        cfg.sanitize();
         cfg
     }
 
@@ -785,7 +804,15 @@ impl AppConfig {
                 format!("Impossible de créer le dossier de config {:?}", parent)
             })?;
         }
-        let tmp_path = path.with_extension("toml.tmp");
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.{}.{}.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml"),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = path.with_file_name(tmp_name);
         fs::write(&tmp_path, self.to_toml_string())
             .with_context(|| format!("Échec écriture config temporaire {:?}", tmp_path))?;
         fs::rename(&tmp_path, path)
@@ -926,27 +953,41 @@ impl AppConfig {
         load_parse!(auto_check_updates);
         load_parse!(update_include_prereleases);
 
-        // Sécurité bornes numériques
+        self.sanitize();
+    }
+
+    /// Garantit que tous les paramètres numériques sont finis (pas de `NaN`/`inf`) et dans des bornes sûres.
+    pub fn sanitize(&mut self) {
+        let clamp_f32 = |v: f32, min: f32, max: f32, default: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(min, max)
+            } else {
+                default
+            }
+        };
         self.video_width = self.video_width.clamp(320, 3840);
         self.video_height = self.video_height.clamp(240, 2160);
-        self.camera_fov_deg = self.camera_fov_deg.clamp(60.0, 180.0);
-        self.lens_k1 = self.lens_k1.clamp(-0.50, 0.25);
-        self.screen_distance_m = self.screen_distance_m.clamp(0.5, 5.0);
-        self.screen_offset_x_deg = self.screen_offset_x_deg.clamp(-30.0, 30.0);
-        self.screen_offset_y_deg = self.screen_offset_y_deg.clamp(-30.0, 30.0);
-        self.vr_osd_scale = self.vr_osd_scale.clamp(0.55, 1.0);
+        self.camera_fov_deg = clamp_f32(self.camera_fov_deg, 60.0, 180.0, 140.0);
+        self.lens_k1 = clamp_f32(self.lens_k1, -0.50, 0.25, -0.14);
+        self.lens_k2 = clamp_f32(self.lens_k2, -0.25, 0.25, 0.03);
+        self.screen_distance_m = clamp_f32(self.screen_distance_m, 0.5, 5.0, 1.6);
+        self.screen_width_m = clamp_f32(self.screen_width_m, 0.4, 8.0, 3.2);
+        self.screen_offset_x_deg = clamp_f32(self.screen_offset_x_deg, -30.0, 30.0, 0.0);
+        self.screen_offset_y_deg = clamp_f32(self.screen_offset_y_deg, -30.0, 30.0, 0.0);
+        self.vr_osd_scale = clamp_f32(self.vr_osd_scale, 0.55, 1.0, 0.78);
         self.osd_bg_opacity_pct = self.osd_bg_opacity_pct.min(100);
-        self.vr_hud_smoothing = self.vr_hud_smoothing.clamp(0.0, 1.0);
+        self.vr_hud_smoothing = clamp_f32(self.vr_hud_smoothing, 0.0, 1.0, 0.35);
         self.controller_vibration = self.controller_vibration.min(100);
         self.audio_volume_pct = self.audio_volume_pct.min(100);
-        self.controller_throttle_expo = self.controller_throttle_expo.clamp(0.0, 0.8);
+        self.controller_throttle_expo = clamp_f32(self.controller_throttle_expo, 0.0, 0.8, 0.35);
         self.battery_cells = self.battery_cells.min(6);
-        self.battery_warn_cell_v = self.battery_warn_cell_v.clamp(3.0, 4.2);
-        self.battery_crit_cell_v = self.battery_crit_cell_v.clamp(2.8, self.battery_warn_cell_v);
-        self.video_brightness = self.video_brightness.clamp(-0.5, 0.5);
-        self.video_contrast = self.video_contrast.clamp(0.5, 2.0);
-        self.video_gamma = self.video_gamma.clamp(0.5, 2.2);
-        self.video_sharpness = self.video_sharpness.clamp(0.0, 1.0);
+        self.battery_warn_cell_v = clamp_f32(self.battery_warn_cell_v, 3.0, 4.2, 3.6);
+        self.battery_crit_cell_v =
+            clamp_f32(self.battery_crit_cell_v, 2.8, self.battery_warn_cell_v, 3.4);
+        self.video_brightness = clamp_f32(self.video_brightness, -0.5, 0.5, 0.0);
+        self.video_contrast = clamp_f32(self.video_contrast, 0.5, 2.0, 1.0);
+        self.video_gamma = clamp_f32(self.video_gamma, 0.5, 2.2, 1.0);
+        self.video_sharpness = clamp_f32(self.video_sharpness, 0.0, 1.0, 0.0);
     }
 }
 
