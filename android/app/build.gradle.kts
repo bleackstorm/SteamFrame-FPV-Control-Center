@@ -11,8 +11,8 @@ android {
     applicationId = "com.steamframe.fpv"
     minSdk = 31
     targetSdk = 36
-    versionCode = 9
-    versionName = "0.4.8"
+    versionCode = 10
+    versionName = "0.4.9"
     ndk {
       abiFilters += "arm64-v8a"
     }
