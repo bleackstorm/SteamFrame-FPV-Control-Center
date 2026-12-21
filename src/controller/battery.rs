@@ -36,13 +36,25 @@ pub fn read_host_battery_cached() -> Option<(u8, bool)> {
     fresh
 }
 
-/// Lit la batterie système interne (ex. `max1720x_bat_7-36` sur Steam Frame, `BAT0`, `qcom-battmgr-bat`),
-/// en ignorant les chargeurs (`USB`, `Mains`, `Unknown`) et les batteries de périphériques HID/Bluetooth.
+/// Lit la batterie système interne du casque Steam Frame / Steam Deck / PC portable.
+///
+/// 1. Priorité à UPower `DisplayDevice` (`/org/freedesktop/UPower/devices/DisplayDevice`),
+///    la même source agrégée que le menu SteamOS du casque (évite tout écart avec le fuel-gauge brut).
+/// 2. Repli déterministe sur `/sys/class/power_supply/` (ex. `max1720x_bat_7-36`, `BAT0`, `qcom-battmgr-bat`),
+///    en ignorant les chargeurs (`USB`, `Mains`, `Unknown`) et les batteries de périphériques HID/Bluetooth.
 pub fn read_host_battery() -> Option<ControllerBatteryInfo> {
-    let entries = fs::read_dir(Path::new("/sys/class/power_supply")).ok()?;
+    if let Some(info) = read_upower_display_device() {
+        return Some(info);
+    }
+
+    let mut entries: Vec<_> = fs::read_dir(Path::new("/sys/class/power_supply"))
+        .ok()?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
     let mut fallback: Option<ControllerBatteryInfo> = None;
 
-    for entry in entries.flatten() {
+    for entry in entries {
         let path = entry.path();
         let entry_name = entry.file_name();
         let Some(name_str) = entry_name.to_str() else {
@@ -69,6 +81,38 @@ pub fn read_host_battery() -> Option<ControllerBatteryInfo> {
         }
     }
     fallback
+}
+
+fn read_upower_display_device() -> Option<ControllerBatteryInfo> {
+    let out = Command::new("upower")
+        .args(["-i", "/org/freedesktop/UPower/devices/DisplayDevice"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_upower_display_device_output(&stdout)
+}
+
+pub(super) fn parse_upower_display_device_output(stdout: &str) -> Option<ControllerBatteryInfo> {
+    let mut is_power_supply = false;
+    let mut has_battery_section = false;
+    let mut is_present = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("power supply:") {
+            is_power_supply = rest.trim().eq_ignore_ascii_case("yes");
+        } else if trimmed.eq_ignore_ascii_case("battery") {
+            has_battery_section = true;
+        } else if let Some(rest) = trimmed.strip_prefix("present:") {
+            is_present = rest.trim().eq_ignore_ascii_case("yes");
+        }
+    }
+    if !is_power_supply || !has_battery_section || !is_present {
+        return None;
+    }
+    parse_upower_battery_output(stdout)
 }
 
 /// Tente de lire le niveau de batterie du Steam Controller associé à `device_path`
@@ -599,5 +643,30 @@ POWER_SUPPLY_CAPACITY=77
             "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=Device\nPOWER_SUPPLY_CAPACITY=92\n",
             None
         ));
+
+        // UPower DisplayDevice : casque avec batterie présente vs PC fixe sans batterie
+        let upower_sf = "\
+  power supply:         yes
+  updated:              Mon 21 Dec 2026 09:00:00 PM CET (2 seconds ago)
+  battery
+    present:             yes
+    state:               discharging
+    percentage:          83%
+";
+        assert_eq!(
+            parse_upower_display_device_output(upower_sf),
+            Some(ControllerBatteryInfo {
+                percent: 83,
+                charging: false
+            })
+        );
+        let upower_desktop = "\
+  power supply:         no
+  unknown
+    warning-level:       none
+    percentage:          0%
+    icon-name:          'battery-missing-symbolic'
+";
+        assert_eq!(parse_upower_display_device_output(upower_desktop), None);
     }
 }

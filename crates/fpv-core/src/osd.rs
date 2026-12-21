@@ -97,6 +97,17 @@ pub struct VrMenuRecordingItem {
     pub delete_confirm: bool,
 }
 
+/// Données zéro-allocation (`Copy`) pour la barre de lecture DVR en VR.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VrPlaybackHudData {
+    pub filename: StackStr<32>,
+    pub subtitle: StackStr<80>,
+    pub pos_secs: u32,
+    pub dur_secs: u32,
+    pub paused: bool,
+    pub eos: bool,
+}
+
 /// Données d'affichage zéro-allocation (`Copy`) pour le Menu Minimaliste VR dans le casque.
 #[derive(Debug, Clone, Copy)]
 pub struct VrMenuRenderData {
@@ -136,6 +147,7 @@ pub struct VrMenuRenderData {
     pub rec_total_size: StackStr<16>,
     pub rec_scroll: u16,
     pub rec_visible_count: u8,
+    pub rec_delete_mode: bool,
     pub rec_items: [VrMenuRecordingItem; VR_MENU_REC_SLOTS],
 }
 
@@ -1238,8 +1250,16 @@ impl OsdOverlay {
                         let item = menu.rec_items[slot];
                         let _ = write!(label_buf, "{}{}", prefix, item.label.as_str());
                         if item.delete_confirm {
-                            let _ = write!(val_buf, "[ SUPPRIMER ! ]");
+                            let _ = write!(val_buf, "[ CONFIRMER ! ]");
                             [255, 80, 80, 255]
+                        } else if is_sel && !item.is_active {
+                            if menu.rec_delete_mode {
+                                let _ = write!(val_buf, "< SUPPR > {}", item.meta.as_str());
+                                [255, 110, 90, 255]
+                            } else {
+                                let _ = write!(val_buf, "< LIRE > {}", item.meta.as_str());
+                                [90, 255, 150, 255]
+                            }
                         } else {
                             let _ = write!(val_buf, "{}", item.meta.as_str());
                             if item.is_active {
@@ -1348,7 +1368,7 @@ impl OsdOverlay {
             let help = match menu.page {
                 VrMenuPage::Main => "HAUT/BAS:CHOIX  A:OUVRIR/ACT  B:FERMER",
                 VrMenuPage::Display | VrMenuPage::Driving => "G/D:REGLER  A:APPLIQUER  B:RETOUR",
-                VrMenuPage::Recordings => "HAUT/BAS:CHOIX  A:ACT/SUPPR  B:RETOUR",
+                VrMenuPage::Recordings => "G/D:LIRE/SUPPR  A:VALIDER  B:RETOUR",
                 VrMenuPage::System => "HAUT/BAS:CHOIX  A:VALIDER  B:RETOUR",
             };
             let hx = px0 + (panel_w - (help.len() as i32 * char_w)) / 2;
@@ -1363,6 +1383,137 @@ impl OsdOverlay {
                 [150, 180, 210, 255],
             );
         }
+    }
+
+    /// Dessine la barre de lecture DVR en VR (état, nom, progression, sous-titres .srt et aide touches).
+    pub fn render_vr_playback_bar(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        hud: &VrPlaybackHudData,
+    ) {
+        let scale = (height / 360).max(1);
+        let s = scale as i32;
+        let char_w = 6 * s;
+
+        let bar_w = (336 * s).min(width as i32 - 20).max(200);
+        let bar_h = 38 * s;
+        let bx = (width as i32 - bar_w) / 2;
+        let by = (height as i32) - bar_h - 14 * s;
+
+        // 1. Sous-titre télémétrie .srt éventuel juste au-dessus de la barre
+        if !hud.subtitle.as_str().is_empty() {
+            let sub = hud.subtitle.as_str();
+            let sub_w = (sub.chars().count() as i32 * char_w + 14 * s).min(width as i32 - 16);
+            let sub_h = 13 * s;
+            let sx = (width as i32 - sub_w) / 2;
+            let sy = by - sub_h - 6 * s;
+            Self::darken_rect(rgba, width, height, sx, sy, sub_w, sub_h, [6, 10, 18]);
+            Self::draw_rect_outline(rgba, width, height, sx, sy, sub_w, sub_h, [30, 85, 120, 255]);
+            Self::draw_text(
+                rgba,
+                width,
+                height,
+                sx + 7 * s,
+                sy + 3 * s,
+                sub,
+                scale,
+                [230, 242, 255, 255],
+            );
+        }
+
+        // 2. Fond translucide + bordure cyan
+        Self::darken_rect(rgba, width, height, bx, by, bar_w, bar_h, [6, 10, 18]);
+        Self::draw_rect_outline(rgba, width, height, bx, by, bar_w, bar_h, [0, 229, 255, 255]);
+
+        // Ligne 1 : État + Nom du fichier à gauche, Temps MM:SS / MM:SS à droite
+        let (state_lbl, state_col) = if hud.eos {
+            ("[FIN]", [255, 190, 60, 255])
+        } else if hud.paused {
+            ("[||]", [255, 190, 60, 255])
+        } else {
+            ("[>]", [90, 255, 150, 255])
+        };
+        let mut left_buf = StackStr::<40>::new();
+        let _ = write!(left_buf, "{} ", state_lbl);
+        for c in hud.filename.as_str().chars().take(24) {
+            let _ = write!(left_buf, "{}", c.to_ascii_uppercase());
+        }
+        Self::draw_text(
+            rgba,
+            width,
+            height,
+            bx + 8 * s,
+            by + 5 * s,
+            left_buf.as_str(),
+            scale,
+            state_col,
+        );
+
+        let mut time_buf = StackStr::<20>::new();
+        let pm = hud.pos_secs / 60;
+        let ps = hud.pos_secs % 60;
+        let dm = hud.dur_secs / 60;
+        let ds = hud.dur_secs % 60;
+        let _ = write!(time_buf, "{:02}:{:02} / {:02}:{:02}", pm, ps, dm, ds);
+        let tx = (bx + bar_w - 8 * s) - (time_buf.as_str().len() as i32 * char_w);
+        Self::draw_text(
+            rgba,
+            width,
+            height,
+            tx.max(bx + bar_w / 2),
+            by + 5 * s,
+            time_buf.as_str(),
+            scale,
+            [225, 235, 245, 255],
+        );
+
+        // Ligne 2 : Barre de progression graphique
+        let prog_x = bx + 8 * s;
+        let prog_y = by + 17 * s;
+        let prog_w = bar_w - 16 * s;
+        let prog_h = 5 * s;
+        Self::fill_rect(
+            rgba,
+            width,
+            height,
+            prog_x,
+            prog_y,
+            prog_w,
+            prog_h,
+            [24, 38, 56, 255],
+        );
+        let fill_w = if hud.dur_secs > 0 {
+            ((prog_w as u64 * hud.pos_secs.min(hud.dur_secs) as u64) / hud.dur_secs as u64) as i32
+        } else {
+            0
+        };
+        if fill_w > 0 {
+            Self::fill_rect(
+                rgba,
+                width,
+                height,
+                prog_x,
+                prog_y,
+                fill_w.min(prog_w),
+                prog_h,
+                [0, 229, 255, 255],
+            );
+        }
+
+        // Ligne 3 : Aide touches
+        let help = "A:PAUSE/LIRE  G/D:-/+10S  B:QUITTER LECTURE";
+        let hx = bx + (bar_w - help.len() as i32 * char_w) / 2;
+        Self::draw_text(
+            rgba,
+            width,
+            height,
+            hx.max(bx + 6),
+            by + 26 * s,
+            help,
+            scale,
+            [150, 180, 210, 255],
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

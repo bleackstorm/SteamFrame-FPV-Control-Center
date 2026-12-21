@@ -112,6 +112,8 @@ impl FpvEngineController {
             replay_save_requested: Arc::new(AtomicBool::new(false)),
             battery_params: Arc::new(Mutex::new((0, 3.5, 3.3))),
             audio_alerts: Arc::new(AudioAlertEngine::new(true, 70)),
+            vr_playback_player: Arc::new(Mutex::new(None)),
+            vr_playback_active: Arc::new(AtomicBool::new(false)),
         });
 
         Self {
@@ -146,6 +148,8 @@ impl FpvEngineController {
 
     pub fn stop(&mut self) {
         self.shared.stop_flag.store(true, Ordering::Release);
+        self.shared.vr_playback_active.store(false, Ordering::Release);
+        *self.shared.vr_playback_player.lock() = None;
         if let Some(handle) = self.worker_handle.take() {
             log::info!("[Moteur FPV] Arrêt et jonction du thread worker...");
             let _ = handle.join();
@@ -851,48 +855,60 @@ pub fn compose_osd_and_publish(
     }
 
     let vr_menu_data = ctx.control.vr_menu_render_data();
-    let show_standby_bar = vr_menu_data.is_none() && !has_video_stream;
+    let vr_playback_hud = ctx.control.vr_playback_hud_data();
+    let show_standby_bar =
+        vr_menu_data.is_none() && vr_playback_hud.is_none() && !has_video_stream;
 
-    let frame_slice: &[u8] = if render_cpu_osd && (telem_on || vr_menu_data.is_some() || show_standby_bar)
+    let frame_slice: &[u8] = if render_cpu_osd
+        && (telem_on || vr_menu_data.is_some() || vr_playback_hud.is_some() || show_standby_bar)
     {
         composited_rgba.copy_from_slice(warped_rgba);
-        if telem_on {
-            OsdOverlay::render(
+        if let Some(ref pb_hud) = vr_playback_hud {
+            OsdOverlay::render_vr_playback_bar(
                 composited_rgba,
                 ctx.cfg.video_width,
                 ctx.cfg.video_height,
-                &telem_snapshot,
-                &hud_ctrl_snapshot,
-                current_pose.pan_deg,
-                current_pose.tilt_deg,
-                current_pose.roll_deg,
-                ctx.cfg.max_pan_deg,
-                ctx.cfg.max_tilt_deg,
-                active_proj_label,
-                dvr_rec,
-                dvr_secs,
-                &extra_osd,
+                pb_hud,
             );
-        }
-        if let Some(ref menu) = vr_menu_data {
-            OsdOverlay::render_vr_menu(
-                composited_rgba,
-                ctx.cfg.video_width,
-                ctx.cfg.video_height,
-                menu,
-            );
-        } else if show_standby_bar {
-            OsdOverlay::render_vr_standby_bar(
-                composited_rgba,
-                ctx.cfg.video_width,
-                ctx.cfg.video_height,
-                has_video_stream,
-                ctx.control.active_control_source(),
-                dvr_rec,
-                ctx.control.is_vr_passthrough_enabled(),
-                extra_osd.sc_battery,
-                extra_osd.host_battery,
-            );
+        } else {
+            if telem_on {
+                OsdOverlay::render(
+                    composited_rgba,
+                    ctx.cfg.video_width,
+                    ctx.cfg.video_height,
+                    &telem_snapshot,
+                    &hud_ctrl_snapshot,
+                    current_pose.pan_deg,
+                    current_pose.tilt_deg,
+                    current_pose.roll_deg,
+                    ctx.cfg.max_pan_deg,
+                    ctx.cfg.max_tilt_deg,
+                    active_proj_label,
+                    dvr_rec,
+                    dvr_secs,
+                    &extra_osd,
+                );
+            }
+            if let Some(ref menu) = vr_menu_data {
+                OsdOverlay::render_vr_menu(
+                    composited_rgba,
+                    ctx.cfg.video_width,
+                    ctx.cfg.video_height,
+                    menu,
+                );
+            } else if show_standby_bar {
+                OsdOverlay::render_vr_standby_bar(
+                    composited_rgba,
+                    ctx.cfg.video_width,
+                    ctx.cfg.video_height,
+                    has_video_stream,
+                    ctx.control.active_control_source(),
+                    dvr_rec,
+                    ctx.control.is_vr_passthrough_enabled(),
+                    extra_osd.sc_battery,
+                    extra_osd.host_battery,
+                );
+            }
         }
         composited_rgba.as_slice()
     } else {

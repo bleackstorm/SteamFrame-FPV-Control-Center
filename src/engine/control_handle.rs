@@ -4,10 +4,12 @@ use crate::audio_alerts::AudioAlertKind;
 use crate::config::{AppConfig, VehicleProfile};
 use crate::controller::{ControlSource, GearSpeedLimits};
 use crate::dome_projection::{ProjectionMode, VrLockMode};
-use crate::dvr::{delete_recording, format_file_size, DvrContainer, DvrMode, RecordingKind};
+use crate::dvr::{
+    delete_recording, format_file_size, DvrContainer, DvrMode, RecordingKind, VrDvrPlayer,
+};
 use crate::telemetry_osd::{
-    StackStr, VrMenuPage, VrMenuRecordingItem, VrMenuRenderData, VR_MENU_REC_HEADER_COUNT,
-    VR_MENU_REC_SLOTS,
+    StackStr, VrMenuPage, VrMenuRecordingItem, VrMenuRenderData, VrPlaybackHudData,
+    VR_MENU_REC_HEADER_COUNT, VR_MENU_REC_SLOTS,
 };
 use crate::updater::{UpdateManager, UpdateStatus, CURRENT_VERSION};
 use std::fmt::Write as FmtWrite;
@@ -514,8 +516,68 @@ impl EngineControlHandle {
         log::info!("[Menu VR] Demande de redémarrage propre après mise à jour.");
     }
 
+    pub fn is_vr_playback_active(&self) -> bool {
+        self.shared.vr_playback_active.load(Ordering::Acquire)
+    }
+
+    pub fn start_vr_playback(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        let (target_w, target_h) = self
+            .shared
+            .persisted_cfg
+            .lock()
+            .as_ref()
+            .map(|c| (c.video_width, c.video_height))
+            .unwrap_or((1280, 720));
+        let player = VrDvrPlayer::open(path, target_w, target_h)?;
+        *self.shared.vr_playback_player.lock() = Some(player);
+        self.shared.vr_playback_active.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn stop_vr_playback(&self) {
+        if self
+            .shared
+            .vr_playback_active
+            .swap(false, Ordering::AcqRel)
+        {
+            *self.shared.vr_playback_player.lock() = None;
+            log::info!("[Lecture VR] Arrêt de la lecture DVR, retour au flux live.");
+        }
+    }
+
+    pub fn poll_vr_playback_frame(&self, dst: &mut Vec<u8>, last_seq: u64) -> Option<u64> {
+        if !self.is_vr_playback_active() {
+            return None;
+        }
+        let mut guard = self.shared.vr_playback_player.lock();
+        let player = guard.as_mut()?;
+        player.poll_bus();
+        player.copy_frame_if_newer(dst, last_seq)
+    }
+
+    pub fn vr_playback_hud_data(&self) -> Option<VrPlaybackHudData> {
+        if !self.is_vr_playback_active() {
+            return None;
+        }
+        let guard = self.shared.vr_playback_player.lock();
+        let player = guard.as_ref()?;
+        let (pos, dur) = player.position_and_duration_secs();
+        let subtitle = player
+            .active_subtitle(pos)
+            .map(StackStr::<80>::from_truncated)
+            .unwrap_or_default();
+        Some(VrPlaybackHudData {
+            filename: StackStr::<32>::from_truncated(player.filename()),
+            subtitle,
+            pos_secs: pos.max(0.0) as u32,
+            dur_secs: dur.max(0.0) as u32,
+            paused: player.is_paused(),
+            eos: player.is_eos(),
+        })
+    }
+
     pub fn is_vr_menu_open(&self) -> bool {
-        self.shared.vr_menu_state.lock().open
+        self.shared.vr_menu_state.lock().open || self.is_vr_playback_active()
     }
 
     pub fn is_test_pattern_enabled(&self) -> bool {
@@ -550,6 +612,12 @@ impl EngineControlHandle {
     }
 
     pub fn toggle_vr_menu(&self) -> bool {
+        if self.is_vr_playback_active() {
+            self.stop_vr_playback();
+            self.shared.vr_menu_state.lock().open = false;
+            log::info!("[Menu VR] Lecture arrêtée et menu fermé");
+            return false;
+        }
         let active_name = self
             .shared
             .persisted_cfg
@@ -575,6 +643,16 @@ impl EngineControlHandle {
     }
 
     pub fn vr_menu_back(&self) -> bool {
+        if self.is_vr_playback_active() {
+            self.stop_vr_playback();
+            let mut st = self.shared.vr_menu_state.lock();
+            st.open = true;
+            st.page = VrMenuPage::Recordings;
+            st.rec_delete_mode = false;
+            st.rec_delete_confirm = None;
+            st.set_feedback("LECTURE ARRETEE", false);
+            return true;
+        }
         let still_open = self.shared.vr_menu_state.lock().back();
         if !still_open {
             log::info!("[Menu VR] Fermé");
@@ -588,14 +666,29 @@ impl EngineControlHandle {
     }
 
     pub fn vr_menu_move(&self, delta: isize) {
+        if self.is_vr_playback_active() {
+            return;
+        }
         self.shared.vr_menu_state.lock().move_selection(delta);
     }
 
     pub fn vr_menu_activate(&self) {
+        if self.is_vr_playback_active() {
+            if let Some(ref mut player) = *self.shared.vr_playback_player.lock() {
+                player.toggle_play_pause();
+            }
+            return;
+        }
         self.vr_menu_action(1, true);
     }
 
     pub fn vr_menu_adjust(&self, delta: i32) {
+        if self.is_vr_playback_active() {
+            if let Some(ref mut player) = *self.shared.vr_playback_player.lock() {
+                player.seek_relative_secs(if delta >= 0 { 10.0 } else { -10.0 });
+            }
+            return;
+        }
         self.vr_menu_action(delta, false);
     }
 
@@ -1132,20 +1225,63 @@ impl EngineControlHandle {
                 st.set_feedback(format!("{} FICHIER(S)", count), false);
             }
             (VrMenuPage::Recordings, row_idx) => {
-                if !is_activate || row_idx < VR_MENU_REC_HEADER_COUNT {
+                if row_idx < VR_MENU_REC_HEADER_COUNT {
                     return;
                 }
                 let rec_idx = row_idx - VR_MENU_REC_HEADER_COUNT;
-                let maybe_action = {
+                // Gauche / Droite : basculer entre LIRE et SUPPR sur le fichier sélectionné
+                if !is_activate {
                     let mut st = self.shared.vr_menu_state.lock();
+                    if st.recordings.get(rec_idx).is_some() {
+                        st.rec_delete_mode = !st.rec_delete_mode;
+                        st.rec_delete_confirm = None;
+                    }
+                    return;
+                }
+
+                let (entry, delete_mode) = {
+                    let st = self.shared.vr_menu_state.lock();
                     let Some(entry) = st.recordings.get(rec_idx).cloned() else {
                         return;
                     };
+                    (entry, st.rec_delete_mode)
+                };
+
+                if !delete_mode {
+                    // Mode LIRE : lancer la lecture directement dans le casque VR
+                    if self.is_vehicle_armed_now() {
+                        self.shared
+                            .vr_menu_state
+                            .lock()
+                            .set_feedback("DESARMER D'ABORD!", true);
+                        return;
+                    }
+                    match self.start_vr_playback(&entry.path) {
+                        Ok(()) => {
+                            let mut st = self.shared.vr_menu_state.lock();
+                            st.open = false;
+                            st.feedback = None;
+                        }
+                        Err(e) => {
+                            log::warn!("[Lecture VR] Échec ouverture {:?} : {}", entry.path, e);
+                            self.shared
+                                .vr_menu_state
+                                .lock()
+                                .set_feedback("ECHEC LECTURE DVR!", true);
+                        }
+                    }
+                    return;
+                }
+
+                // Mode SUPPR : double confirmation sécurisée
+                let maybe_delete = {
+                    let mut st = self.shared.vr_menu_state.lock();
                     if entry.is_active {
                         st.set_feedback("ENREGISTREMENT ACTIF!", true);
                         None
                     } else if st.rec_delete_confirm_pending(&entry.path) {
                         st.rec_delete_confirm = None;
+                        st.rec_delete_mode = false;
                         Some(entry)
                     } else {
                         st.rec_delete_confirm =
@@ -1154,7 +1290,7 @@ impl EngineControlHandle {
                         None
                     }
                 };
-                if let Some(entry) = maybe_action {
+                if let Some(entry) = maybe_delete {
                     let res = delete_recording(&entry);
                     let (dvr_dir, active_dvr) = self.current_dvr_dir_and_active();
                     let mut st = self.shared.vr_menu_state.lock();
@@ -1207,6 +1343,9 @@ impl EngineControlHandle {
     }
 
     pub fn vr_menu_render_data(&self) -> Option<VrMenuRenderData> {
+        if self.is_vr_playback_active() {
+            return None;
+        }
         let st = self.shared.vr_menu_state.lock();
         if !st.open {
             return None;
@@ -1226,6 +1365,7 @@ impl EngineControlHandle {
         let rec_total_size =
             StackStr::<16>::from_truncated(&format_file_size(total_rec_bytes).to_ascii_uppercase());
         let rec_scroll = st.rec_scroll.min(u16::MAX as usize) as u16;
+        let rec_delete_mode = st.rec_delete_mode;
         let mut rec_items = [VrMenuRecordingItem::default(); VR_MENU_REC_SLOTS];
         let mut rec_visible_count = 0u8;
         if page == VrMenuPage::Recordings {
@@ -1353,6 +1493,7 @@ impl EngineControlHandle {
             rec_total_size,
             rec_scroll,
             rec_visible_count,
+            rec_delete_mode,
             rec_items,
         })
     }

@@ -1,3 +1,4 @@
+use crate::dvr::{parse_srt_content, SrtCue};
 use anyhow::{anyhow, Context, Result};
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -8,66 +9,6 @@ use parking_lot::Mutex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SrtCue {
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub text: String,
-}
-
-/// Parse un horodatage SubRip `HH:MM:SS,mmm` (ou `.mmm`) en millisecondes.
-pub fn parse_srt_timestamp_ms(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    let (hms, ms_str) = trimmed
-        .split_once(',')
-        .or_else(|| trimmed.split_once('.'))?;
-    let mut parts = hms.split(':');
-    let h: u64 = parts.next()?.trim().parse().ok()?;
-    let m: u64 = parts.next()?.trim().parse().ok()?;
-    let s: u64 = parts.next()?.trim().parse().ok()?;
-    let ms: u64 = ms_str.trim().parse().ok()?;
-    Some(h * 3_600_000 + m * 60_000 + s * 1_000 + ms)
-}
-
-/// Parse un contenu `.srt` en liste de sous-titres horodatés.
-pub fn parse_srt_content(content: &str) -> Vec<SrtCue> {
-    let mut cues = Vec::new();
-    let normalized = content.replace("\r\n", "\n");
-    for block in normalized.split("\n\n") {
-        let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
-        let Some(first) = lines.next() else {
-            continue;
-        };
-        // La première ligne peut être un numéro de séquence ou directement le timing
-        let timing_line = if first.contains("-->") {
-            first
-        } else {
-            match lines.next() {
-                Some(l) if l.contains("-->") => l,
-                _ => continue,
-            }
-        };
-        let Some((start_s, end_s)) = timing_line.split_once("-->") else {
-            continue;
-        };
-        let (Some(start_ms), Some(end_ms)) = (
-            parse_srt_timestamp_ms(start_s),
-            parse_srt_timestamp_ms(end_s),
-        ) else {
-            continue;
-        };
-        let text: String = lines.collect::<Vec<_>>().join(" | ");
-        if !text.is_empty() {
-            cues.push(SrtCue {
-                start_ms,
-                end_ms,
-                text,
-            });
-        }
-    }
-    cues
-}
 
 /// Formate une durée en secondes en `MM:SS` ou `H:MM:SS`.
 pub fn format_playback_time(secs: f64) -> String {
@@ -410,9 +351,9 @@ mod tests {
 
     #[test]
     fn test_parse_srt_timestamp_and_cues() {
-        assert_eq!(parse_srt_timestamp_ms("00:00:00,000"), Some(0));
-        assert_eq!(parse_srt_timestamp_ms("01:02:03,456"), Some(3_723_456));
-        assert_eq!(parse_srt_timestamp_ms("00:00:12.500"), Some(12_500));
+        assert_eq!(crate::dvr::parse_srt_timestamp_ms("00:00:00,000"), Some(0));
+        assert_eq!(crate::dvr::parse_srt_timestamp_ms("01:02:03,456"), Some(3_723_456));
+        assert_eq!(crate::dvr::parse_srt_timestamp_ms("00:00:12.500"), Some(12_500));
 
         let srt = "1\n00:00:01,000 --> 00:00:03,500\nBAT 15.2V | LQ 99%\n\n\
                    2\n00:00:04,000 --> 00:00:06,000\nSPD 24 km/h\nG2 ARMED\n";

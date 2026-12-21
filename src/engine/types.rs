@@ -3,7 +3,7 @@ use crate::audio_alerts::AudioAlertEngine;
 use crate::config::AppConfig;
 use crate::controller::{ControlSource, GearSpeedLimits, SteamControllerState};
 use crate::dome_projection::{ProjectionMode, VrLockMode};
-use crate::dvr::{DvrContainer, DvrMode, ReplayRingBuffer};
+use crate::dvr::{DvrContainer, DvrMode, ReplayRingBuffer, VrDvrPlayer};
 use crate::g29_bridge::G29State;
 use crate::nomad_elrs::HeadPoseSample;
 use crate::telemetry_osd::TelemetryState;
@@ -179,6 +179,9 @@ pub struct EngineSharedState {
     pub battery_params: Arc<Mutex<(u8, f32, f32)>>,
     /// Moteur d'alertes audio PCM non-bloquant (GStreamer `appsrc ! autoaudiosink`)
     pub audio_alerts: Arc<AudioAlertEngine>,
+    /// Lecteur vidéo DVR actif dans le casque VR (remplace temporairement le flux live)
+    pub vr_playback_player: Arc<Mutex<Option<VrDvrPlayer>>>,
+    pub vr_playback_active: Arc<AtomicBool>,
 }
 
 
