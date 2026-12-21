@@ -287,6 +287,22 @@ self.render_settings_card(
                                                 .clamp(0.55, 1.0);
                                         },
                                         cx,
+                                    ))
+                                    .child(self.render_optical_stepper_row(
+                                        "opt_osd_bg_opacity",
+                                        "Opacité Fond OSD",
+                                        if self.cfg.osd_bg_opacity_pct == 0 {
+                                            "OFF".to_string()
+                                        } else {
+                                            format!("{}%", self.cfg.osd_bg_opacity_pct.min(100))
+                                        },
+                                        |cfg, step| {
+                                            let next = (cfg.osd_bg_opacity_pct as i32
+                                                + (step as i32) * 10)
+                                                .clamp(0, 100);
+                                            cfg.osd_bg_opacity_pct = next as u8;
+                                        },
+                                        cx,
                                     )),
                             )),
                     )
@@ -654,11 +670,13 @@ self.render_settings_card(
                             .child(
                                 div()
                                     .flex()
+                                    .gap_2()
                                     .pt_1()
                                     .child(
                                         div()
                                             .id("btn_toggle_dvr_card")
                                             .flex_1()
+                                            .px_2()
                                             .py_1p5()
                                             .bg(if self.dvr_recording { rgb(COLOR_RED) } else { rgb(COLOR_SURFACE_CARD) })
                                             .border_1()
@@ -677,10 +695,30 @@ self.render_settings_card(
                                                 cx.notify();
                                             }))
                                             .child(if self.dvr_recording {
-                                                "⏹ Arrêter l'enregistrement DVR"
+                                                "⏹ Arrêter DVR"
                                             } else {
-                                                "🔴 Démarrer l'enregistrement DVR"
+                                                "🔴 Démarrer DVR"
                                             }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn_open_recordings_from_dvr_card")
+                                            .px_3()
+                                            .py_1p5()
+                                            .bg(rgb(0x132738))
+                                            .border_1()
+                                            .border_color(rgb(COLOR_CYAN))
+                                            .rounded_md()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(COLOR_CYAN))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_tab = crate::ui::ActiveTab::Recordings;
+                                                this.refresh_recordings();
+                                                cx.notify();
+                                            }))
+                                            .child("🎬 Enregistrements"),
                                     ),
                             ),
                     )

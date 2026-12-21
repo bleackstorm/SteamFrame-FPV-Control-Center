@@ -54,30 +54,38 @@ impl<const N: usize> std::fmt::Write for StackStr<N> {
 pub enum VrMenuPage {
     #[default]
     Main,
-    Advanced,
+    Display,
+    Driving,
     Recordings,
+    System,
 }
 
 impl VrMenuPage {
     pub const fn item_count(self) -> usize {
         match self {
             Self::Main => VR_MENU_MAIN_COUNT,
-            Self::Advanced => VR_MENU_ADV_COUNT,
+            Self::Display => VR_MENU_DISPLAY_COUNT,
+            Self::Driving => VR_MENU_DRIVING_COUNT,
             Self::Recordings => VR_MENU_REC_COUNT,
+            Self::System => VR_MENU_SYSTEM_COUNT,
         }
     }
 }
 
-/// Nombre d'entrées dans le menu principal minimaliste VR (actions essentielles).
-pub const VR_MENU_MAIN_COUNT: usize = 12;
-/// Nombre d'entrées dans le sous-menu Avancé VR.
-pub const VR_MENU_ADV_COUNT: usize = 15;
+/// Nombre d'entrées dans le menu principal VR (accès rapide + catégories).
+pub const VR_MENU_MAIN_COUNT: usize = 9;
+/// Nombre d'entrées dans le sous-menu Affichage & OSD VR.
+pub const VR_MENU_DISPLAY_COUNT: usize = 11;
+/// Nombre d'entrées dans le sous-menu Pilotage, Optique & Radio VR.
+pub const VR_MENU_DRIVING_COUNT: usize = 9;
 /// Nombre d'actions fixes en tête de la page Enregistrements VR.
 pub const VR_MENU_REC_HEADER_COUNT: usize = 4;
 /// Nombre maximal de fichiers visibles simultanément dans la page Enregistrements VR.
 pub const VR_MENU_REC_SLOTS: usize = 6;
 /// Nombre maximal de lignes dans la page Enregistrements VR.
 pub const VR_MENU_REC_COUNT: usize = VR_MENU_REC_HEADER_COUNT + VR_MENU_REC_SLOTS;
+/// Nombre d'entrées dans le sous-menu Système & Calibration VR.
+pub const VR_MENU_SYSTEM_COUNT: usize = 4;
 
 /// Entrée d'enregistrement zéro-allocation (`Copy`) pour la sous-page Enregistrements VR.
 #[derive(Debug, Clone, Copy, Default)]
@@ -109,6 +117,7 @@ pub struct VrMenuRenderData {
     pub screen_offset_x_deg: f32,
     pub screen_offset_y_deg: f32,
     pub vr_osd_scale_pct: u8,
+    pub osd_bg_opacity_pct: u8,
     pub test_pattern_on: bool,
     pub lens_k1: f32,
     pub camera_fov_deg: f32,
@@ -145,6 +154,8 @@ pub struct OsdExtraOptions {
     pub sc_battery: Option<(u8, bool)>,
     /// Batterie interne du casque Steam Frame / hôte `(pourcentage 0..=100, en_charge)`
     pub host_battery: Option<(u8, bool)>,
+    /// Opacité du fond semi-transparent derrière les textes OSD (`0` = transparent, `100` = opaque).
+    pub osd_bg_opacity_pct: u8,
 }
 
 impl Default for OsdExtraOptions {
@@ -160,6 +171,7 @@ impl Default for OsdExtraOptions {
             video_dropped: 0,
             sc_battery: None,
             host_battery: None,
+            osd_bg_opacity_pct: 0,
         }
     }
 }
@@ -175,6 +187,7 @@ impl OsdOverlay {
         heading_deg: f32,
         y: i32,
         scale: u32,
+        bg_opacity_pct: u8,
     ) {
         let cx = width as i32 / 2;
         let norm_hdg = if heading_deg.is_finite() {
@@ -197,7 +210,17 @@ impl OsdOverlay {
         let _ = write!(hdg_buf, "{:03}° {}", norm_hdg.round() as i32, card_label);
         let char_count = hdg_buf.as_str().chars().count() as i32;
         let hx = cx - ((char_count * 6 * scale as i32) / 2);
-        Self::draw_text(rgba, width, height, hx, y, hdg_buf.as_str(), scale, [210, 230, 255, 240]);
+        Self::draw_text_with_bg(
+            rgba,
+            width,
+            height,
+            hx,
+            y,
+            hdg_buf.as_str(),
+            scale,
+            [210, 230, 255, 240],
+            bg_opacity_pct,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -218,6 +241,7 @@ impl OsdOverlay {
         extra: &OsdExtraOptions,
     ) {
         let scale = (height / 360).max(2);
+        let bg_op = extra.osd_bg_opacity_pct.min(100);
 
         // Indicateur d'enregistrement DVR en direct
         if dvr_recording {
@@ -225,7 +249,17 @@ impl OsdOverlay {
             let secs = dvr_elapsed_secs % 60;
             let mut rec_buf = StackStr::<32>::new();
             let _ = write!(rec_buf, "* REC {:02}:{:02}", mins, secs);
-            Self::draw_text(rgba, width, height, 32, 12, rec_buf.as_str(), scale, [255, 45, 45, 255]);
+            Self::draw_text_with_bg(
+                rgba,
+                width,
+                height,
+                32,
+                12,
+                rec_buf.as_str(),
+                scale,
+                [255, 45, 45, 255],
+                bg_op,
+            );
         }
 
         // État de la connexion télémétrie (Attente / Perte) OU Ruban de Cap en haut-centre (sans superposition)
@@ -234,7 +268,7 @@ impl OsdOverlay {
         if telem.packets_received == 0 {
             let wait_text = "WAIT TELEM";
             let wx = (width as i32 / 2) - ((wait_text.chars().count() as i32 * 6 * scale as i32) / 2);
-            Self::draw_text(
+            Self::draw_text_with_bg(
                 rgba,
                 width,
                 height,
@@ -243,11 +277,12 @@ impl OsdOverlay {
                 wait_text,
                 scale,
                 [255, 210, 50, 255],
+                bg_op,
             );
         } else if !telem.is_live() {
             let lost_text = "! TELEM LOST !";
             let lx = (width as i32 / 2) - ((lost_text.chars().count() as i32 * 6 * scale as i32) / 2);
-            Self::draw_text(
+            Self::draw_text_with_bg(
                 rgba,
                 width,
                 height,
@@ -256,6 +291,7 @@ impl OsdOverlay {
                 lost_text,
                 scale,
                 [255, 60, 60, 255],
+                bg_op,
             );
             // Mode « Véhicule Perdu » : afficher immédiatement la dernière position GPS valide connue
             if extra.show_gps {
@@ -264,7 +300,7 @@ impl OsdOverlay {
                     let _ = write!(last_gps_buf, "LAST GPS {:.5},{:.5} ({}S)", lat, lon, sats);
                     let gx = (width as i32 / 2)
                         - ((last_gps_buf.as_str().chars().count() as i32 * 6 * scale as i32) / 2);
-                    Self::draw_text(
+                    Self::draw_text_with_bg(
                         rgba,
                         width,
                         height,
@@ -273,6 +309,7 @@ impl OsdOverlay {
                         last_gps_buf.as_str(),
                         scale,
                         [255, 200, 50, 255],
+                        bg_op,
                     );
                 }
             }
@@ -284,6 +321,7 @@ impl OsdOverlay {
                 telem.drone_heading_deg,
                 top_center_y,
                 scale,
+                bg_op,
             );
         }
 
@@ -333,7 +371,17 @@ impl OsdOverlay {
                 telem.battery_voltage_v, telem.battery_current_a
             );
         }
-        Self::draw_text(rgba, width, height, 32, 28, bat_buf.as_str(), scale, bat_color);
+        Self::draw_text_with_bg(
+            rgba,
+            width,
+            height,
+            32,
+            28,
+            bat_buf.as_str(),
+            scale,
+            bat_color,
+            bg_op,
+        );
 
         // Ligne GPS / Mode de vol CRSF + Flèche Home & distance (si activée et disponible)
         if extra.show_gps && (!telem.flight_mode.is_empty() || telem.gps_sats > 0) {
@@ -346,7 +394,17 @@ impl OsdOverlay {
                 let _ = write!(gps_buf, "GPS SAT {}", telem.gps_sats);
             }
             let gps_y = 28 + (9 * scale as i32);
-            Self::draw_text(rgba, width, height, 32, gps_y, gps_buf.as_str(), scale, [190, 225, 255, 245]);
+            Self::draw_text_with_bg(
+                rgba,
+                width,
+                height,
+                32,
+                gps_y,
+                gps_buf.as_str(),
+                scale,
+                [190, 225, 255, 245],
+                bg_op,
+            );
 
             if let Some((dist_m, rel_deg)) = telem.home_vector() {
                 let home_y = gps_y + (9 * scale as i32);
@@ -359,7 +417,7 @@ impl OsdOverlay {
                 } else {
                     let _ = write!(home_buf, "HOME {:4.0}M", dist_m);
                 }
-                Self::draw_text(
+                Self::draw_text_with_bg(
                     rgba,
                     width,
                     height,
@@ -368,6 +426,7 @@ impl OsdOverlay {
                     home_buf.as_str(),
                     scale,
                     [120, 255, 190, 250],
+                    bg_op,
                 );
             }
         }
@@ -382,7 +441,17 @@ impl OsdOverlay {
         let mut link_buf = StackStr::<48>::new();
         let _ = write!(link_buf, "LQ {:3}%  RSSI {:3}DBM", telem.link_quality_pct, telem.rssi_dbm);
         let right_x = width.saturating_sub((link_buf.as_str().chars().count() as u32) * 6 * scale + 32) as i32;
-        Self::draw_text(rgba, width, height, right_x, 28, link_buf.as_str(), scale, lq_color);
+        Self::draw_text_with_bg(
+            rgba,
+            width,
+            height,
+            right_x,
+            28,
+            link_buf.as_str(),
+            scale,
+            lq_color,
+            bg_op,
+        );
 
         // Ligne compacte de métriques lien vidéo (FPS / Jitter / Drops)
         if extra.show_video_stats && extra.video_fps > 0.5 {
@@ -399,7 +468,7 @@ impl OsdOverlay {
             } else {
                 [150, 220, 200, 240]
             };
-            Self::draw_text(rgba, width, height, vx, vy, vid_buf.as_str(), scale, vid_col);
+            Self::draw_text_with_bg(rgba, width, height, vx, vy, vid_buf.as_str(), scale, vid_col, bg_op);
         }
 
         if extra.show_video_stats && g29.vrx.is_live() {
@@ -455,7 +524,17 @@ impl OsdOverlay {
             } else {
                 [130, 225, 255, 240]
             };
-            Self::draw_text(rgba, width, height, rx, ry, vrx_buf.as_str(), scale, vrx_col);
+            Self::draw_text_with_bg(
+                rgba,
+                width,
+                height,
+                rx,
+                ry,
+                vrx_buf.as_str(),
+                scale,
+                vrx_col,
+                bg_op,
+            );
         }
 
         let radar_top = top_center_bottom + 6;
@@ -477,7 +556,7 @@ impl OsdOverlay {
             head_pan_deg, head_tilt_deg, head_roll_deg
         );
         let ht_x = (width as i32 / 2) - ((ht_buf.as_str().chars().count() as i32 * 6 * scale as i32) / 2);
-        Self::draw_text(
+        Self::draw_text_with_bg(
             rgba,
             width,
             height,
@@ -486,6 +565,7 @@ impl OsdOverlay {
             ht_buf.as_str(),
             scale,
             [230, 240, 255, 255],
+            bg_op,
         );
 
         Self::draw_artificial_horizon(
@@ -513,14 +593,24 @@ impl OsdOverlay {
             let ix = (width as i32 / 2)
                 - ((inc_buf.as_str().chars().count() as i32 * 6 * scale as i32) / 2);
             let iy = (height as i32 / 2) + 52;
-            Self::draw_text(rgba, width, height, ix, iy, inc_buf.as_str(), scale, inc_color);
+            Self::draw_text_with_bg(
+                rgba,
+                width,
+                height,
+                ix,
+                iy,
+                inc_buf.as_str(),
+                scale,
+                inc_color,
+                bg_op,
+            );
         }
 
         let bottom_y = height.saturating_sub(28 + 8 * scale) as i32;
         let spd_kmh = telem.groundspeed_ms * 3.6;
         let mut left_bottom_buf = StackStr::<48>::new();
         let _ = write!(left_bottom_buf, "SPD {:4.1}KM/H   THR {:3}%", spd_kmh, telem.throttle_pct);
-        Self::draw_text(
+        Self::draw_text_with_bg(
             rgba,
             width,
             height,
@@ -529,6 +619,7 @@ impl OsdOverlay {
             left_bottom_buf.as_str(),
             scale,
             [240, 240, 240, 255],
+            bg_op,
         );
 
         let mut right_bottom_buf = StackStr::<64>::new();
@@ -538,7 +629,7 @@ impl OsdOverlay {
             telem.altitude_m, telem.climb_ms, projection_label
         );
         let rb_x = width.saturating_sub((right_bottom_buf.as_str().len() as u32) * 6 * scale + 32) as i32;
-        Self::draw_text(
+        Self::draw_text_with_bg(
             rgba,
             width,
             height,
@@ -547,9 +638,10 @@ impl OsdOverlay {
             right_bottom_buf.as_str(),
             scale,
             [240, 240, 240, 255],
+            bg_op,
         );
 
-        Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y);
+        Self::draw_g29_hud(rgba, width, height, g29, scale, bottom_y, bg_op);
         Self::draw_station_batteries_hud(
             rgba,
             width,
@@ -558,6 +650,7 @@ impl OsdOverlay {
             bottom_y,
             extra.host_battery,
             extra.sc_battery,
+            bg_op,
         );
     }
 
@@ -642,6 +735,16 @@ impl OsdOverlay {
         );
     }
 
+    fn write_mini_bar<const N: usize>(buf: &mut StackStr<N>, pct: u8) {
+        let clamped = pct.min(100);
+        let filled = ((clamped as usize) * 6 + 50) / 100;
+        let _ = write!(buf, "[");
+        for i in 0..6 {
+            let _ = write!(buf, "{}", if i < filled { '#' } else { '-' });
+        }
+        let _ = write!(buf, "] {:3}%", clamped);
+    }
+
     /// Dessine le Menu Minimaliste VR superposé (navigable au Volant G29, Steam Controller et Contrôleurs OpenXR).
     pub fn render_vr_menu(
         rgba: &mut [u8],
@@ -652,7 +755,7 @@ impl OsdOverlay {
         let scale = (height / 360).max(1);
         let s = scale as i32;
         let char_w = 6 * s;
-        let row_h = 12 * s;
+        let row_h = 13 * s;
         let item_count = match menu.page {
             VrMenuPage::Recordings => {
                 VR_MENU_REC_HEADER_COUNT + (menu.rec_visible_count as usize).clamp(1, VR_MENU_REC_SLOTS)
@@ -660,8 +763,8 @@ impl OsdOverlay {
             _ => menu.page.item_count(),
         };
 
-        let panel_w = (304 * s).min(width as i32 - 16).max(180);
-        let header_h = 18 * s;
+        let panel_w = (336 * s).min(width as i32 - 16).max(200);
+        let header_h = 28 * s;
         let footer_h = 20 * s;
         let panel_h = (header_h + (item_count as i32 * row_h) + footer_h)
             .min(height as i32 - 12);
@@ -672,7 +775,7 @@ impl OsdOverlay {
         // 1. Fond assombri translucide haute lisibilité (assombrissement 75% + teinte cockpit bleu nuit)
         Self::darken_rect(rgba, width, height, px0, py0, panel_w, panel_h, [6, 10, 18]);
 
-        // Bandeau titre supérieur
+        // Bandeau titre + onglets supérieur
         Self::fill_rect(
             rgba,
             width,
@@ -681,7 +784,29 @@ impl OsdOverlay {
             py0 + 1,
             panel_w - 2,
             header_h - 2,
-            [12, 28, 46, 255],
+            [12, 26, 44, 255],
+        );
+
+        // Séparateur fin sous l'en-tête et au-dessus du pied
+        Self::fill_rect(
+            rgba,
+            width,
+            height,
+            px0 + 4,
+            py0 + header_h - 1,
+            panel_w - 8,
+            1,
+            [35, 95, 135, 255],
+        );
+        Self::fill_rect(
+            rgba,
+            width,
+            height,
+            px0 + 4,
+            py0 + panel_h - footer_h,
+            panel_w - 8,
+            1,
+            [25, 65, 95, 255],
         );
 
         // Double bordure cyan lumineuse
@@ -706,13 +831,16 @@ impl OsdOverlay {
             [25, 75, 110, 255],
         );
 
-        let mut title_buf = StackStr::<40>::new();
+        let mut title_buf = StackStr::<44>::new();
         match menu.page {
             VrMenuPage::Main => {
-                let _ = write!(title_buf, "[ STEAMFRAME VR v{} ]", menu.app_version);
+                let _ = write!(title_buf, "STEAMFRAME VR v{}", menu.app_version);
             }
-            VrMenuPage::Advanced => {
-                let _ = write!(title_buf, "[ MENU VR AVANCE v{} ]", menu.app_version);
+            VrMenuPage::Display => {
+                let _ = write!(title_buf, "AFFICHAGE & OSD");
+            }
+            VrMenuPage::Driving => {
+                let _ = write!(title_buf, "PILOTAGE & RADIO");
             }
             VrMenuPage::Recordings => {
                 if menu.rec_total_count > VR_MENU_REC_SLOTS as u16 && menu.rec_visible_count > 0 {
@@ -721,16 +849,15 @@ impl OsdOverlay {
                         .min(menu.rec_total_count as usize);
                     let _ = write!(
                         title_buf,
-                        "[ ENREGISTREMENTS {}-{}/{} ]",
+                        "ENREGISTREMENTS {}-{}/{}",
                         first, last, menu.rec_total_count
                     );
                 } else {
-                    let _ = write!(
-                        title_buf,
-                        "[ ENREGISTREMENTS ({}) ]",
-                        menu.rec_total_count
-                    );
+                    let _ = write!(title_buf, "ENREGISTREMENTS ({})", menu.rec_total_count);
                 }
+            }
+            VrMenuPage::System => {
+                let _ = write!(title_buf, "SYSTEME & CALIBRATION");
             }
         }
         let title = title_buf.as_str();
@@ -740,11 +867,39 @@ impl OsdOverlay {
             width,
             height,
             title_x.max(px0 + 6),
-            py0 + 5 * s,
+            py0 + 4 * s,
             title,
             scale,
             [0, 235, 255, 255],
         );
+
+        // Barre d'onglets compacte (fil d'Ariane visuel)
+        let tabs: &[(VrMenuPage, &str)] = &[
+            (VrMenuPage::Main, "MENU"),
+            (VrMenuPage::Display, "AFFICH"),
+            (VrMenuPage::Driving, "PILOT"),
+            (VrMenuPage::Recordings, "DVR"),
+            (VrMenuPage::System, "SYST"),
+        ];
+        let total_tab_chars: i32 = tabs.iter().map(|(_, t)| t.len() as i32 + 4).sum();
+        let mut tab_x = px0 + (panel_w - total_tab_chars * char_w) / 2;
+        let tab_y = py0 + 16 * s;
+        for &(tp, lbl) in tabs {
+            let active = menu.page == tp;
+            let mut tb = StackStr::<12>::new();
+            if active {
+                let _ = write!(tb, "[{}]", lbl);
+            } else {
+                let _ = write!(tb, " {} ", lbl);
+            }
+            let col = if active {
+                [0, 235, 255, 255]
+            } else {
+                [110, 138, 168, 255]
+            };
+            Self::draw_text(rgba, width, height, tab_x.max(px0 + 6), tab_y, tb.as_str(), scale, col);
+            tab_x += (lbl.len() as i32 + 4) * char_w;
+        }
 
         let selected = menu.selected_idx % item_count;
 
@@ -755,15 +910,22 @@ impl OsdOverlay {
             }
             let is_sel = idx == selected;
             if is_sel {
-                let is_quit_row = menu.page == VrMenuPage::Main && idx == VR_MENU_MAIN_COUNT - 1;
+                let is_quit_row = (menu.page == VrMenuPage::Main && idx == VR_MENU_MAIN_COUNT - 1)
+                    || (menu.page == VrMenuPage::System && idx == VR_MENU_SYSTEM_COUNT - 1);
                 let is_rec_del_confirm = menu.page == VrMenuPage::Recordings
                     && idx >= VR_MENU_REC_HEADER_COUNT
                     && (idx - VR_MENU_REC_HEADER_COUNT) < (menu.rec_visible_count as usize)
                     && menu.rec_items[idx - VR_MENU_REC_HEADER_COUNT].delete_confirm;
-                let row_bg = if (is_quit_row && menu.quit_confirm_pending) || is_rec_del_confirm {
-                    [120, 24, 24, 255]
+                let danger = (is_quit_row && menu.quit_confirm_pending) || is_rec_del_confirm;
+                let row_bg = if danger {
+                    [115, 24, 24, 255]
                 } else {
-                    [20, 58, 86, 255]
+                    [20, 56, 84, 255]
+                };
+                let accent = if danger {
+                    [255, 75, 75, 255]
+                } else {
+                    [0, 235, 255, 255]
                 };
                 Self::fill_rect(
                     rgba,
@@ -775,6 +937,17 @@ impl OsdOverlay {
                     row_h - 1,
                     row_bg,
                 );
+                // Barre d'accent latérale gauche sur la ligne sélectionnée
+                Self::fill_rect(
+                    rgba,
+                    width,
+                    height,
+                    px0 + 4,
+                    ry,
+                    3 * s,
+                    row_h - 1,
+                    accent,
+                );
             }
 
             let mut label_buf = StackStr::<32>::new();
@@ -782,7 +955,7 @@ impl OsdOverlay {
             let prefix = if is_sel { "> " } else { "  " };
 
             let val_color = match (menu.page, idx) {
-                // --- PAGE PRINCIPALE MINIMALISTE (9 entrées) ---
+                // --- MENU PRINCIPAL (9 entrées claires) ---
                 (VrMenuPage::Main, 0) => {
                     let _ = write!(label_buf, "{}PROFIL VEHICULE", prefix);
                     let raw = menu.profile_name.as_str();
@@ -812,29 +985,6 @@ impl OsdOverlay {
                     [0, 235, 255, 255]
                 }
                 (VrMenuPage::Main, 3) => {
-                    let _ = write!(label_buf, "{}PROJECTION VR", prefix);
-                    let _ = write!(val_buf, "< {} >", menu.projection_label);
-                    [100, 225, 255, 255]
-                }
-                (VrMenuPage::Main, 4) => {
-                    let _ = write!(label_buf, "{}DISTANCE ECRAN", prefix);
-                    let _ = write!(val_buf, "< {:.1} M >", menu.screen_distance_m);
-                    [235, 240, 250, 255]
-                }
-                (VrMenuPage::Main, 5) => {
-                    let _ = write!(label_buf, "{}OSD TELEMETRIE", prefix);
-                    let _ = write!(
-                        val_buf,
-                        "{}",
-                        if menu.telemetry_osd_on { "< ON >" } else { "< OFF >" }
-                    );
-                    if menu.telemetry_osd_on {
-                        [90, 255, 130, 255]
-                    } else {
-                        [160, 175, 195, 255]
-                    }
-                }
-                (VrMenuPage::Main, 6) => {
                     let _ = write!(label_buf, "{}ENREGISTREUR DVR", prefix);
                     let _ = write!(
                         val_buf,
@@ -847,42 +997,33 @@ impl OsdOverlay {
                         [180, 190, 205, 255]
                     }
                 }
-                (VrMenuPage::Main, 7) => {
+                (VrMenuPage::Main, 4) => {
+                    let _ = write!(label_buf, "{}AFFICHAGE & OSD", prefix);
+                    let _ = write!(val_buf, "[ OUVRIR > ]");
+                    [110, 225, 255, 255]
+                }
+                (VrMenuPage::Main, 5) => {
+                    let _ = write!(label_buf, "{}PILOTAGE & RADIO", prefix);
+                    let _ = write!(val_buf, "[ OUVRIR > ]");
+                    [255, 195, 90, 255]
+                }
+                (VrMenuPage::Main, 6) => {
                     let _ = write!(label_buf, "{}ENREGISTREMENTS", prefix);
                     if menu.rec_total_count > 0 {
                         let _ = write!(val_buf, "[ {} > ]", menu.rec_total_count);
                     } else {
                         let _ = write!(val_buf, "[ OUVRIR > ]");
                     }
-                    [110, 235, 255, 255]
+                    [110, 255, 190, 255]
                 }
-                (VrMenuPage::Main, 8) => {
-                    let _ = write!(label_buf, "{}PASSTHROUGH VR", prefix);
-                    if !menu.passthrough_supported {
-                        let _ = write!(val_buf, "< N/A >");
-                        [140, 150, 165, 255]
-                    } else if menu.passthrough_on {
-                        let _ = write!(val_buf, "< ON >");
+                (VrMenuPage::Main, 7) => {
+                    let _ = write!(label_buf, "{}SYSTEME & MAJ", prefix);
+                    if menu.update_state_kind == 3 {
+                        let _ = write!(val_buf, "{}", menu.update_label.as_str());
                         [0, 235, 255, 255]
                     } else {
-                        let _ = write!(val_buf, "< OFF >");
-                        [160, 175, 195, 255]
-                    }
-                }
-                (VrMenuPage::Main, 9) => {
-                    let _ = write!(label_buf, "{}REGLAGES AVANCES", prefix);
-                    let _ = write!(val_buf, "[ OUVRIR > ]");
-                    [160, 215, 255, 255]
-                }
-                (VrMenuPage::Main, 10) => {
-                    let _ = write!(label_buf, "{}MISE A JOUR", prefix);
-                    let _ = write!(val_buf, "{}", menu.update_label.as_str());
-                    match menu.update_state_kind {
-                        1 => [255, 210, 80, 255],
-                        2 => [90, 255, 130, 255],
-                        3 => [0, 235, 255, 255],
-                        4 => [255, 90, 90, 255],
-                        _ => [180, 195, 215, 255],
+                        let _ = write!(val_buf, "[ OUVRIR > ]");
+                        [165, 200, 235, 255]
                     }
                 }
                 (VrMenuPage::Main, _) => {
@@ -895,23 +1036,33 @@ impl OsdOverlay {
                         [255, 130, 120, 255]
                     }
                 }
-                // --- SOUS-MENU AVANCÉ (13 entrées) ---
-                (VrMenuPage::Advanced, 0) => {
+                // --- SOUS-MENU AFFICHAGE & OSD (11 entrées) ---
+                (VrMenuPage::Display, 0) => {
                     let _ = write!(label_buf, "{}< RETOUR MENU", prefix);
                     let _ = write!(val_buf, "[ B / RETOUR ]");
                     [0, 235, 255, 255]
                 }
-                (VrMenuPage::Advanced, 1) => {
+                (VrMenuPage::Display, 1) => {
+                    let _ = write!(label_buf, "{}PROJECTION VR", prefix);
+                    let _ = write!(val_buf, "< {} >", menu.projection_label);
+                    [100, 225, 255, 255]
+                }
+                (VrMenuPage::Display, 2) => {
                     let _ = write!(label_buf, "{}ANCRAGE VR", prefix);
                     let _ = write!(val_buf, "< {} >", menu.vr_lock_label);
                     [100, 225, 255, 255]
                 }
-                (VrMenuPage::Advanced, 2) => {
-                    let _ = write!(label_buf, "{}AMORTI SMOOTH", prefix);
-                    let _ = write!(val_buf, "< {}% >", menu.vr_hud_smoothing_pct);
+                (VrMenuPage::Display, 3) => {
+                    let _ = write!(label_buf, "{}DISTANCE ECRAN", prefix);
+                    let _ = write!(val_buf, "< {:.1} M >", menu.screen_distance_m);
                     [235, 240, 250, 255]
                 }
-                (VrMenuPage::Advanced, 3) => {
+                (VrMenuPage::Display, 4) => {
+                    let _ = write!(label_buf, "{}AMORTI SMOOTH", prefix);
+                    Self::write_mini_bar(&mut val_buf, menu.vr_hud_smoothing_pct);
+                    [235, 240, 250, 255]
+                }
+                (VrMenuPage::Display, 5) => {
                     let _ = write!(label_buf, "{}POSITION Y (H/B)", prefix);
                     let y = menu.screen_offset_y_deg.round() as i32;
                     if y > 0 {
@@ -925,7 +1076,7 @@ impl OsdOverlay {
                         [235, 240, 250, 255]
                     }
                 }
-                (VrMenuPage::Advanced, 4) => {
+                (VrMenuPage::Display, 6) => {
                     let _ = write!(label_buf, "{}POSITION X (G/D)", prefix);
                     let x = menu.screen_offset_x_deg.round() as i32;
                     if x > 0 {
@@ -939,25 +1090,54 @@ impl OsdOverlay {
                         [235, 240, 250, 255]
                     }
                 }
-                (VrMenuPage::Advanced, 5) => {
-                    let _ = write!(label_buf, "{}TAILLE OSD", prefix);
-                    let _ = write!(val_buf, "< {}% >", menu.vr_osd_scale_pct);
-                    [100, 225, 255, 255]
-                }
-                (VrMenuPage::Advanced, 6) => {
-                    let _ = write!(label_buf, "{}MIRE DE TEST", prefix);
+                (VrMenuPage::Display, 7) => {
+                    let _ = write!(label_buf, "{}OSD TELEMETRIE", prefix);
                     let _ = write!(
                         val_buf,
                         "{}",
-                        if menu.test_pattern_on { "< ON >" } else { "< OFF >" }
+                        if menu.telemetry_osd_on { "< ON >" } else { "< OFF >" }
                     );
-                    if menu.test_pattern_on {
+                    if menu.telemetry_osd_on {
                         [90, 255, 130, 255]
                     } else {
                         [160, 175, 195, 255]
                     }
                 }
-                (VrMenuPage::Advanced, 7) => {
+                (VrMenuPage::Display, 8) => {
+                    let _ = write!(label_buf, "{}TAILLE OSD", prefix);
+                    Self::write_mini_bar(&mut val_buf, menu.vr_osd_scale_pct);
+                    [110, 255, 175, 255]
+                }
+                (VrMenuPage::Display, 9) => {
+                    let _ = write!(label_buf, "{}FOND OSD", prefix);
+                    if menu.osd_bg_opacity_pct == 0 {
+                        let _ = write!(val_buf, "< OFF >");
+                        [160, 175, 195, 255]
+                    } else {
+                        Self::write_mini_bar(&mut val_buf, menu.osd_bg_opacity_pct);
+                        [100, 225, 255, 255]
+                    }
+                }
+                (VrMenuPage::Display, _) => {
+                    let _ = write!(label_buf, "{}PASSTHROUGH VR", prefix);
+                    if !menu.passthrough_supported {
+                        let _ = write!(val_buf, "< N/A >");
+                        [140, 150, 165, 255]
+                    } else if menu.passthrough_on {
+                        let _ = write!(val_buf, "< ON >");
+                        [0, 235, 255, 255]
+                    } else {
+                        let _ = write!(val_buf, "< OFF >");
+                        [160, 175, 195, 255]
+                    }
+                }
+                // --- SOUS-MENU PILOTAGE, OPTIQUE & RADIO (9 entrées) ---
+                (VrMenuPage::Driving, 0) => {
+                    let _ = write!(label_buf, "{}< RETOUR MENU", prefix);
+                    let _ = write!(val_buf, "[ B / RETOUR ]");
+                    [0, 235, 255, 255]
+                }
+                (VrMenuPage::Driving, 1) => {
                     let _ = write!(label_buf, "{}SUIVI TETE (HT)", prefix);
                     let _ = write!(
                         val_buf,
@@ -970,42 +1150,42 @@ impl OsdOverlay {
                         [160, 175, 195, 255]
                     }
                 }
-                (VrMenuPage::Advanced, 8) => {
-                    let _ = write!(label_buf, "{}CORRECTION K1", prefix);
-                    let _ = write!(val_buf, "< {:+.2} >", menu.lens_k1);
-                    [235, 240, 250, 255]
-                }
-                (VrMenuPage::Advanced, 9) => {
-                    let _ = write!(label_buf, "{}FOV CAMERA", prefix);
-                    let _ = write!(val_buf, "< {:.0}° >", menu.camera_fov_deg);
-                    [235, 240, 250, 255]
-                }
-                (VrMenuPage::Advanced, 10) => {
+                (VrMenuPage::Driving, 2) => {
                     let _ = write!(label_buf, "{}PLAFOND 3E VIT.", prefix);
                     let _ = write!(val_buf, "< {} >", menu.gear_3_max);
                     [255, 190, 60, 255]
                 }
-                (VrMenuPage::Advanced, 11) => {
+                (VrMenuPage::Driving, 3) => {
                     let _ = write!(label_buf, "{}VIBRATIONS SC", prefix);
-                    let _ = write!(val_buf, "< {}% >", menu.vibration_pct);
+                    Self::write_mini_bar(&mut val_buf, menu.vibration_pct);
                     [100, 225, 255, 255]
                 }
-                (VrMenuPage::Advanced, 12) => {
+                (VrMenuPage::Driving, 4) => {
                     let _ = write!(label_buf, "{}ALERTES AUDIO", prefix);
                     if menu.audio_alerts_on && menu.audio_volume_pct > 0 {
-                        let _ = write!(val_buf, "< {}% >", menu.audio_volume_pct);
+                        Self::write_mini_bar(&mut val_buf, menu.audio_volume_pct);
                         [90, 255, 130, 255]
                     } else {
                         let _ = write!(val_buf, "< OFF >");
                         [160, 175, 195, 255]
                     }
                 }
-                (VrMenuPage::Advanced, 13) => {
+                (VrMenuPage::Driving, 5) => {
+                    let _ = write!(label_buf, "{}CORRECTION K1", prefix);
+                    let _ = write!(val_buf, "< {:+.2} >", menu.lens_k1);
+                    [235, 240, 250, 255]
+                }
+                (VrMenuPage::Driving, 6) => {
+                    let _ = write!(label_buf, "{}FOV CAMERA", prefix);
+                    let _ = write!(val_buf, "< {:.0}° >", menu.camera_fov_deg);
+                    [235, 240, 250, 255]
+                }
+                (VrMenuPage::Driving, 7) => {
                     let _ = write!(label_buf, "{}CANAL RADXA 5.8G", prefix);
                     let _ = write!(val_buf, "< CH {} >", menu.wifi_channel);
                     [255, 190, 60, 255]
                 }
-                (VrMenuPage::Advanced, _) => {
+                (VrMenuPage::Driving, _) => {
                     let _ = write!(label_buf, "{}VTX TX POWER", prefix);
                     let _ = write!(val_buf, "< {} >", menu.vtx_tx_power_label);
                     if menu.vtx_tx_power_label == "AUTO" {
@@ -1072,6 +1252,46 @@ impl OsdOverlay {
                         }
                     }
                 }
+                // --- SOUS-MENU SYSTEME & CALIBRATION (4 entrées) ---
+                (VrMenuPage::System, 0) => {
+                    let _ = write!(label_buf, "{}< RETOUR MENU", prefix);
+                    let _ = write!(val_buf, "[ B / RETOUR ]");
+                    [0, 235, 255, 255]
+                }
+                (VrMenuPage::System, 1) => {
+                    let _ = write!(label_buf, "{}MIRE DE TEST", prefix);
+                    let _ = write!(
+                        val_buf,
+                        "{}",
+                        if menu.test_pattern_on { "< ON >" } else { "< OFF >" }
+                    );
+                    if menu.test_pattern_on {
+                        [90, 255, 130, 255]
+                    } else {
+                        [160, 175, 195, 255]
+                    }
+                }
+                (VrMenuPage::System, 2) => {
+                    let _ = write!(label_buf, "{}MISE A JOUR", prefix);
+                    let _ = write!(val_buf, "{}", menu.update_label.as_str());
+                    match menu.update_state_kind {
+                        1 => [255, 210, 80, 255],
+                        2 => [90, 255, 130, 255],
+                        3 => [0, 235, 255, 255],
+                        4 => [255, 90, 90, 255],
+                        _ => [180, 195, 215, 255],
+                    }
+                }
+                (VrMenuPage::System, _) => {
+                    let _ = write!(label_buf, "{}QUITTER L'APP", prefix);
+                    if menu.quit_confirm_pending {
+                        let _ = write!(val_buf, "[ CONFIRMER ! ]");
+                        [255, 80, 80, 255]
+                    } else {
+                        let _ = write!(val_buf, "[ FERMER ]");
+                        [255, 130, 120, 255]
+                    }
+                }
             };
 
             let lbl_color = if is_sel {
@@ -1084,14 +1304,14 @@ impl OsdOverlay {
                 rgba,
                 width,
                 height,
-                px0 + 8 * s,
+                px0 + 10 * s,
                 text_y,
                 label_buf.as_str(),
                 scale,
                 lbl_color,
             );
 
-            let vx = (px0 + panel_w - 8 * s) - (val_buf.as_str().chars().count() as i32 * char_w);
+            let vx = (px0 + panel_w - 10 * s) - (val_buf.as_str().chars().count() as i32 * char_w);
             Self::draw_text(
                 rgba,
                 width,
@@ -1126,9 +1346,10 @@ impl OsdOverlay {
             );
         } else {
             let help = match menu.page {
-                VrMenuPage::Main => "STICK/DPAD:CHOIX  A/G/D:REGLER  B:FERMER",
-                VrMenuPage::Advanced => "G/D:CHANGER  A:APPLIQUER  B:RETOUR MENU",
+                VrMenuPage::Main => "HAUT/BAS:CHOIX  A:OUVRIR/ACT  B:FERMER",
+                VrMenuPage::Display | VrMenuPage::Driving => "G/D:REGLER  A:APPLIQUER  B:RETOUR",
                 VrMenuPage::Recordings => "HAUT/BAS:CHOIX  A:ACT/SUPPR  B:RETOUR",
+                VrMenuPage::System => "HAUT/BAS:CHOIX  A:VALIDER  B:RETOUR",
             };
             let hx = px0 + (panel_w - (help.len() as i32 * char_w)) / 2;
             Self::draw_text(
@@ -1142,6 +1363,86 @@ impl OsdOverlay {
                 [150, 180, 210, 255],
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn darken_rect_alpha(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        tint: [u8; 3],
+        opacity_pct: u8,
+    ) {
+        let clamped = opacity_pct.min(100);
+        if clamped == 0 {
+            return;
+        }
+        let alpha = ((clamped as u32 * 255) / 100) as u8;
+        let inv = 255u32 - alpha as u32;
+        let a32 = alpha as u32;
+        let x0 = x.clamp(0, width as i32) as u32;
+        let y0 = y.clamp(0, height as i32) as u32;
+        let x1 = (x + w).clamp(0, width as i32) as u32;
+        let y1 = (y + h).clamp(0, height as i32) as u32;
+        for row in y0..y1 {
+            let row_start = (row * width + x0) as usize * 4;
+            let row_end = (row * width + x1) as usize * 4;
+            if row_end <= rgba.len() {
+                for px in rgba[row_start..row_end].as_chunks_mut::<4>().0 {
+                    if px[3] == 0 {
+                        // Sur couche OpenXR transparente dédiée
+                        px[0] = tint[0];
+                        px[1] = tint[1];
+                        px[2] = tint[2];
+                        px[3] = alpha;
+                    } else {
+                        // Blending alpha sur trame vidéo opaque (Bureau / DVR)
+                        px[0] = ((px[0] as u32 * inv + tint[0] as u32 * a32) / 255) as u8;
+                        px[1] = ((px[1] as u32 * inv + tint[1] as u32 * a32) / 255) as u8;
+                        px[2] = ((px[2] as u32 * inv + tint[2] as u32 * a32) / 255) as u8;
+                        px[3] = px[3].max(alpha);
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_with_bg(
+        rgba: &mut [u8],
+        width: u32,
+        height: u32,
+        x: i32,
+        y: i32,
+        text: &str,
+        scale: u32,
+        color: [u8; 4],
+        bg_opacity_pct: u8,
+    ) {
+        if bg_opacity_pct > 0 && !text.is_empty() {
+            let s = scale as i32;
+            let char_count = text.chars().count() as i32;
+            let pad_x = 3 * s;
+            let pad_y = 2 * s;
+            let bw = char_count * 6 * s + pad_x * 2 - s;
+            let bh = 7 * s + pad_y * 2;
+            Self::darken_rect_alpha(
+                rgba,
+                width,
+                height,
+                x - pad_x,
+                y - pad_y,
+                bw,
+                bh,
+                [6, 10, 18],
+                bg_opacity_pct,
+            );
+        }
+        Self::draw_text(rgba, width, height, x, y, text, scale, color);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1214,13 +1515,24 @@ impl OsdOverlay {
         g29: &G29State,
         scale: u32,
         bottom_y: i32,
+        bg_opacity_pct: u8,
     ) {
         if let Some(toast) = g29.active_toast() {
             let mut toast_buf = StackStr::<32>::new();
             let _ = write!(toast_buf, "[ {} ]", toast);
             let tx = (width as i32 / 2) - ((toast_buf.as_str().len() as i32 * 6 * scale as i32) / 2);
             let ty = 48 + 46 * scale as i32 / 2;
-            Self::draw_text(rgba, width, height, tx, ty, toast_buf.as_str(), scale, [255, 230, 80, 255]);
+            Self::draw_text_with_bg(
+                rgba,
+                width,
+                height,
+                tx,
+                ty,
+                toast_buf.as_str(),
+                scale,
+                [255, 230, 80, 255],
+                bg_opacity_pct,
+            );
         }
 
         if g29.packets_received == 0 && !g29.connected {
@@ -1239,7 +1551,17 @@ impl OsdOverlay {
 
         let mut gear_buf = StackStr::<12>::new();
         let _ = write!(gear_buf, "[{}]", g29.gear_label());
-        Self::draw_text(rgba, width, height, 32, gear_y, gear_buf.as_str(), scale, gear_color);
+        Self::draw_text_with_bg(
+            rgba,
+            width,
+            height,
+            32,
+            gear_y,
+            gear_buf.as_str(),
+            scale,
+            gear_color,
+            bg_opacity_pct,
+        );
 
         let is_steam = g29.remote_source == ControlSource::SteamController;
         let (arm_lbl, arm_color) = if !g29.is_live() || g29.failsafe {
@@ -1259,16 +1581,37 @@ impl OsdOverlay {
             )
         };
         let arm_x = 32 + (4 * 6 * scale as i32);
-        Self::draw_text(rgba, width, height, arm_x, gear_y, arm_lbl, scale, arm_color);
+        Self::draw_text_with_bg(
+            rgba,
+            width,
+            height,
+            arm_x,
+            gear_y,
+            arm_lbl,
+            scale,
+            arm_color,
+            bg_opacity_pct,
+        );
 
         let mut pedal_buf = StackStr::<32>::new();
         let _ = write!(pedal_buf, "GAZ {:3}%  FRN {:3}%", g29.throttle_pct, g29.brake_pct);
         let pedal_x = arm_x + ((arm_lbl.len() as i32 + 2) * 6 * scale as i32);
-        Self::draw_text(rgba, width, height, pedal_x, gear_y, pedal_buf.as_str(), scale, [230, 235, 245, 255]);
+        Self::draw_text_with_bg(
+            rgba,
+            width,
+            height,
+            pedal_x,
+            gear_y,
+            pedal_buf.as_str(),
+            scale,
+            [230, 235, 245, 255],
+            bg_opacity_pct,
+        );
     }
 
     /// Affiche en bas à droite (au-dessus d'ALT/VSI) les batteries de la station pilote :
     /// casque Steam Frame (`SF`) et Steam Controller (`SC`), indépendamment de la liaison G29/Radxa.
+    #[allow(clippy::too_many_arguments)]
     fn draw_station_batteries_hud(
         rgba: &mut [u8],
         width: u32,
@@ -1277,6 +1620,7 @@ impl OsdOverlay {
         bottom_y: i32,
         host_battery: Option<(u8, bool)>,
         sc_battery: Option<(u8, bool)>,
+        bg_opacity_pct: u8,
     ) {
         if host_battery.is_none() && sc_battery.is_none() {
             return;
@@ -1301,7 +1645,17 @@ impl OsdOverlay {
             let _ = write!(sc_buf, "SC {:3}%{}", pct, chg);
             let w = sc_buf.as_str().chars().count() as i32 * char_w;
             let x = cursor_right - w;
-            Self::draw_text(rgba, width, height, x, bat_y, sc_buf.as_str(), scale, bat_color(pct));
+            Self::draw_text_with_bg(
+                rgba,
+                width,
+                height,
+                x,
+                bat_y,
+                sc_buf.as_str(),
+                scale,
+                bat_color(pct),
+                bg_opacity_pct,
+            );
             cursor_right = x - (2 * char_w);
         }
 
@@ -1311,7 +1665,17 @@ impl OsdOverlay {
             let _ = write!(sf_buf, "SF {:3}%{}", pct, chg);
             let w = sf_buf.as_str().chars().count() as i32 * char_w;
             let x = cursor_right - w;
-            Self::draw_text(rgba, width, height, x, bat_y, sf_buf.as_str(), scale, bat_color(pct));
+            Self::draw_text_with_bg(
+                rgba,
+                width,
+                height,
+                x,
+                bat_y,
+                sf_buf.as_str(),
+                scale,
+                bat_color(pct),
+                bg_opacity_pct,
+            );
         }
     }
 

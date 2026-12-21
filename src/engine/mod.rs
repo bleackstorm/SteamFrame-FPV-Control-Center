@@ -61,6 +61,7 @@ impl FpvEngineController {
             screen_offset_x_deg: 0.0,
             screen_offset_y_deg: 0.0,
             vr_osd_scale: 0.78,
+            osd_bg_opacity_pct: 0,
             projection_mode: ProjectionMode::Dome140,
             vr_lock_mode: VrLockMode::Head,
             vr_hud_smoothing: 0.35,
@@ -247,6 +248,7 @@ impl FpvEngineController {
             screen_offset_x_deg: cfg.screen_offset_x_deg.clamp(-30.0, 30.0),
             screen_offset_y_deg: cfg.screen_offset_y_deg.clamp(-30.0, 30.0),
             vr_osd_scale: cfg.vr_osd_scale.clamp(0.55, 1.0),
+            osd_bg_opacity_pct: cfg.osd_bg_opacity_pct.min(100),
             projection_mode: ProjectionMode::from_str(&cfg.projection_mode),
             vr_lock_mode: VrLockMode::from_str(&cfg.vr_lock_mode),
             vr_hud_smoothing: cfg.vr_hud_smoothing.clamp(0.0, 1.0),
@@ -813,6 +815,7 @@ pub fn compose_osd_and_publish(
             None
         },
     );
+    let osd_bg_opacity_pct = ctx.shared.optical_params.lock().osd_bg_opacity_pct.min(100);
     let extra_osd = OsdExtraOptions {
         battery_cells: bat_cells,
         battery_warn_cell_v: bat_warn,
@@ -824,6 +827,7 @@ pub fn compose_osd_and_publish(
         video_dropped: cur_dropped,
         sc_battery,
         host_battery,
+        osd_bg_opacity_pct,
     };
 
     // Alimentation sous-titres télémétrie .srt (DVR actif + pré-buffer Replay 30 s, throttlé ~1 Hz)

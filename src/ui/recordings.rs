@@ -1,10 +1,13 @@
 use super::theme::*;
+use super::video_player::{format_playback_time, InAppVideoPlayer};
 use super::SteamFrameGpuiApp;
 use crate::dvr::{
     delete_recording, format_file_size, rename_recording, scan_recordings, sort_recordings,
     RecordingEntry, RecordingFilter, RecordingKind, RecordingSortOrder,
 };
-use gpui::{div, prelude::*, rgb, Context, IntoElement, KeyDownEvent};
+use gpui::{
+    div, img, prelude::*, px, rgb, rgba, Context, DefiniteLength, IntoElement, KeyDownEvent,
+};
 use std::path::Path;
 use std::process::Command;
 
@@ -53,6 +56,35 @@ impl SteamFrameGpuiApp {
         }
     }
 
+    pub(super) fn open_recording_in_app(&mut self, path: &Path) {
+        self.close_in_app_player();
+        match InAppVideoPlayer::open(path) {
+            Ok(player) => {
+                self.in_app_player = Some(player);
+                self.player_last_frame_seq = 0;
+                self.player_pos_secs = 0.0;
+                self.player_dur_secs = 0.0;
+                self.recordings_feedback = None;
+            }
+            Err(e) => {
+                self.recordings_feedback = Some((
+                    format!("Impossible de lire dans l'application : {}", e),
+                    true,
+                ));
+            }
+        }
+    }
+
+    pub(super) fn close_in_app_player(&mut self) {
+        self.in_app_player = None;
+        if let Some(old) = self.player_render_image.take() {
+            self.player_images_to_drop.push(old);
+        }
+        self.player_last_frame_seq = 0;
+        self.player_pos_secs = 0.0;
+        self.player_dur_secs = 0.0;
+    }
+
     pub(super) fn commit_recording_rename(&mut self) {
         let Some(target_path) = self.recording_rename_target.clone() else {
             return;
@@ -69,6 +101,13 @@ impl SteamFrameGpuiApp {
         };
 
         let new_stem = self.recording_rename_buf.trim().to_string();
+        if self
+            .in_app_player
+            .as_ref()
+            .is_some_and(|p| p.path() == entry.path)
+        {
+            self.close_in_app_player();
+        }
         match rename_recording(&entry, &new_stem) {
             Ok(new_path) => {
                 let new_name = new_path
@@ -465,6 +504,8 @@ impl SteamFrameGpuiApp {
                         ),
                 )
             })
+            // 3b. Lecteur vidéo intégré (si un fichier est ouvert)
+            .when_some(self.render_in_app_player_card(cx), |el, card| el.child(card))
             // 4. Liste scrollable des enregistrements
             .child(
                 div()
@@ -634,9 +675,14 @@ impl SteamFrameGpuiApp {
         };
 
         let entry_for_open = entry.clone();
+        let entry_for_ext = entry.clone();
         let entry_for_rename = entry.clone();
         let entry_for_del_ask = entry.clone();
         let entry_for_del_confirm = entry.clone();
+        let is_playing_this = self
+            .in_app_player
+            .as_ref()
+            .is_some_and(|p| p.path() == entry.path);
 
         div()
             .flex()
@@ -822,22 +868,52 @@ impl SteamFrameGpuiApp {
                             .id(("btn_rec_play", idx))
                             .px_2p5()
                             .py_1()
-                            .bg(rgb(0x132738))
+                            .bg(if is_playing_this {
+                                rgb(0x10241d)
+                            } else {
+                                rgb(0x132738)
+                            })
                             .border_1()
-                            .border_color(rgb(COLOR_CYAN))
+                            .border_color(if is_playing_this {
+                                rgb(COLOR_GREEN)
+                            } else {
+                                rgb(COLOR_CYAN)
+                            })
                             .rounded_md()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(COLOR_CYAN))
+                            .text_color(if is_playing_this {
+                                rgb(COLOR_GREEN)
+                            } else {
+                                rgb(COLOR_CYAN)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_recording_in_app(&entry_for_open.path);
+                                cx.notify();
+                            }))
+                            .child(if is_playing_this { "▶ En cours" } else { "▶ Lire" }),
+                    )
+                    .child(
+                        div()
+                            .id(("btn_rec_open_ext", idx))
+                            .px_2()
+                            .py_1()
+                            .bg(rgb(COLOR_SURFACE_CARD))
+                            .border_1()
+                            .border_color(rgb(COLOR_BORDER_SUBTLE))
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(rgb(COLOR_TEXT_MUTED))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_in_system_app(
-                                    &entry_for_open.path,
-                                    &entry_for_open.filename,
+                                    &entry_for_ext.path,
+                                    &entry_for_ext.filename,
                                 );
                                 cx.notify();
                             }))
-                            .child("▶ Lire"),
+                            .child("↗"),
                     )
                     .when(!entry.is_active && !is_renaming, |el| {
                         el.child(
@@ -880,6 +956,13 @@ impl SteamFrameGpuiApp {
                                 .text_color(rgb(0xffffff))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this
+                                        .in_app_player
+                                        .as_ref()
+                                        .is_some_and(|p| p.path() == entry_for_del_confirm.path)
+                                    {
+                                        this.close_in_app_player();
+                                    }
                                     match delete_recording(&entry_for_del_confirm) {
                                         Ok(n) => {
                                             log::info!(
@@ -954,5 +1037,328 @@ impl SteamFrameGpuiApp {
                         )
                     }),
             )
+    }
+
+    fn render_in_app_player_card(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let player = self.in_app_player.as_ref()?;
+        let filename = player.filename().to_string();
+        let path_for_ext = player.path().to_path_buf();
+        let filename_for_ext = filename.clone();
+        let is_paused = player.is_paused();
+        let is_eos = player.is_eos();
+        let has_subs = player.has_subtitles();
+        let error_msg = player.last_error().map(String::from);
+        let active_sub = if self.player_show_subtitles {
+            player
+                .active_subtitle(self.player_pos_secs)
+                .map(String::from)
+        } else {
+            None
+        };
+
+        let frac = if self.player_dur_secs > 0.05 {
+            (self.player_pos_secs / self.player_dur_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let time_label = format!(
+            "{} / {}",
+            format_playback_time(self.player_pos_secs),
+            format_playback_time(self.player_dur_secs)
+        );
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .bg(rgb(COLOR_SURFACE_ELEVATED))
+                .border_1()
+                .border_color(rgb(COLOR_CYAN))
+                .rounded_lg()
+                // En-tête du lecteur
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(COLOR_CYAN))
+                                        .child(format!("🎬 Lecture : {}", filename)),
+                                )
+                                .when(has_subs, |el| {
+                                    el.child(
+                                        div()
+                                            .id("btn_player_toggle_srt")
+                                            .px_2()
+                                            .py_0p5()
+                                            .bg(if self.player_show_subtitles {
+                                                rgb(0x102030)
+                                            } else {
+                                                rgb(COLOR_SURFACE_CARD)
+                                            })
+                                            .border_1()
+                                            .border_color(if self.player_show_subtitles {
+                                                rgb(COLOR_CYAN)
+                                            } else {
+                                                rgb(COLOR_BORDER_SUBTLE)
+                                            })
+                                            .rounded_md()
+                                            .text_xs()
+                                            .text_color(if self.player_show_subtitles {
+                                                rgb(COLOR_CYAN)
+                                            } else {
+                                                rgb(COLOR_TEXT_MUTED)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.player_show_subtitles =
+                                                    !this.player_show_subtitles;
+                                                cx.notify();
+                                            }))
+                                            .child(if self.player_show_subtitles {
+                                                "SRT : ON"
+                                            } else {
+                                                "SRT : OFF"
+                                            }),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("btn_player_open_ext")
+                                        .px_2()
+                                        .py_0p5()
+                                        .bg(rgb(COLOR_SURFACE_CARD))
+                                        .border_1()
+                                        .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                        .rounded_md()
+                                        .text_xs()
+                                        .text_color(rgb(COLOR_TEXT_MUTED))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_in_system_app(
+                                                &path_for_ext,
+                                                &filename_for_ext,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("↗ Externe"),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn_player_close")
+                                        .px_2()
+                                        .py_0p5()
+                                        .bg(rgb(COLOR_SURFACE_CARD))
+                                        .border_1()
+                                        .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                        .rounded_md()
+                                        .text_xs()
+                                        .text_color(rgb(COLOR_TEXT_MAIN))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_in_app_player();
+                                            cx.notify();
+                                        }))
+                                        .child("✕ Fermer"),
+                                ),
+                        ),
+                )
+                // Zone vidéo + incrustation sous-titres télémétrie .srt
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w_full()
+                        .h(px(340.0))
+                        .bg(rgb(0x030508))
+                        .border_1()
+                        .border_color(rgb(COLOR_BORDER_SUBTLE))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .child(if let Some(ref frame_img) = self.player_render_image {
+                            img(frame_img.clone())
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Contain)
+                                .into_any_element()
+                        } else if let Some(ref err) = error_msg {
+                            div()
+                                .text_xs()
+                                .text_color(rgb(COLOR_RED))
+                                .child(err.clone())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_xs()
+                                .text_color(rgb(COLOR_TEXT_MUTED))
+                                .child("Décodage vidéo en cours...")
+                                .into_any_element()
+                        })
+                        .when_some(active_sub, |el, sub_text| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .bottom_3()
+                                    .px_3()
+                                    .py_1()
+                                    .bg(rgba(0x060a12cc))
+                                    .border_1()
+                                    .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                    .rounded_md()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(COLOR_TEXT_MAIN))
+                                    .child(sub_text),
+                            )
+                        }),
+                )
+                // Barre de progression + contrôles de transport
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(6.0))
+                                .bg(rgb(COLOR_SURFACE_CARD))
+                                .border_1()
+                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(DefiniteLength::Fraction(frac))
+                                        .bg(rgb(COLOR_CYAN)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("btn_player_restart")
+                                                .px_2p5()
+                                                .py_1()
+                                                .bg(rgb(COLOR_SURFACE_CARD))
+                                                .border_1()
+                                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                                .rounded_md()
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ref mut p) = this.in_app_player {
+                                                        p.seek_to_secs(0.0);
+                                                        p.set_paused(false);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("⏮ Début"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn_player_back10")
+                                                .px_2p5()
+                                                .py_1()
+                                                .bg(rgb(COLOR_SURFACE_CARD))
+                                                .border_1()
+                                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                                .rounded_md()
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ref mut p) = this.in_app_player {
+                                                        p.seek_relative_secs(-10.0);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("⏪ -10s"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn_player_play_pause")
+                                                .px_3()
+                                                .py_1()
+                                                .bg(rgb(0x132738))
+                                                .border_1()
+                                                .border_color(rgb(COLOR_CYAN))
+                                                .rounded_md()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(rgb(COLOR_CYAN))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ref mut p) = this.in_app_player {
+                                                        p.toggle_play_pause();
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(if is_eos {
+                                                    "🔁 Rejouer"
+                                                } else if is_paused {
+                                                    "▶ Lecture"
+                                                } else {
+                                                    "⏸ Pause"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn_player_fwd10")
+                                                .px_2p5()
+                                                .py_1()
+                                                .bg(rgb(COLOR_SURFACE_CARD))
+                                                .border_1()
+                                                .border_color(rgb(COLOR_BORDER_SUBTLE))
+                                                .rounded_md()
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ref mut p) = this.in_app_player {
+                                                        p.seek_relative_secs(10.0);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("⏩ +10s"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(COLOR_TEXT_MUTED))
+                                        .child(time_label),
+                                ),
+                        ),
+                ),
+        )
     }
 }

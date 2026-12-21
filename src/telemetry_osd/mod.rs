@@ -44,6 +44,7 @@ mod tests {
             screen_offset_x_deg: 0.0,
             screen_offset_y_deg: 4.0,
             vr_osd_scale_pct: 78,
+            osd_bg_opacity_pct: 40,
             test_pattern_on: false,
             lens_k1: -0.14,
             camera_fov_deg: 140.0,
@@ -68,8 +69,16 @@ mod tests {
         let center_idx = ((720 / 2) * 1280 + (1280 / 2)) * 4;
         assert_ne!(&rgba[center_idx..center_idx + 3], &[100, 100, 100]);
 
-        menu.page = VrMenuPage::Advanced;
+        menu.page = VrMenuPage::Display;
         menu.selected_idx = 6;
+        OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
+
+        menu.page = VrMenuPage::Driving;
+        menu.selected_idx = 3;
+        OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
+
+        menu.page = VrMenuPage::System;
+        menu.selected_idx = 1;
         OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
 
         menu.page = VrMenuPage::Recordings;
@@ -104,6 +113,59 @@ mod tests {
             Some((84, false)),
             Some((77, false)),
         );
+    }
+
+    #[test]
+    fn test_osd_translucent_background_opacity() {
+        let telem = TelemetryState::default();
+        let g29 = crate::g29_bridge::G29State::default();
+        let mut transparent_bg_off = vec![0u8; 640 * 360 * 4];
+        let mut transparent_bg_on = vec![0u8; 640 * 360 * 4];
+
+        let mut extra = OsdExtraOptions {
+            osd_bg_opacity_pct: 0,
+            ..Default::default()
+        };
+        OsdOverlay::render(
+            &mut transparent_bg_off,
+            640,
+            360,
+            &telem,
+            &g29,
+            0.0,
+            0.0,
+            0.0,
+            90.0,
+            45.0,
+            "DOME",
+            false,
+            0,
+            &extra,
+        );
+
+        extra.osd_bg_opacity_pct = 50;
+        OsdOverlay::render(
+            &mut transparent_bg_on,
+            640,
+            360,
+            &telem,
+            &g29,
+            0.0,
+            0.0,
+            0.0,
+            90.0,
+            45.0,
+            "DOME",
+            false,
+            0,
+            &extra,
+        );
+
+        // Pixel dans la marge du fond derrière "BAT ..." (x=28, y=26) :
+        // transparent quand bg=0% et semi-transparent (~127) quand bg=50%.
+        let px_idx = (26 * 640 + 28) * 4;
+        assert_eq!(transparent_bg_off[px_idx + 3], 0);
+        assert!((120..=135).contains(&transparent_bg_on[px_idx + 3]));
     }
 
     #[test]
