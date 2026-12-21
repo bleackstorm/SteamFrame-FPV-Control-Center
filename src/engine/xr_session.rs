@@ -331,6 +331,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
     let mut fps_counter: u32 = 0;
     let mut fps_timer = Instant::now();
     let mut last_frame_id: u64 = 0;
+    let mut last_playback_seq: u64 = 0;
     let mut last_proj_label = initial_proj.label();
     let mut spatial_anchor = SpatialAnchorState::default();
     let mut last_spatial_tick: Option<Instant> = None;
@@ -617,13 +618,26 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                 && !dvr_needs_rgba
                 && !preview_active;
 
+            let vr_playback_active = ctx.control.is_vr_playback_active();
             let test_pattern_active = ctx.control.is_test_pattern_enabled();
             let mut has_new_raw_frame = false;
             let mut has_video_stream = false;
             let mut taken_dmabuf: Option<DmaBufFrame> = None;
             let mut frame_received_at: Option<Instant> = None;
 
-            if test_pattern_active {
+            if vr_playback_active {
+                has_video_stream = true;
+                if let Some(seq) = ctx
+                    .control
+                    .poll_vr_playback_frame(&mut raw_frame_buf, last_playback_seq)
+                {
+                    last_playback_seq = seq;
+                    raw_frame_format = PixelFormat::Rgba;
+                    frame_received_at = Some(Instant::now());
+                    fps_counter += 1;
+                    has_new_raw_frame = true;
+                }
+            } else if test_pattern_active {
                 has_video_stream = true;
                 let test_due = raw_frame_buf.len() != frame_bytes
                     || last_standby_draw.is_none_or(|t| t.elapsed() >= Duration::from_millis(33));
@@ -749,6 +763,7 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
 
             // 2. Mise à jour monitoring, DVR OSD, preview BGRA GPUI & rendu OSD/Menu
             let vr_menu_data = ctx.control.vr_menu_render_data();
+            let vr_playback_hud = ctx.control.vr_playback_hud_data();
             let want_passthrough = ctx.shared.vr_passthrough_enabled.load(Ordering::Acquire);
             let passthrough_active = want_passthrough && passthrough_backend.is_supported();
             if passthrough_active != last_passthrough_active {
@@ -757,9 +772,14 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                 // Forcer le rafraîchissement immédiat de la couche OSD lors de la bascule Passthrough
                 last_osd_upload = None;
             }
-            let show_standby_bar = vr_menu_data.is_none() && (!has_video_stream || passthrough_active);
-            let want_osd_overlay =
-                telem_on || vr_menu_data.is_some() || show_standby_bar || passthrough_active;
+            let show_standby_bar = vr_menu_data.is_none()
+                && vr_playback_hud.is_none()
+                && (!has_video_stream || passthrough_active);
+            let want_osd_overlay = telem_on
+                || vr_menu_data.is_some()
+                || vr_playback_hud.is_some()
+                || show_standby_bar
+                || passthrough_active;
 
             let (telem_snapshot, hud_ctrl_snapshot, dvr_rec, dvr_secs, extra_osd) =
                 compose_osd_and_publish(
@@ -880,47 +900,57 @@ pub fn try_run_openxr_session(ctx: &mut EngineWorkerRefs<'_>) -> Result<()> {
                 let osd_due = !vk_xr.has_uploaded_osd
                     || standby_updated
                     || vr_menu_data.is_some()
+                    || vr_playback_hud.is_some()
                     || last_osd_upload.is_none_or(|t| t.elapsed() >= Duration::from_millis(50));
                 if osd_due {
                     last_osd_upload = Some(Instant::now());
                     osd_layer_rgba.fill(0);
-                    if telem_on {
-                        OsdOverlay::render(
+                    if let Some(ref pb_hud) = vr_playback_hud {
+                        OsdOverlay::render_vr_playback_bar(
                             &mut osd_layer_rgba,
                             osd_w,
                             osd_h,
-                            &telem_snapshot,
-                            &hud_ctrl_snapshot,
-                            current_pose.pan_deg,
-                            current_pose.tilt_deg,
-                            current_pose.roll_deg,
-                            ctx.cfg.max_pan_deg,
-                            ctx.cfg.max_tilt_deg,
-                            active_proj.label(),
-                            dvr_rec,
-                            dvr_secs,
-                            &extra_osd,
+                            pb_hud,
                         );
-                    }
-                    if let Some(ref menu) = vr_menu_data {
-                        OsdOverlay::render_vr_menu(
-                            &mut osd_layer_rgba,
-                            osd_w,
-                            osd_h,
-                            menu,
-                        );
-                    } else if show_standby_bar {
-                        OsdOverlay::render_vr_standby_bar(
-                            &mut osd_layer_rgba,
-                            osd_w,
-                            osd_h,
-                            has_video_stream,
-                            ctx.control.active_control_source(),
-                            dvr_rec,
-                            passthrough_active,
-                            extra_osd.sc_battery,
-                            extra_osd.host_battery,
-                        );
+                    } else {
+                        if telem_on {
+                            OsdOverlay::render(
+                                &mut osd_layer_rgba,
+                                osd_w,
+                                osd_h,
+                                &telem_snapshot,
+                                &hud_ctrl_snapshot,
+                                current_pose.pan_deg,
+                                current_pose.tilt_deg,
+                                current_pose.roll_deg,
+                                ctx.cfg.max_pan_deg,
+                                ctx.cfg.max_tilt_deg,
+                                active_proj.label(),
+                                dvr_rec,
+                                dvr_secs,
+                                &extra_osd,
+                            );
+                        }
+                        if let Some(ref menu) = vr_menu_data {
+                            OsdOverlay::render_vr_menu(
+                                &mut osd_layer_rgba,
+                                osd_w,
+                                osd_h,
+                                menu,
+                            );
+                        } else if show_standby_bar {
+                            OsdOverlay::render_vr_standby_bar(
+                                &mut osd_layer_rgba,
+                                osd_w,
+                                osd_h,
+                                has_video_stream,
+                                ctx.control.active_control_source(),
+                                dvr_rec,
+                                passthrough_active,
+                                extra_osd.sc_battery,
+                                extra_osd.host_battery,
+                            );
+                        }
                     }
                     if let Err(osd_err) = vk_xr.upload_osd_rgba(&osd_layer_rgba) {
                         log::warn!("[OpenXR] Erreur upload couche OSD dédiée : {}", osd_err);

@@ -1,6 +1,6 @@
 pub use fpv_core::osd::{
     OsdExtraOptions, OsdOverlay, StackStr, VrMenuPage, VrMenuRecordingItem, VrMenuRenderData,
-    VR_MENU_REC_HEADER_COUNT, VR_MENU_REC_SLOTS,
+    VrPlaybackHudData, VR_MENU_REC_HEADER_COUNT, VR_MENU_REC_SLOTS,
 };
 pub use fpv_core::telemetry::{TelemetryReceiver, TelemetryState};
 
@@ -63,6 +63,7 @@ mod tests {
             rec_total_size: StackStr::from_truncated("12.4 Mo"),
             rec_scroll: 0,
             rec_visible_count: 1,
+            rec_delete_mode: false,
             rec_items: [VrMenuRecordingItem::default(); VR_MENU_REC_SLOTS],
         };
         OsdOverlay::render_vr_menu(&mut rgba, 1280, 720, &menu);
@@ -113,6 +114,15 @@ mod tests {
             Some((84, false)),
             Some((77, false)),
         );
+        let pb_hud = VrPlaybackHudData {
+            filename: StackStr::from_truncated("fpv_20261221_210000.mkv"),
+            subtitle: StackStr::from_truncated("BAT 15.2V | LQ 99% | G2 | 28 km/h"),
+            pos_secs: 25,
+            dur_secs: 120,
+            paused: false,
+            eos: false,
+        };
+        OsdOverlay::render_vr_playback_bar(&mut rgba, 1280, 720, &pb_hud);
     }
 
     #[test]

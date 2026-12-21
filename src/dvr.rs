@@ -3,6 +3,8 @@ use chrono::Local;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+use gstreamer_video::prelude::*;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::fs::{self, File};
@@ -1144,6 +1146,371 @@ pub fn rename_recording(entry: &RecordingEntry, new_stem_raw: &str) -> Result<Pa
     }
 
     Ok(new_video_path)
+}
+
+// =========================================================================
+// Sous-titres .srt & Lecteur Vidéo DVR pour le Casque VR (RGBA redimensionné)
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrtCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+/// Parse un horodatage SubRip `HH:MM:SS,mmm` (ou `.mmm`) en millisecondes.
+pub fn parse_srt_timestamp_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let (hms, ms_str) = trimmed
+        .split_once(',')
+        .or_else(|| trimmed.split_once('.'))?;
+    let mut parts = hms.split(':');
+    let h: u64 = parts.next()?.trim().parse().ok()?;
+    let m: u64 = parts.next()?.trim().parse().ok()?;
+    let s: u64 = parts.next()?.trim().parse().ok()?;
+    let ms: u64 = ms_str.trim().parse().ok()?;
+    Some(h * 3_600_000 + m * 60_000 + s * 1_000 + ms)
+}
+
+/// Parse un contenu `.srt` en liste de sous-titres horodatés.
+pub fn parse_srt_content(content: &str) -> Vec<SrtCue> {
+    let mut cues = Vec::new();
+    let normalized = content.replace("\r\n", "\n");
+    for block in normalized.split("\n\n") {
+        let mut lines = block.lines().map(str::trim).filter(|l| !l.is_empty());
+        let Some(first) = lines.next() else {
+            continue;
+        };
+        let timing_line = if first.contains("-->") {
+            first
+        } else {
+            match lines.next() {
+                Some(l) if l.contains("-->") => l,
+                _ => continue,
+            }
+        };
+        let Some((start_s, end_s)) = timing_line.split_once("-->") else {
+            continue;
+        };
+        let (Some(start_ms), Some(end_ms)) = (
+            parse_srt_timestamp_ms(start_s),
+            parse_srt_timestamp_ms(end_s),
+        ) else {
+            continue;
+        };
+        let text: String = lines.collect::<Vec<_>>().join(" | ");
+        if !text.is_empty() {
+            cues.push(SrtCue {
+                start_ms,
+                end_ms,
+                text,
+            });
+        }
+    }
+    cues
+}
+
+struct VrPlayerFrameSlot {
+    rgba: Vec<u8>,
+    seq: u64,
+}
+
+/// Lecteur vidéo GStreamer RGBA (redimensionné à la résolution du moteur VR/Bureau) pour lire un DVR dans le casque.
+pub struct VrDvrPlayer {
+    filename: String,
+    target_w: u32,
+    target_h: u32,
+    pipeline: gst::Pipeline,
+    frame_slot: Arc<Mutex<VrPlayerFrameSlot>>,
+    paused: bool,
+    eos_reached: bool,
+    srt_cues: Vec<SrtCue>,
+}
+
+impl VrDvrPlayer {
+    pub fn open(path: &Path, target_w: u32, target_h: u32) -> Result<Self> {
+        gst::init().context("Échec d'initialisation GStreamer pour la lecture VR")?;
+        if !path.is_file() {
+            return Err(anyhow!("Fichier DVR introuvable : {:?}", path));
+        }
+
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video")
+            .to_string();
+
+        let pipeline = gst::Pipeline::new();
+        let filesrc = gst::ElementFactory::make("filesrc")
+            .property(
+                "location",
+                path.to_str().ok_or_else(|| anyhow!("Chemin UTF-8 invalide"))?,
+            )
+            .build()
+            .context("Élément GStreamer 'filesrc' introuvable")?;
+        let decodebin = gst::ElementFactory::make("decodebin")
+            .build()
+            .context("Élément GStreamer 'decodebin' introuvable")?;
+        let videoconvert = gst::ElementFactory::make("videoconvert")
+            .build()
+            .context("Élément GStreamer 'videoconvert' introuvable")?;
+        let videoscale = gst::ElementFactory::make("videoscale")
+            .property("add-borders", true)
+            .build()
+            .context("Élément GStreamer 'videoscale' introuvable")?;
+        let capsfilter = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("format", "RGBA")
+                    .field("width", target_w as i32)
+                    .field("height", target_h as i32)
+                    .build(),
+            )
+            .build()
+            .context("Élément GStreamer 'capsfilter' introuvable")?;
+        let appsink = gst_app::AppSink::builder()
+            .name("vr_player_sink")
+            .sync(true)
+            .max_buffers(2)
+            .drop(true)
+            .build();
+
+        pipeline
+            .add_many([
+                &filesrc,
+                &decodebin,
+                &videoconvert,
+                &videoscale,
+                &capsfilter,
+                appsink.upcast_ref(),
+            ])
+            .context("Impossible d'ajouter les éléments au pipeline lecture VR")?;
+        gst::Element::link_many([&filesrc, &decodebin])
+            .context("Impossible de relier filesrc -> decodebin")?;
+        gst::Element::link_many([&videoconvert, &videoscale, &capsfilter, appsink.upcast_ref()])
+            .context("Impossible de relier videoconvert -> videoscale -> capsfilter -> appsink")?;
+
+        let vc_weak = videoconvert.downgrade();
+        decodebin.connect_pad_added(move |_src, new_pad| {
+            let Some(vc) = vc_weak.upgrade() else {
+                return;
+            };
+            let Some(sink_pad) = vc.static_pad("sink") else {
+                return;
+            };
+            if sink_pad.is_linked() {
+                return;
+            }
+            let is_video = new_pad
+                .current_caps()
+                .or_else(|| Some(new_pad.query_caps(None)))
+                .and_then(|caps| caps.structure(0).map(|s| s.name().starts_with("video/")))
+                .unwrap_or(false);
+            if is_video {
+                let _ = new_pad.link(&sink_pad);
+            }
+        });
+
+        let expected_bytes = (target_w as usize) * (target_h as usize) * 4;
+        let frame_slot = Arc::new(Mutex::new(VrPlayerFrameSlot {
+            rgba: vec![0u8; expected_bytes],
+            seq: 0,
+        }));
+        let slot_cb = Arc::clone(&frame_slot);
+
+        appsink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let Some(caps) = sample.caps() else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
+                    let Ok(info) = gst_video::VideoInfo::from_caps(caps) else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
+                    let Some(buffer) = sample.buffer() else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
+                    let Ok(vframe) =
+                        gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)
+                    else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
+                    let w = vframe.width();
+                    let h = vframe.height();
+                    if w != target_w || h != target_h {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                    let stride = vframe.plane_stride()[0] as usize;
+                    let row_bytes = (w as usize) * 4;
+                    let data = vframe.plane_data(0).unwrap_or(&[]);
+
+                    let mut slot = slot_cb.lock();
+                    if stride == row_bytes && data.len() >= expected_bytes {
+                        slot.rgba.copy_from_slice(&data[..expected_bytes]);
+                    } else {
+                        for row in 0..(h as usize) {
+                            let src_start = row * stride;
+                            let src_end = src_start + row_bytes;
+                            let dst_start = row * row_bytes;
+                            if src_end <= data.len() && dst_start + row_bytes <= slot.rgba.len() {
+                                slot.rgba[dst_start..dst_start + row_bytes]
+                                    .copy_from_slice(&data[src_start..src_end]);
+                            }
+                        }
+                    }
+                    slot.seq = slot.seq.wrapping_add(1);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .map_err(|e| anyhow!("Impossible de démarrer la lecture VR : {}", e))?;
+
+        let srt_path = path.with_extension("srt");
+        let srt_cues = if srt_path.is_file() {
+            fs::read_to_string(&srt_path)
+                .map(|c| parse_srt_content(&c))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        log::info!(
+            "[Lecture VR] Démarrage '{}' ({}x{}, {} sous-titres .srt)",
+            filename,
+            target_w,
+            target_h,
+            srt_cues.len()
+        );
+
+        Ok(Self {
+            filename,
+            target_w,
+            target_h,
+            pipeline,
+            frame_slot,
+            paused: false,
+            eos_reached: false,
+            srt_cues,
+        })
+    }
+
+    pub fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn is_eos(&self) -> bool {
+        self.eos_reached
+    }
+
+    /// Copie la dernière trame RGBA dans `dst` si elle est plus récente que `last_seq`.
+    pub fn copy_frame_if_newer(&self, dst: &mut Vec<u8>, last_seq: u64) -> Option<u64> {
+        let slot = self.frame_slot.lock();
+        let expected = (self.target_w as usize) * (self.target_h as usize) * 4;
+        if slot.seq != last_seq && slot.rgba.len() == expected {
+            if dst.len() != expected {
+                dst.resize(expected, 0);
+            }
+            dst.copy_from_slice(&slot.rgba);
+            Some(slot.seq)
+        } else {
+            None
+        }
+    }
+
+    pub fn poll_bus(&mut self) {
+        if let Some(bus) = self.pipeline.bus() {
+            while let Some(msg) = bus.pop() {
+                use gst::MessageView;
+                match msg.view() {
+                    MessageView::Eos(..) => {
+                        self.eos_reached = true;
+                        self.paused = true;
+                        let _ = self.pipeline.set_state(gst::State::Paused);
+                    }
+                    MessageView::Error(err) => {
+                        log::warn!("[Lecture VR] Erreur pipeline : {}", err.error());
+                        self.paused = true;
+                        let _ = self.pipeline.set_state(gst::State::Paused);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn toggle_play_pause(&mut self) {
+        if self.paused {
+            if self.eos_reached {
+                self.seek_to_secs(0.0);
+                self.eos_reached = false;
+            }
+            let _ = self.pipeline.set_state(gst::State::Playing);
+            self.paused = false;
+        } else {
+            let _ = self.pipeline.set_state(gst::State::Paused);
+            self.paused = true;
+        }
+    }
+
+    pub fn seek_to_secs(&mut self, secs: f64) {
+        let ns = (secs.max(0.0) * 1_000_000_000.0) as u64;
+        let _ = self.pipeline.seek_simple(
+            gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+            gst::ClockTime::from_nseconds(ns),
+        );
+        self.eos_reached = false;
+    }
+
+    pub fn seek_relative_secs(&mut self, delta_secs: f64) {
+        let (pos, dur) = self.position_and_duration_secs();
+        let target = if dur > 0.0 {
+            (pos + delta_secs).clamp(0.0, dur)
+        } else {
+            (pos + delta_secs).max(0.0)
+        };
+        self.seek_to_secs(target);
+    }
+
+    pub fn position_and_duration_secs(&self) -> (f64, f64) {
+        let pos = self
+            .pipeline
+            .query_position::<gst::ClockTime>()
+            .map(|t| t.nseconds() as f64 / 1_000_000_000.0)
+            .unwrap_or(0.0);
+        let dur = self
+            .pipeline
+            .query_duration::<gst::ClockTime>()
+            .map(|t| t.nseconds() as f64 / 1_000_000_000.0)
+            .unwrap_or(0.0);
+        (pos, dur)
+    }
+
+    pub fn active_subtitle(&self, pos_secs: f64) -> Option<&str> {
+        if self.srt_cues.is_empty() || !pos_secs.is_finite() || pos_secs < 0.0 {
+            return None;
+        }
+        let pos_ms = (pos_secs * 1000.0) as u64;
+        self.srt_cues
+            .iter()
+            .find(|c| pos_ms >= c.start_ms && pos_ms <= c.end_ms)
+            .map(|c| c.text.as_str())
+    }
+}
+
+impl Drop for VrDvrPlayer {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
 }
 
 #[cfg(test)]

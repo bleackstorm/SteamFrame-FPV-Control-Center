@@ -21,6 +21,7 @@ pub struct VrMenuState {
     pub feedback: Option<(String, bool, Instant)>,
     pub recordings: Vec<RecordingEntry>,
     pub rec_scroll: usize,
+    pub rec_delete_mode: bool,
     pub rec_delete_confirm: Option<(PathBuf, Instant)>,
 }
 
@@ -39,6 +40,7 @@ impl Default for VrMenuState {
             feedback: None,
             recordings: Vec::new(),
             rec_scroll: 0,
+            rec_delete_mode: false,
             rec_delete_confirm: None,
         }
     }
@@ -162,6 +164,7 @@ impl VrMenuState {
         self.page = VrMenuPage::Main;
         self.selected_idx = 0;
         self.quit_confirm_until = None;
+        self.rec_delete_mode = false;
         self.rec_delete_confirm = None;
         if self.open {
             self.feedback = None;
@@ -175,6 +178,7 @@ impl VrMenuState {
             return false;
         }
         self.quit_confirm_until = None;
+        self.rec_delete_mode = false;
         self.rec_delete_confirm = None;
         match self.page {
             VrMenuPage::Display => {
@@ -213,6 +217,7 @@ impl VrMenuState {
             return;
         }
         self.quit_confirm_until = None;
+        self.rec_delete_mode = false;
         self.rec_delete_confirm = None;
         let count = self.current_item_count().max(1) as isize;
         self.selected_idx = (self.selected_idx as isize + delta).rem_euclid(count) as usize;
