@@ -122,6 +122,7 @@ impl FrameMailbox {
     /// Publie une trame DMA-BUF zéro-copie (sans aucune copie pixel côté CPU).
     fn publish_dmabuf(&mut self, dmabuf: DmaBufFrame) {
         self.last_received_at = Some(dmabuf.received_at);
+        self.ready_meta = None;
         self.dmabuf_ready = Some(dmabuf);
         self.frame_condvar.notify_all();
     }
@@ -492,7 +493,13 @@ fn copy_video_frame_strided(
             let total = row_bytes * h;
             dst.clear();
             dst.reserve(total);
-            let stride = vframe.plane_stride()[0] as usize;
+            let Some(&raw_stride) = vframe.plane_stride().first() else {
+                return false;
+            };
+            if raw_stride <= 0 {
+                return false;
+            }
+            let stride = raw_stride as usize;
             let Ok(plane) = vframe.plane_data(0) else {
                 return false;
             };
@@ -517,7 +524,13 @@ fn copy_video_frame_strided(
             dst.clear();
             dst.reserve(y_total + uv_total);
 
-            let y_stride = vframe.plane_stride()[0] as usize;
+            let Some(&raw_y_stride) = vframe.plane_stride().first() else {
+                return false;
+            };
+            if raw_y_stride <= 0 {
+                return false;
+            }
+            let y_stride = raw_y_stride as usize;
             let Ok(y_plane) = vframe.plane_data(0) else {
                 return false;
             };
@@ -533,7 +546,13 @@ fn copy_video_frame_strided(
                 }
             }
 
-            let uv_stride = vframe.plane_stride()[1] as usize;
+            let Some(&raw_uv_stride) = vframe.plane_stride().get(1) else {
+                return false;
+            };
+            if raw_uv_stride <= 0 {
+                return false;
+            }
+            let uv_stride = raw_uv_stride as usize;
             let Ok(uv_plane) = vframe.plane_data(1) else {
                 return false;
             };

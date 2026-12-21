@@ -6,7 +6,7 @@ use gpui::{div, prelude::*, rgb, rgba, Context, IntoElement, SharedString};
 
 impl SteamFrameGpuiApp {
     pub(super) fn render_profiles_battery_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let profiles = VehicleProfile::list_all();
+        let profiles = &self.cached_profiles;
 self.render_settings_card(
                 "🚗 Profils Véhicules & Batterie LiPo",
                 COLOR_GREEN,
@@ -20,7 +20,7 @@ self.render_settings_card(
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .children(profiles.into_iter().enumerate().map(|(idx, prof)| {
+                            .children(profiles.iter().enumerate().map(|(idx, prof)| {
                                 let is_active = self.cfg.active_profile.eq_ignore_ascii_case(&prof.name);
                                 let label = format!("{} (V3:{})", prof.name, prof.gear_3_max);
                                 let prof_clone = prof.clone();
@@ -65,6 +65,7 @@ self.render_settings_card(
                                             Ok(path) => {
                                                 this.cfg.active_profile = name;
                                                 this.controls.save_full_config(&this.cfg);
+                                                this.cached_profiles = VehicleProfile::list_all();
                                                 this.profile_feedback = format!(
                                                     "Profil sauvegardé : {:?}",
                                                     path.file_name().unwrap_or_default()

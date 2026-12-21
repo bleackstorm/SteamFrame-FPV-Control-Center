@@ -29,6 +29,7 @@ impl SteamFrameGpuiApp {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.active_tab = ActiveTab::Settings;
+                            this.settings_category = super::super::SettingsCategory::DvrSystem;
                             cx.notify();
                         }))
                         .child(label)
@@ -117,6 +118,7 @@ impl SteamFrameGpuiApp {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.active_tab = ActiveTab::Settings;
+                                    this.settings_category = super::super::SettingsCategory::DvrSystem;
                                     this.update_manager
                                         .download_and_install_async(info_for_install.clone());
                                     cx.notify();
@@ -137,6 +139,7 @@ impl SteamFrameGpuiApp {
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.active_tab = ActiveTab::Settings;
+                                    this.settings_category = super::super::SettingsCategory::DvrSystem;
                                     cx.notify();
                                 }))
                                 .child("Détails"),

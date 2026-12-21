@@ -90,6 +90,8 @@ impl FpvEngineController {
             telemetry_enabled_flag: Arc::new(AtomicBool::new(initial_telemetry_enabled)),
             head_tracking_enabled_flag: Arc::new(AtomicBool::new(initial_head_tracking_enabled)),
             control_source_flag: Arc::new(AtomicU8::new(ControlSource::G29.as_u8())),
+            g29_armed_flag: Arc::new(AtomicBool::new(false)),
+            controller_armed_flag: Arc::new(AtomicBool::new(false)),
             controller_vibration_pct: Arc::new(AtomicU8::new(100)),
             controller_invert_steering: Arc::new(AtomicBool::new(false)),
             controller_throttle_expo_pct: Arc::new(AtomicU8::new(0)),
@@ -760,6 +762,10 @@ pub fn compose_osd_and_publish(
         .dvr_recording_flag
         .store(ctx.active_dvr.is_some(), Ordering::Release);
     let g29_snapshot = sync_g29_status(ctx.cfg, ctx.g29_rx_opt, &ctx.shared.monitor);
+    ctx.shared.g29_armed_flag.store(
+        g29_snapshot.is_live() && g29_snapshot.armed,
+        Ordering::Release,
+    );
     let hud_ctrl_snapshot = sync_controller_status(
         &ctx.shared.control_source_flag,
         ctx.ctrl_worker_opt,
@@ -937,11 +943,11 @@ pub fn compose_osd_and_publish(
         if push_preview || fps_timer.elapsed() >= Duration::from_secs(1) {
             sync_video_status(ctx.cfg, ctx.video_rx_opt, &ctx.shared.monitor);
         }
-        let preview_arc = if push_preview {
+        let preview_buf = if push_preview {
             *last_preview_push = Some(Instant::now());
             // Conversion directe RGBA -> BGRA sur le worker (zéro swizzle/clone sur le thread UI GPUI)
             rgba_to_bgra_into(frame_slice, ctx.preview_bgra_scratch);
-            Some(Arc::new(ctx.preview_bgra_scratch.clone()))
+            Some(ctx.preview_bgra_scratch.clone())
         } else {
             None
         };
@@ -978,10 +984,10 @@ pub fn compose_osd_and_publish(
         mon.replay_buffered_bytes = ctx.shared.replay_buffer.buffered_bytes();
         mon.latest_head_pose = current_pose;
         mon.latest_telemetry = telem_snapshot.clone();
-        if let Some(arc) = preview_arc {
+        if let Some(buf) = preview_buf {
             mon.preview_width = ctx.cfg.video_width;
             mon.preview_height = ctx.cfg.video_height;
-            mon.preview_bgra = arc;
+            mon.preview_bgra = Some(buf);
             mon.preview_received_at = frame_received_at;
             mon.preview_frame_seq = mon.preview_frame_seq.wrapping_add(1);
         }
