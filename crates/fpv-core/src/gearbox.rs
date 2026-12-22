@@ -186,6 +186,10 @@ pub fn encode_src_command(source: ControlSource) -> String {
     crate::nomad_elrs::NomadHeadTracker::append_nmea_crc8(&format!("$SRC,{}", source.wire_tag()))
 }
 
+pub fn encode_menu_command(open: bool) -> String {
+    crate::nomad_elrs::NomadHeadTracker::append_nmea_crc8(if open { "$MENU,1" } else { "$MENU,0" })
+}
+
 pub fn encode_gears_command(limits: GearSpeedLimits) -> String {
     let s = limits.sanitized();
     crate::nomad_elrs::NomadHeadTracker::append_nmea_crc8(&format!(

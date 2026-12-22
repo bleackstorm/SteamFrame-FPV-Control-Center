@@ -23,6 +23,8 @@ pub struct XrVrMenuInputs {
     menu_toggle: xr::Action<bool>,
     menu_select: xr::Action<bool>,
     menu_back: xr::Action<bool>,
+    menu_tab_prev: xr::Action<bool>,
+    menu_tab_next: xr::Action<bool>,
     menu_nav: xr::Action<xr::Vector2f>,
     last_nav_step: Option<Instant>,
 }
@@ -44,17 +46,32 @@ impl XrVrMenuInputs {
         let menu_back = action_set
             .create_action::<bool>("menu_back", "Retour Menu VR", &[])
             .ok()?;
+        let menu_tab_prev = action_set
+            .create_action::<bool>("menu_tab_prev", "Onglet Précédent Menu VR", &[])
+            .ok()?;
+        let menu_tab_next = action_set
+            .create_action::<bool>("menu_tab_next", "Onglet Suivant Menu VR", &[])
+            .ok()?;
         let menu_nav = action_set
             .create_action::<xr::Vector2f>("menu_nav", "Navigation Menu VR", &[])
             .ok()?;
 
         if let Ok(profile) = instance.string_to_path("/interaction_profiles/oculus/touch_controller")
         {
-            if let (Ok(p_menu), Ok(p_y), Ok(p_a), Ok(p_b), Ok(p_lstick), Ok(p_rstick)) = (
+            if let (
+                Ok(p_menu),
+                Ok(p_y),
+                Ok(p_a),
+                Ok(p_b),
+                Ok(p_x),
+                Ok(p_lstick),
+                Ok(p_rstick),
+            ) = (
                 instance.string_to_path("/user/hand/left/input/menu/click"),
                 instance.string_to_path("/user/hand/left/input/y/click"),
                 instance.string_to_path("/user/hand/right/input/a/click"),
                 instance.string_to_path("/user/hand/right/input/b/click"),
+                instance.string_to_path("/user/hand/left/input/x/click"),
                 instance.string_to_path("/user/hand/left/input/thumbstick"),
                 instance.string_to_path("/user/hand/right/input/thumbstick"),
             ) {
@@ -65,6 +82,7 @@ impl XrVrMenuInputs {
                         xr::Binding::new(&menu_toggle, p_y),
                         xr::Binding::new(&menu_select, p_a),
                         xr::Binding::new(&menu_back, p_b),
+                        xr::Binding::new(&menu_tab_next, p_x),
                         xr::Binding::new(&menu_nav, p_lstick),
                         xr::Binding::new(&menu_nav, p_rstick),
                     ],
@@ -73,10 +91,20 @@ impl XrVrMenuInputs {
         }
         if let Ok(profile) = instance.string_to_path("/interaction_profiles/valve/index_controller")
         {
-            if let (Ok(p_lb), Ok(p_ra), Ok(p_rb), Ok(p_lstick), Ok(p_rstick)) = (
+            if let (
+                Ok(p_lb),
+                Ok(p_ra),
+                Ok(p_rb),
+                Ok(p_ltrig),
+                Ok(p_rtrig),
+                Ok(p_lstick),
+                Ok(p_rstick),
+            ) = (
                 instance.string_to_path("/user/hand/left/input/b/click"),
                 instance.string_to_path("/user/hand/right/input/a/click"),
                 instance.string_to_path("/user/hand/right/input/b/click"),
+                instance.string_to_path("/user/hand/left/input/trigger/click"),
+                instance.string_to_path("/user/hand/right/input/trigger/click"),
                 instance.string_to_path("/user/hand/left/input/thumbstick"),
                 instance.string_to_path("/user/hand/right/input/thumbstick"),
             ) {
@@ -86,6 +114,8 @@ impl XrVrMenuInputs {
                         xr::Binding::new(&menu_toggle, p_lb),
                         xr::Binding::new(&menu_select, p_ra),
                         xr::Binding::new(&menu_back, p_rb),
+                        xr::Binding::new(&menu_tab_prev, p_ltrig),
+                        xr::Binding::new(&menu_tab_next, p_rtrig),
                         xr::Binding::new(&menu_nav, p_lstick),
                         xr::Binding::new(&menu_nav, p_rstick),
                     ],
@@ -122,6 +152,8 @@ impl XrVrMenuInputs {
             menu_toggle,
             menu_select,
             menu_back,
+            menu_tab_prev,
+            menu_tab_next,
             menu_nav,
             last_nav_step: None,
         })
@@ -142,6 +174,18 @@ impl XrVrMenuInputs {
         }
         if !control.is_vr_menu_open() {
             return;
+        }
+        if let Ok(st) = self.menu_tab_prev.state(session, xr::Path::NULL) {
+            if st.is_active && st.changed_since_last_sync && st.current_state {
+                control.vr_menu_cycle_page(-1);
+                return;
+            }
+        }
+        if let Ok(st) = self.menu_tab_next.state(session, xr::Path::NULL) {
+            if st.is_active && st.changed_since_last_sync && st.current_state {
+                control.vr_menu_cycle_page(1);
+                return;
+            }
         }
         if let Ok(st) = self.menu_back.state(session, xr::Path::NULL) {
             if st.is_active && st.changed_since_last_sync && st.current_state {

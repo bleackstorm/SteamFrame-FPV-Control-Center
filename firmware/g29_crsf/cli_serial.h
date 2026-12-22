@@ -242,6 +242,15 @@ void traiterLigneSerie(char* commande, bool depuisUsb) {
     return;
   }
 
+  // État d'ouverture du Menu VR sur SteamFrame FPV : $MENU,1 (ouvert) ou $MENU,0 (fermé)
+  // Bloque le passage de rapports L1/R1, l'armement et les gaz côté G29 tant que le menu est ouvert.
+  if (strncmp(commande, "$MENU,", 6) == 0) {
+    bool ouvert = (commande[6] == '1');
+    __atomic_store_n(&vrMenuOuvert, ouvert, __ATOMIC_RELEASE);
+    __atomic_store_n(&dernierPaquetMenu_ms, millis(), __ATOMIC_RELEASE);
+    return;
+  }
+
   // Sélection de la source de pilotage : $SRC,G29 ou $SRC,EXT (Steam Controller)
   if (strncmp(commande, "$SRC,", 5) == 0) {
     const char* mode = commande + 5;

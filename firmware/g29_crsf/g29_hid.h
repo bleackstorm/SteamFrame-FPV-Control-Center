@@ -473,6 +473,8 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
       if (b7 & BOUTON_PS_MASK_B7)              btnsActuels |= EVT_BTN_PS;
       if (boutonsEpaule & BOUTON_L3_MASK)      btnsActuels |= EVT_BTN_L3;
       if (boutonsEpaule & BOUTON_R3_MASK)      btnsActuels |= EVT_BTN_R3;
+      if (boutonsEpaule & PALETTE_MOINS_MASK)  btnsActuels |= EVT_BTN_L1;
+      if (boutonsEpaule & PALETTE_PLUS_MASK)   btnsActuels |= EVT_BTN_R1;
 
       uint8_t dpadActuel = (b5 & DPAD_MASK_B5);
       if (etatDpadPrec != 0xFF && dpadActuel != etatDpadPrec) {
@@ -487,7 +489,8 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
       if (frontsMontants != 0) {
         __atomic_fetch_or(&evtBoutonsMasque, frontsMontants, __ATOMIC_ACQ_REL);
       }
-      etatBoutonsCockpitPrec = btnsActuels & 0x01FF; // Mémorise uniquement les boutons (pas le D-Pad)
+      // Mémorise uniquement les boutons (y compris L1/R1), pas le D-Pad
+      etatBoutonsCockpitPrec = btnsActuels & ~(EVT_BTN_DPAD_UP | EVT_BTN_DPAD_DOWN | EVT_BTN_DPAD_LEFT | EVT_BTN_DPAD_RIGHT);
     }
 
     // Si la source active est la manette externe (Steam Controller), on maintient la liaison USB
@@ -511,9 +514,10 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     bool pPlusActuel  = (boutonsEpaule & PALETTE_PLUS_MASK);
     bool pMoinsActuel = (boutonsEpaule & PALETTE_MOINS_MASK);
     bool armActuel    = (boutonsEpaule & BOUTON_ARM_MASK);
+    bool menuVrActif  = menuVrEstActif();
 
     // Bascule ARM / DÉSARMÉ sur front montant de R2.
-    // Armement autorisé uniquement après l'init FFB, au point mort et accélérateur relâché.
+    // Désarmement toujours autorisé ; armement bloqué si Menu VR ouvert, init FFB en cours, rapport != N ou gaz non nuls.
     if (armActuel && !boutonArmDejaEnfonce) {
       if (estArme) {
         estArme = false;
@@ -523,6 +527,8 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
         momentDesarmement_ms = millis();
         momentArmement_ms = 0;
         cockpitEtatModifie = true;
+      } else if (menuVrActif) {
+        // Sécurité : interdire l'armement tant que le Menu VR est ouvert
       } else if (etapeInitMoteur < ETAPES_INIT_FFB_TOTAL) {
         logArmRequis = 3;
       } else if (rapportEngage == 0 && accelRaw <= DEADZONE_PEDALE) {
@@ -541,7 +547,8 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     }
 
     if (pPlusActuel && !palettePlusDejaEnfoncee) {
-      if (rapportEngage < 3 && !(rapportEngage < 0 && accelRaw > DEADZONE_PEDALE)) {
+      // Lorsque le Menu VR est ouvert, R1 navigue dans les onglets et ne passe pas de rapport
+      if (!menuVrActif && rapportEngage < 3 && !(rapportEngage < 0 && accelRaw > DEADZONE_PEDALE)) {
         int8_t ancienRapport = rapportEngage;
         rapportEngage++;
         majLedRequise = true;
@@ -557,7 +564,8 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     }
 
     if (pMoinsActuel && !paletteMoinsDejaEnfoncee) {
-      if (rapportEngage > -1 && !(rapportEngage <= 0 && accelRaw > DEADZONE_PEDALE)) {
+      // Lorsque le Menu VR est ouvert, L1 navigue dans les onglets et ne rétrograde pas
+      if (!menuVrActif && rapportEngage > -1 && !(rapportEngage <= 0 && accelRaw > DEADZONE_PEDALE)) {
         rapportEngage--;
         majLedRequise = true;
         cockpitEtatModifie = true;
@@ -664,7 +672,7 @@ void __not_in_flash_func(tuh_hid_report_received_cb)(uint8_t dev_addr, uint8_t i
     uint16_t vVolant = constrain((int32_t)(CRSF_VAL_MID - y * (CRSF_VAL_MAX - CRSF_VAL_MID)), CRSF_VAL_MIN, CRSF_VAL_MAX);
 
     uint16_t vAccel = CRSF_VAL_MID;
-    if (estArme && accelRaw > DEADZONE_PEDALE) {   // Désarmé : gaz coupés quoi qu'il arrive
+    if (estArme && !menuVrActif && accelRaw > DEADZONE_PEDALE) {   // Désarmé ou Menu VR ouvert : gaz coupés quoi qu'il arrive
       if (rapportEngage == -1) {
         vAccel = constrain(map(accelRaw, DEADZONE_PEDALE, 65535, configSysteme.gazArriereMin, configSysteme.gazArriereMax), CRSF_VAL_MIN, CRSF_VAL_MAX);
       } else if (rapportEngage >= 1 && rapportEngage <= 3) {

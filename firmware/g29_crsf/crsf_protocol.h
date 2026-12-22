@@ -326,6 +326,8 @@ void gererSortieCockpit() {
       { EVT_BTN_DPAD_DOWN,  "DPAD_DOWN" },
       { EVT_BTN_DPAD_LEFT,  "DPAD_LEFT" },
       { EVT_BTN_DPAD_RIGHT, "DPAD_RIGHT" },
+      { EVT_BTN_L1,         "L1" },
+      { EVT_BTN_R1,         "R1" },
     };
     char bufEvt[32];
     for (size_t i = 0; i < sizeof(TABLE_BOUTONS) / sizeof(TABLE_BOUTONS[0]); i++) {

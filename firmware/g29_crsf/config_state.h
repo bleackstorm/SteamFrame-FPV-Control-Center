@@ -59,6 +59,7 @@
 #define INTERVALLE_COCKPIT_MS 50   // 20 Hz
 #define TIMEOUT_HT_MS         500  // Retour au centre si le casque ne répond plus
 #define TIMEOUT_RC_EXT_MS     400  // Watchdog failsafe si la manette externe (Steam Controller) ne répond plus
+#define TIMEOUT_MENU_VR_MS    1500 // Sécurité : expiration automatique de l'état Menu VR si le casque se déconnecte
 
 // Source active de pilotage (bascule via $SRC,G29 ou $SRC,EXT)
 enum SourceControle : uint8_t {
@@ -81,6 +82,8 @@ enum CockpitBoutonBit : uint16_t {
   EVT_BTN_DPAD_DOWN  = (1 << 10),
   EVT_BTN_DPAD_LEFT  = (1 << 11),
   EVT_BTN_DPAD_RIGHT = (1 << 12),
+  EVT_BTN_L1         = (1 << 13),
+  EVT_BTN_R1         = (1 << 14),
 };
 
 // Armement ELRS : AUX1 = canal 5 (réservé, ne peut pas être mappé ailleurs)
@@ -234,6 +237,16 @@ volatile uint8_t  etatDpadPrec = 0xFF;
 bool              cockpitEchoUSB = true;           // Actif par défaut pour liaison directe USB-C (/dev/ttyACM0)
 uint32_t          dernierPaquetHT_ms = 0;
 volatile bool     htActif = false;
+volatile bool     vrMenuOuvert = false;
+volatile uint32_t dernierPaquetMenu_ms = 0;
+
+static inline bool menuVrEstActif() {
+  if (!__atomic_load_n(&vrMenuOuvert, __ATOMIC_ACQUIRE)) {
+    return false;
+  }
+  uint32_t last = __atomic_load_n(&dernierPaquetMenu_ms, __ATOMIC_ACQUIRE);
+  return (millis() - last) <= TIMEOUT_MENU_VR_MS;
+}
 
 // Pilotage externe (Steam Controller via SteamFrame FPV -> Radxa -> RP2350)
 volatile uint8_t  sourceActive = SRC_G29;

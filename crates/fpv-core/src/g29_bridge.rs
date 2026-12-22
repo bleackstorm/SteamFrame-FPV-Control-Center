@@ -26,6 +26,7 @@ pub trait FpvControlTarget: Send + Sync + 'static {
     }
     fn vr_menu_move(&self, _delta: i32) {}
     fn vr_menu_adjust(&self, _delta: i32) {}
+    fn vr_menu_cycle_page(&self, _delta: i32) {}
     fn vr_menu_activate(&self) {}
     fn request_recenter(&self) {}
     fn toggle_dvr(&self) -> bool {
@@ -196,6 +197,8 @@ pub enum G29ButtonEvent {
     Ps,
     L3,
     R3,
+    L1,
+    R1,
     DpadUp,
     DpadDown,
     DpadLeft,
@@ -214,6 +217,8 @@ impl G29ButtonEvent {
             "PS" => Some(Self::Ps),
             "L3" => Some(Self::L3),
             "R3" => Some(Self::R3),
+            "L1" => Some(Self::L1),
+            "R1" => Some(Self::R1),
             "DPAD_UP" => Some(Self::DpadUp),
             "DPAD_DOWN" => Some(Self::DpadDown),
             "DPAD_LEFT" => Some(Self::DpadLeft),
@@ -645,6 +650,20 @@ impl G29BridgeReceiver {
                 }
                 None
             }
+            G29ButtonEvent::L1 if menu_open => {
+                if let Some(ctrl) = control {
+                    ctrl.vr_menu_cycle_page(-1);
+                }
+                None
+            }
+            G29ButtonEvent::R1 if menu_open => {
+                if let Some(ctrl) = control {
+                    ctrl.vr_menu_cycle_page(1);
+                }
+                None
+            }
+            // Hors menu VR, les palettes L1/R1 passent les rapports directement sur la RP2350
+            G29ButtonEvent::L1 | G29ButtonEvent::R1 => None,
             // Hors menu VR, les raccourcis cockpit du G29 ne s'exécutent que si le G29 est la source active
             _ if !g29_is_active => None,
             G29ButtonEvent::Cross | G29ButtonEvent::Ps | G29ButtonEvent::R3 => {

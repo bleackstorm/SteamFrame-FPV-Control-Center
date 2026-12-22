@@ -172,6 +172,23 @@ impl VrMenuState {
         self.open
     }
 
+    /// Change d'onglet via L1 (-1) ou R1 (+1) lorsque le menu VR est ouvert.
+    /// Retourne la nouvelle page si le menu est ouvert.
+    pub fn cycle_page(&mut self, delta: isize) -> Option<VrMenuPage> {
+        if !self.open {
+            return None;
+        }
+        self.page = self.page.cycle(delta);
+        self.selected_idx = 0;
+        self.rec_scroll = 0;
+        self.quit_confirm_until = None;
+        self.rec_delete_mode = false;
+        self.rec_delete_confirm = None;
+        self.feedback = None;
+        Some(self.page)
+    }
+
+    /// Ferme le menu VR (les onglets étant accessibles directement par L1 / R1).
     /// Retourne `true` si le menu reste ouvert, `false` s'il a été fermé.
     pub fn back(&mut self) -> bool {
         if !self.open {
@@ -180,36 +197,9 @@ impl VrMenuState {
         self.quit_confirm_until = None;
         self.rec_delete_mode = false;
         self.rec_delete_confirm = None;
-        match self.page {
-            VrMenuPage::Display => {
-                self.page = VrMenuPage::Main;
-                self.selected_idx = 4;
-                self.feedback = None;
-                true
-            }
-            VrMenuPage::Driving => {
-                self.page = VrMenuPage::Main;
-                self.selected_idx = 5;
-                self.feedback = None;
-                true
-            }
-            VrMenuPage::Recordings => {
-                self.page = VrMenuPage::Main;
-                self.selected_idx = 6;
-                self.feedback = None;
-                true
-            }
-            VrMenuPage::System => {
-                self.page = VrMenuPage::Main;
-                self.selected_idx = 7;
-                self.feedback = None;
-                true
-            }
-            VrMenuPage::Main => {
-                self.open = false;
-                false
-            }
-        }
+        self.feedback = None;
+        self.open = false;
+        false
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -254,10 +244,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_vr_menu_state_navigation_and_back() {
+    fn test_vr_menu_state_navigation_and_tabs() {
         let mut st = VrMenuState::default();
         assert!(!st.open);
         assert!(st.toggle());
+        assert_eq!(st.page, VrMenuPage::Main);
         assert_eq!(st.selected_idx, 0);
 
         // Wrap-around vers le bas / le haut
@@ -266,39 +257,16 @@ mod tests {
         st.move_selection(1);
         assert_eq!(st.selected_idx, 0);
 
-        // Sous-menu Affichage -> Retour revient sur Main(4) sans fermer
-        st.page = VrMenuPage::Display;
-        st.selected_idx = 2;
-        assert!(st.back());
-        assert!(st.open);
-        assert_eq!(st.page, VrMenuPage::Main);
-        assert_eq!(st.selected_idx, 4);
+        // Navigation d'onglets via R1 (+1) et L1 (-1) avec wrap-around
+        assert_eq!(st.cycle_page(1), Some(VrMenuPage::Display));
+        assert_eq!(st.selected_idx, 0);
+        assert_eq!(st.cycle_page(1), Some(VrMenuPage::Driving));
+        assert_eq!(st.cycle_page(1), Some(VrMenuPage::Recordings));
+        assert_eq!(st.cycle_page(1), Some(VrMenuPage::System));
+        assert_eq!(st.cycle_page(1), Some(VrMenuPage::Main));
+        assert_eq!(st.cycle_page(-1), Some(VrMenuPage::System));
 
-        // Sous-menu Pilotage -> Retour revient sur Main(5) sans fermer
-        st.page = VrMenuPage::Driving;
-        st.selected_idx = 3;
-        assert!(st.back());
-        assert!(st.open);
-        assert_eq!(st.page, VrMenuPage::Main);
-        assert_eq!(st.selected_idx, 5);
-
-        // Sous-menu Enregistrements -> Retour revient sur Main(6) sans fermer
-        st.page = VrMenuPage::Recordings;
-        st.selected_idx = 1;
-        assert!(st.back());
-        assert!(st.open);
-        assert_eq!(st.page, VrMenuPage::Main);
-        assert_eq!(st.selected_idx, 6);
-
-        // Sous-menu Système -> Retour revient sur Main(7) sans fermer
-        st.page = VrMenuPage::System;
-        st.selected_idx = 1;
-        assert!(st.back());
-        assert!(st.open);
-        assert_eq!(st.page, VrMenuPage::Main);
-        assert_eq!(st.selected_idx, 7);
-
-        // Second back ferme le menu
+        // B / Retour ferme directement le menu depuis n'importe quel onglet
         assert!(!st.back());
         assert!(!st.open);
     }

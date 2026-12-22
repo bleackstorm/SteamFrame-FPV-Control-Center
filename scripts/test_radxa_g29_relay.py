@@ -24,6 +24,7 @@ class TestRadxaG29Relay(unittest.TestCase):
             b"$RC,992,1065,992,992,1,2*12\n"
             b"$SRC,EXT*34\n"
             b"$GEARS,1065,1100,1150,1220,905,800*56\n"
+            b"$MENU,1*78\n"
             b"$PING,42\n"
             b"DROP TABLE\n"
         )
@@ -35,6 +36,7 @@ class TestRadxaG29Relay(unittest.TestCase):
                 b"$RC,992,1065,992,992,1,2*12\n",
                 b"$SRC,EXT*34\n",
                 b"$GEARS,1065,1100,1150,1220,905,800*56\n",
+                b"$MENU,1*78\n",
             ],
         )
         self.assertEqual(ping_lines, [b"$PING,42"])

@@ -690,6 +690,20 @@ impl EngineControlHandle {
         self.shared.vr_menu_state.lock().move_selection(delta);
     }
 
+    pub fn vr_menu_cycle_page(&self, delta: isize) {
+        if self.is_vr_playback_active() {
+            return;
+        }
+        let next_page = self.shared.vr_menu_state.lock().cycle_page(delta);
+        if next_page == Some(VrMenuPage::Recordings) {
+            let (dvr_dir, active_dvr) = self.current_dvr_dir_and_active();
+            self.shared
+                .vr_menu_state
+                .lock()
+                .refresh_recordings(&dvr_dir, active_dvr.as_deref());
+        }
+    }
+
     pub fn vr_menu_activate(&self) {
         if self.is_vr_playback_active() {
             if let Some(ref mut player) = *self.shared.vr_playback_player.lock() {
@@ -820,7 +834,19 @@ impl EngineControlHandle {
         let step: i32 = if delta >= 0 { 1 } else { -1 };
 
         match (page, idx) {
-            (VrMenuPage::Main, 0) => {
+            // --- ONGLET MENU RAPIDE (6 entrées) ---
+            (VrMenuPage::Main, 0) => match self.toggle_vr_passthrough() {
+                Ok(on) => self.shared.vr_menu_state.lock().set_feedback(
+                    if on {
+                        "PASSTHROUGH : ON"
+                    } else {
+                        "PASSTHROUGH : OFF"
+                    },
+                    false,
+                ),
+                Err(msg) => self.shared.vr_menu_state.lock().set_feedback(msg, true),
+            },
+            (VrMenuPage::Main, 1) => {
                 if is_activate {
                     let selected = self
                         .shared
@@ -858,7 +884,7 @@ impl EngineControlHandle {
                     self.shared.vr_menu_state.lock().cycle_profile(step);
                 }
             }
-            (VrMenuPage::Main, 1) => {
+            (VrMenuPage::Main, 2) => {
                 let target = match self.active_control_source() {
                     ControlSource::G29 => ControlSource::SteamController,
                     ControlSource::SteamController => ControlSource::G29,
@@ -878,7 +904,7 @@ impl EngineControlHandle {
                     }
                 }
             }
-            (VrMenuPage::Main, 2) => {
+            (VrMenuPage::Main, 3) => {
                 if !is_activate {
                     return;
                 }
@@ -888,7 +914,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback("TARE HT OK", false);
             }
-            (VrMenuPage::Main, 3) => {
+            (VrMenuPage::Main, 4) => {
                 if !is_activate {
                     return;
                 }
@@ -898,67 +924,14 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback(if rec { "DVR DEMARRE" } else { "DVR ARRETE" }, false);
             }
-            (VrMenuPage::Main, 4) => {
-                if !is_activate {
-                    return;
-                }
-                let mut st = self.shared.vr_menu_state.lock();
-                st.page = VrMenuPage::Display;
-                st.selected_idx = 0;
-                st.quit_confirm_until = None;
-                st.feedback = None;
-            }
-            (VrMenuPage::Main, 5) => {
-                if !is_activate {
-                    return;
-                }
-                let mut st = self.shared.vr_menu_state.lock();
-                st.page = VrMenuPage::Driving;
-                st.selected_idx = 0;
-                st.quit_confirm_until = None;
-                st.feedback = None;
-            }
-            (VrMenuPage::Main, 6) => {
-                if !is_activate {
-                    return;
-                }
-                let (dvr_dir, active_dvr) = self.current_dvr_dir_and_active();
-                let mut st = self.shared.vr_menu_state.lock();
-                st.page = VrMenuPage::Recordings;
-                st.selected_idx = 0;
-                st.rec_scroll = 0;
-                st.quit_confirm_until = None;
-                st.rec_delete_confirm = None;
-                st.feedback = None;
-                st.refresh_recordings(&dvr_dir, active_dvr.as_deref());
-            }
-            (VrMenuPage::Main, 7) => {
-                if !is_activate {
-                    return;
-                }
-                let mut st = self.shared.vr_menu_state.lock();
-                st.page = VrMenuPage::System;
-                st.selected_idx = 0;
-                st.quit_confirm_until = None;
-                st.feedback = None;
-            }
             (VrMenuPage::Main, _) => {
                 if !is_activate {
                     return;
                 }
                 self.vr_menu_handle_quit();
             }
-            // --- SOUS-MENU AFFICHAGE & OSD ---
+            // --- ONGLET AFFICHAGE & OSD (9 entrées) ---
             (VrMenuPage::Display, 0) => {
-                if !is_activate {
-                    return;
-                }
-                let mut st = self.shared.vr_menu_state.lock();
-                st.page = VrMenuPage::Main;
-                st.selected_idx = 4;
-                st.feedback = None;
-            }
-            (VrMenuPage::Display, 1) => {
                 let mut opt = self.shared.optical_params.lock();
                 opt.projection_mode = match (opt.projection_mode, step > 0) {
                     (ProjectionMode::Dome140, true) | (ProjectionMode::FlatQuad, false) => {
@@ -978,7 +951,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback("PROJECTION MAJ", false);
             }
-            (VrMenuPage::Display, 2) => {
+            (VrMenuPage::Display, 1) => {
                 let next_mode = {
                     let mut opt = self.shared.optical_params.lock();
                     opt.vr_lock_mode = opt.vr_lock_mode.cycle(step);
@@ -991,7 +964,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback(format!("ANCRAGE : {}", next_mode.label()), false);
             }
-            (VrMenuPage::Display, 3) => {
+            (VrMenuPage::Display, 2) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.screen_distance_m =
@@ -1000,7 +973,7 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Display, 4) => {
+            (VrMenuPage::Display, 3) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.vr_hud_smoothing =
@@ -1009,7 +982,7 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Display, 5) => {
+            (VrMenuPage::Display, 4) => {
                 let next_y = {
                     let mut opt = self.shared.optical_params.lock();
                     opt.screen_offset_y_deg = if is_activate {
@@ -1031,7 +1004,7 @@ impl EngineControlHandle {
                     log::debug!("[Menu VR] Décalage vertical écran VR : {:+.0}°", next_y);
                 }
             }
-            (VrMenuPage::Display, 6) => {
+            (VrMenuPage::Display, 5) => {
                 let next_x = {
                     let mut opt = self.shared.optical_params.lock();
                     opt.screen_offset_x_deg = if is_activate {
@@ -1053,14 +1026,14 @@ impl EngineControlHandle {
                     log::debug!("[Menu VR] Décalage horizontal écran VR : {:+.0}°", next_x);
                 }
             }
-            (VrMenuPage::Display, 7) => {
+            (VrMenuPage::Display, 6) => {
                 let next = self.toggle_telemetry();
                 self.shared
                     .vr_menu_state
                     .lock()
                     .set_feedback(if next { "OSD: ON" } else { "OSD: OFF" }, false);
             }
-            (VrMenuPage::Display, 8) => {
+            (VrMenuPage::Display, 7) => {
                 let next_scale = {
                     let mut opt = self.shared.optical_params.lock();
                     opt.vr_osd_scale = if is_activate {
@@ -1084,7 +1057,7 @@ impl EngineControlHandle {
                     );
                 }
             }
-            (VrMenuPage::Display, 9) => {
+            (VrMenuPage::Display, _) => {
                 let next_op = {
                     let mut opt = self.shared.optical_params.lock();
                     opt.osd_bg_opacity_pct = if is_activate {
@@ -1102,26 +1075,8 @@ impl EngineControlHandle {
                 };
                 self.shared.vr_menu_state.lock().set_feedback(msg, false);
             }
-            (VrMenuPage::Display, _) => {
-                match self.toggle_vr_passthrough() {
-                    Ok(on) => self.shared.vr_menu_state.lock().set_feedback(
-                        if on { "PASSTHROUGH : ON" } else { "PASSTHROUGH : OFF" },
-                        false,
-                    ),
-                    Err(msg) => self.shared.vr_menu_state.lock().set_feedback(msg, true),
-                }
-            }
-            // --- SOUS-MENU PILOTAGE, OPTIQUE & RADIO ---
+            // --- ONGLET PILOTAGE, OPTIQUE & RADIO (8 entrées) ---
             (VrMenuPage::Driving, 0) => {
-                if !is_activate {
-                    return;
-                }
-                let mut st = self.shared.vr_menu_state.lock();
-                st.page = VrMenuPage::Main;
-                st.selected_idx = 5;
-                st.feedback = None;
-            }
-            (VrMenuPage::Driving, 1) => {
                 let next = !self.shared.head_tracking_enabled_flag.load(Ordering::Acquire);
                 self.set_head_tracking_enabled(next);
                 self.shared
@@ -1129,18 +1084,18 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback(if next { "SUIVI HT: ON" } else { "SUIVI HT: OFF" }, false);
             }
-            (VrMenuPage::Driving, 2) => {
+            (VrMenuPage::Driving, 1) => {
                 let mut limits = *self.shared.gear_speed_limits.lock();
                 limits.forward_max[2] =
                     limits.forward_max[2].saturating_add_signed((step * 10) as i16);
                 self.set_gear_speed_limits(limits);
             }
-            (VrMenuPage::Driving, 3) => {
+            (VrMenuPage::Driving, 2) => {
                 let cur = self.shared.controller_vibration_pct.load(Ordering::Acquire) as i32;
                 let next = (cur + step * 10).clamp(0, 100) as u8;
                 self.set_controller_vibration_pct(next);
             }
-            (VrMenuPage::Driving, 4) => {
+            (VrMenuPage::Driving, 3) => {
                 if is_activate {
                     let next = !self.shared.audio_alerts.is_enabled();
                     if next && self.shared.audio_alerts.volume_pct() == 0 {
@@ -1161,7 +1116,7 @@ impl EngineControlHandle {
                     self.set_audio_volume_pct(next);
                 }
             }
-            (VrMenuPage::Driving, 5) => {
+            (VrMenuPage::Driving, 4) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.lens_k1 = ((opt.lens_k1 + step as f32 * 0.02) * 100.0).round() / 100.0;
@@ -1169,7 +1124,7 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Driving, 6) => {
+            (VrMenuPage::Driving, 5) => {
                 {
                     let mut opt = self.shared.optical_params.lock();
                     opt.camera_fov_deg =
@@ -1177,7 +1132,7 @@ impl EngineControlHandle {
                 }
                 self.persist_live_config();
             }
-            (VrMenuPage::Driving, 7) => {
+            (VrMenuPage::Driving, 6) => {
                 if is_activate {
                     let (ch, ip_str) = {
                         let st = self.shared.vr_menu_state.lock();
@@ -1211,24 +1166,15 @@ impl EngineControlHandle {
                     self.shared.vr_menu_state.lock().cycle_vtx_tx_power(step);
                 }
             }
+            // --- ONGLET ENREGISTREMENTS DVR ---
             (VrMenuPage::Recordings, 0) => {
-                if !is_activate {
-                    return;
-                }
-                let mut st = self.shared.vr_menu_state.lock();
-                st.page = VrMenuPage::Main;
-                st.selected_idx = 6;
-                st.rec_delete_confirm = None;
-                st.feedback = None;
-            }
-            (VrMenuPage::Recordings, 1) => {
                 let rec = self.toggle_dvr();
                 let (dvr_dir, active_dvr) = self.current_dvr_dir_and_active();
                 let mut st = self.shared.vr_menu_state.lock();
                 st.refresh_recordings(&dvr_dir, active_dvr.as_deref());
                 st.set_feedback(if rec { "DVR DEMARRE" } else { "DVR ARRETE" }, false);
             }
-            (VrMenuPage::Recordings, 2) => {
+            (VrMenuPage::Recordings, 1) => {
                 if !is_activate {
                     return;
                 }
@@ -1238,7 +1184,7 @@ impl EngineControlHandle {
                     .lock()
                     .set_feedback("REPLAY 30S LANCE...", false);
             }
-            (VrMenuPage::Recordings, 3) => {
+            (VrMenuPage::Recordings, 2) => {
                 if !is_activate {
                     return;
                 }
@@ -1334,24 +1280,15 @@ impl EngineControlHandle {
                     }
                 }
             }
-            // --- SOUS-MENU SYSTEME & CALIBRATION ---
+            // --- ONGLET SYSTEME & CALIBRATION (3 entrées) ---
             (VrMenuPage::System, 0) => {
-                if !is_activate {
-                    return;
-                }
-                let mut st = self.shared.vr_menu_state.lock();
-                st.page = VrMenuPage::Main;
-                st.selected_idx = 7;
-                st.feedback = None;
-            }
-            (VrMenuPage::System, 1) => {
                 let next = self.toggle_test_pattern();
                 self.shared.vr_menu_state.lock().set_feedback(
                     if next { "MIRE TEST : ON" } else { "MIRE TEST : OFF" },
                     false,
                 );
             }
-            (VrMenuPage::System, 2) => {
+            (VrMenuPage::System, 1) => {
                 if !is_activate {
                     return;
                 }

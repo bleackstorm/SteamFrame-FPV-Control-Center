@@ -7,8 +7,8 @@ mod hidraw_ibex;
 mod types;
 
 pub use gearbox::{
-    brake_to_crsf, encode_gears_command, encode_rc_frame, encode_src_command, steering_to_crsf,
-    throttle_to_crsf, throttle_to_crsf_curved,
+    brake_to_crsf, encode_gears_command, encode_menu_command, encode_rc_frame, encode_src_command,
+    steering_to_crsf, throttle_to_crsf, throttle_to_crsf_curved,
 };
 #[cfg(test)]
 use haptics::encode_ibex_rumble_report;
@@ -203,6 +203,8 @@ impl SteamControllerWorker {
         let mut last_battery_poll: Option<Instant> = None;
         let battery_poll_busy = Arc::new(AtomicBool::new(false));
         let mut last_src_sync: Option<Instant> = None;
+        let mut last_menu_open = false;
+        let mut last_menu_sync: Option<Instant> = None;
         let mut last_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
         let mut pressed_keys: Vec<u16> = Vec::with_capacity(16);
         let mut haptics = SteamHapticsSynthesizer::new();
@@ -243,6 +245,16 @@ impl SteamControllerWorker {
         while !stop_flag.load(Ordering::Acquire) {
             let loop_start = Instant::now();
             let desired_source = ControlSource::from_u8(active_source.load(Ordering::Acquire));
+            let menu_open_now = control.is_vr_menu_open();
+            let menu_sync_due = menu_open_now
+                && last_menu_sync
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(SRC_RESYNC_INTERVAL_MS));
+            if menu_open_now != last_menu_open || menu_sync_due {
+                last_menu_open = menu_open_now;
+                last_menu_sync = Some(Instant::now());
+                let menu_cmd = encode_menu_command(menu_open_now);
+                let _ = socket.send_to(menu_cmd.as_bytes(), target);
+            }
             let current_gears = gear_speed_limits.lock().sanitized();
             let is_local_armed = state.lock().armed;
             let gears_due = last_gears_sync
@@ -709,7 +721,8 @@ impl SteamControllerWorker {
             gp.set_rumble(0, 0);
         }
 
-        // À l'arrêt propre, envoyer un état désarmé si le Steam Controller était actif
+        // À l'arrêt propre, notifier la fermeture du Menu VR à la RP2350 et envoyer un état désarmé si actif
+        let _ = socket.send_to(encode_menu_command(false).as_bytes(), target);
         if ControlSource::from_u8(active_source.load(Ordering::Acquire))
             == ControlSource::SteamController
         {
@@ -785,6 +798,10 @@ impl SteamControllerWorker {
             }
             // Actions Cockpit & Menu Rapide VR (exécutées hors du verrou `state.lock()`)
             BTN_START => return (false, Some(DeferredControlAction::ToggleVrMenu)),
+            BTN_TL if menu_open => {
+                return (false, Some(DeferredControlAction::VrMenuCyclePage(-1)))
+            }
+            BTN_TR if menu_open => return (false, Some(DeferredControlAction::VrMenuCyclePage(1))),
             BTN_SOUTH if menu_open => return (false, Some(DeferredControlAction::VrMenuActivate)),
             BTN_EAST if menu_open => return (false, Some(DeferredControlAction::VrMenuClose)),
             BTN_DPAD_UP if menu_open => return (false, Some(DeferredControlAction::VrMenuMove(-1))),
@@ -824,6 +841,8 @@ impl SteamControllerWorker {
     fn handle_standby_menu_key(key: u16, menu_open: bool) -> Option<DeferredControlAction> {
         match key {
             BTN_START => Some(DeferredControlAction::ToggleVrMenu),
+            BTN_TL if menu_open => Some(DeferredControlAction::VrMenuCyclePage(-1)),
+            BTN_TR if menu_open => Some(DeferredControlAction::VrMenuCyclePage(1)),
             BTN_SOUTH if menu_open => Some(DeferredControlAction::VrMenuActivate),
             BTN_EAST if menu_open => Some(DeferredControlAction::VrMenuClose),
             BTN_DPAD_UP if menu_open => Some(DeferredControlAction::VrMenuMove(-1)),
@@ -864,6 +883,10 @@ impl SteamControllerWorker {
                 control.vr_menu_adjust(delta);
                 None
             }
+            DeferredControlAction::VrMenuCyclePage(delta) => {
+                control.vr_menu_cycle_page(delta as isize);
+                None
+            }
             DeferredControlAction::Recenter => {
                 control.request_recenter();
                 Some("TARE HT OK".to_string())
@@ -894,6 +917,7 @@ enum DeferredControlAction {
     VrMenuClose,
     VrMenuMove(i32),
     VrMenuAdjust(i32),
+    VrMenuCyclePage(i32),
     Recenter,
     ToggleDvr,
     ToggleTelemetry,
@@ -1292,6 +1316,34 @@ mod tests {
         );
         assert!(matches!(menu_act, Some(DeferredControlAction::ToggleVrMenu)));
 
+        // Menu VR ouvert : L1/R1 changent d'onglet sans passer de rapport
+        let (_, tab_next) = SteamControllerWorker::handle_key_press_locked(
+            BTN_TR,
+            true,
+            true,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert!(matches!(
+            tab_next,
+            Some(DeferredControlAction::VrMenuCyclePage(1))
+        ));
+        assert_eq!(st.gear, 0);
+        let (_, tab_prev) = SteamControllerWorker::handle_key_press_locked(
+            BTN_TL,
+            true,
+            true,
+            &mut just_armed,
+            &mut st,
+            &mut haptics,
+        );
+        assert!(matches!(
+            tab_prev,
+            Some(DeferredControlAction::VrMenuCyclePage(-1))
+        ));
+        assert_eq!(st.gear, 0);
+
         // Menu VR ouvert : désarmement toujours autorisé, ré-armement bloqué
         SteamControllerWorker::handle_key_press_locked(
             BTN_SELECT,
@@ -1327,10 +1379,18 @@ mod tests {
         assert!(SteamControllerWorker::handle_standby_menu_key(BTN_EAST, false).is_none());
         assert!(SteamControllerWorker::handle_standby_menu_key(BTN_DPAD_UP, false).is_none());
 
-        // Menu ouvert : navigation complète autorisée, armement/boîte toujours ignorés
+        // Menu ouvert : navigation complète autorisée (y compris L1/R1 onglets), armement/palettes arrière toujours ignorés
         assert!(matches!(
             SteamControllerWorker::handle_standby_menu_key(BTN_START, true),
             Some(DeferredControlAction::ToggleVrMenu)
+        ));
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_TL, true),
+            Some(DeferredControlAction::VrMenuCyclePage(-1))
+        ));
+        assert!(matches!(
+            SteamControllerWorker::handle_standby_menu_key(BTN_TR, true),
+            Some(DeferredControlAction::VrMenuCyclePage(1))
         ));
         assert!(matches!(
             SteamControllerWorker::handle_standby_menu_key(BTN_SOUTH, true),
@@ -1357,6 +1417,7 @@ mod tests {
             Some(DeferredControlAction::VrMenuAdjust(1))
         ));
         assert!(SteamControllerWorker::handle_standby_menu_key(BTN_SELECT, true).is_none());
-        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_TR, true).is_none());
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_GRIPR, true).is_none());
+        assert!(SteamControllerWorker::handle_standby_menu_key(BTN_GRIPL, true).is_none());
     }
 }

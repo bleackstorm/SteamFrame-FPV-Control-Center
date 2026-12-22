@@ -33,7 +33,7 @@ MAX_SERIAL_RX_BUF = 4096
 MAX_SERIAL_TX_BUF = 4096
 
 # Préfixes autorisés du casque vers la RP2350 (bloque toute commande CLI brute comme B=BOOTSEL ou R=Reset)
-ALLOWED_INBOUND_PREFIXES = (b"$HT,", b"$RC,", b"$SRC,", b"$GEARS,")
+ALLOWED_INBOUND_PREFIXES = (b"$HT,", b"$RC,", b"$SRC,", b"$GEARS,", b"$MENU,")
 
 # Ordre de détection : USB CDC direct puis UART9_M1 (/dev/ttyS9, brochage Radxa Zero 3W documenté)
 SERIAL_CANDIDATES = (

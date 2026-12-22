@@ -19,6 +19,9 @@ impl FpvControlTarget for crate::engine::EngineControlHandle {
     fn vr_menu_adjust(&self, delta: i32) {
         self.vr_menu_adjust(delta);
     }
+    fn vr_menu_cycle_page(&self, delta: i32) {
+        self.vr_menu_cycle_page(delta as isize);
+    }
     fn vr_menu_activate(&self) {
         self.vr_menu_activate();
     }
@@ -55,20 +58,20 @@ mod tests {
         G29BridgeReceiver::process_line("$G29_EVT,BTN=OPTIONS", &state, Some(&ctrl), None);
         assert!(ctrl.is_vr_menu_open());
 
-        // Index 0 : PROFIL VEHICULE -> flèche droite parcourt, Cross applique
+        // Index 0 : PASSTHROUGH VR (accès rapide immédiat dès l'ouverture)
+        assert_eq!(ctrl.vr_menu_render_data().unwrap().selected_idx, 0);
+
+        // Index 1 : PROFIL VEHICULE -> flèche droite parcourt, Cross applique
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
         G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_RIGHT", &state, Some(&ctrl), None);
         G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
 
-        // Descendre 4 fois (0 -> 4 : AFFICHAGE & OSD) -> ouvrir Display -> changer Projection VR (1) et Ancrage VR (2) -> revenir avec Circle
-        for _ in 0..4 {
-            G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
-        }
-        G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
+        // Palette R1 : basculer directement sur l'onglet AFFICHAGE & OSD -> changer Projection VR (0) et Ancrage VR (1)
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=R1", &state, Some(&ctrl), None);
         assert_eq!(
             ctrl.vr_menu_render_data().unwrap().page,
             crate::telemetry_osd::VrMenuPage::Display
         );
-        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
         G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_RIGHT", &state, Some(&ctrl), None);
         let data = ctrl.vr_menu_render_data().unwrap();
         assert_eq!(data.projection_label, "CYL 140");
@@ -77,33 +80,28 @@ mod tests {
         G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
         G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_RIGHT", &state, Some(&ctrl), None);
         assert_eq!(ctrl.vr_menu_render_data().unwrap().vr_lock_label, "WORLD");
-        G29BridgeReceiver::process_line("$G29_EVT,BTN=CIRCLE", &state, Some(&ctrl), None);
-        assert!(ctrl.is_vr_menu_open());
+
+        // Palette R1 x2 : Display -> Driving -> Recordings, puis L1 x3 pour revenir sur Main
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=R1", &state, Some(&ctrl), None);
         assert_eq!(
             ctrl.vr_menu_render_data().unwrap().page,
-            crate::telemetry_osd::VrMenuPage::Main
+            crate::telemetry_osd::VrMenuPage::Driving
         );
-        assert_eq!(ctrl.vr_menu_render_data().unwrap().selected_idx, 4);
-
-        // Descendre 2 fois (4 -> 6 : ENREGISTREMENTS) -> ouvrir sous-page Enregistrements -> revenir avec Circle
-        for _ in 0..2 {
-            G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
-        }
-        G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=R1", &state, Some(&ctrl), None);
         assert_eq!(
             ctrl.vr_menu_render_data().unwrap().page,
             crate::telemetry_osd::VrMenuPage::Recordings
         );
-        G29BridgeReceiver::process_line("$G29_EVT,BTN=CIRCLE", &state, Some(&ctrl), None);
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=L1", &state, Some(&ctrl), None);
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=L1", &state, Some(&ctrl), None);
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=L1", &state, Some(&ctrl), None);
         assert_eq!(
             ctrl.vr_menu_render_data().unwrap().page,
             crate::telemetry_osd::VrMenuPage::Main
         );
-        assert_eq!(ctrl.vr_menu_render_data().unwrap().selected_idx, 6);
 
-        // Double confirmation sur Quitter l'App (index 8, après SYSTEME & MAJ à index 7)
-        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
-        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
+        // Double confirmation sur Quitter l'App (index 5 sur Main, ou DPAD_UP depuis 0)
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_UP", &state, Some(&ctrl), None);
         G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
         assert!(!ctrl.is_exit_requested());
         assert!(ctrl.vr_menu_render_data().unwrap().quit_confirm_pending);
@@ -124,14 +122,26 @@ mod tests {
         G29BridgeReceiver::process_line("$G29_EVT,BTN=TRIANGLE", &state, Some(&ctrl), None);
         assert_eq!(state.lock().active_toast(), None);
 
-        // En revanche, le G29 peut ouvrir et naviguer dans le Menu VR en parallèle
+        // En revanche, le G29 peut ouvrir et naviguer dans le Menu VR en parallèle (y compris L1/R1)
         G29BridgeReceiver::process_line("$G29_EVT,BTN=OPTIONS", &state, Some(&ctrl), None);
         assert!(ctrl.is_vr_menu_open());
 
-        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
-        assert_eq!(ctrl.vr_menu_render_data().unwrap().selected_idx, 1);
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=R1", &state, Some(&ctrl), None);
+        assert_eq!(
+            ctrl.vr_menu_render_data().unwrap().page,
+            crate::telemetry_osd::VrMenuPage::Display
+        );
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=L1", &state, Some(&ctrl), None);
+        assert_eq!(
+            ctrl.vr_menu_render_data().unwrap().page,
+            crate::telemetry_osd::VrMenuPage::Main
+        );
 
-        // Bascule vers G29 depuis le Menu VR (index 1 : SOURCE CONTROLE)
+        // Index 2 : SOURCE PILOTAGE -> Bascule vers G29 depuis le Menu VR
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
+        G29BridgeReceiver::process_line("$G29_EVT,BTN=DPAD_DOWN", &state, Some(&ctrl), None);
+        assert_eq!(ctrl.vr_menu_render_data().unwrap().selected_idx, 2);
+
         G29BridgeReceiver::process_line("$G29_EVT,BTN=CROSS", &state, Some(&ctrl), None);
         assert_eq!(
             ctrl.active_control_source(),
