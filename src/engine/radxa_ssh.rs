@@ -59,6 +59,59 @@ pub const VTX_TX_POWER_PRESETS: &[VtxTxPowerMode] = &[
     VtxTxPowerMode::Manual(55),
 ];
 
+const SSH_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+struct BusyGuard(Arc<AtomicBool>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn run_ssh_with_timeout(args: &[&str]) -> std::result::Result<(), String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut child = Command::new("ssh")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("erreur exécution ssh: {}", e))?;
+
+    let deadline = Instant::now() + SSH_EXEC_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut err_buf = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut err_buf);
+                }
+                return Err(format!("exit={}: {}", status, err_buf.trim()));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timeout SSH ({} s)", SSH_EXEC_TIMEOUT.as_secs()));
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("erreur attente ssh: {}", e));
+            }
+        }
+    }
+}
+
 /// Exécute de façon synchrone la mise à jour du canal 5.8 GHz sur la Radxa Zero 3W via SSH sécurisé.
 pub fn apply_radxa_wifi_channel_ssh(ch: u16, ip: std::net::IpAddr) -> std::result::Result<(), String> {
     // Vérifie qu'au moins la mise à jour config ou `iw` réussit (exit != 0 si tout échoue)
@@ -70,29 +123,22 @@ pub fn apply_radxa_wifi_channel_ssh(ch: u16, ip: std::net::IpAddr) -> std::resul
          [ \"$ok\" -eq 1 ]"
     );
 
-    let res = std::process::Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=2",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "--",
-            &format!("root@{}", ip),
-            &remote_cmd,
-        ])
-        .output();
-
-    match res {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err(format!(
-            "exit={}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Err(e) => Err(format!("erreur exécution ssh: {}", e)),
-    }
+    let target = format!("root@{}", ip);
+    run_ssh_with_timeout(&[
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=2",
+        "-o",
+        "ServerAliveInterval=2",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "--",
+        &target,
+        &remote_cmd,
+    ])
 }
 
 /// Applique à chaud la puissance d'émission (`iw wlan0 set txpower fixed ...`) ou le mode `AUTO`
@@ -104,8 +150,9 @@ pub fn apply_vtx_txpower_ssh(
 ) -> std::result::Result<(), String> {
     let vtx_cmd = match mode {
         VtxTxPowerMode::Auto => {
+            // Pas de guillemets simples internes car `vtx_cmd` est entouré de '...' sur la Radxa
             "killall alink_drone 2>/dev/null || true; \
-             if [ -f /etc/alink.conf ]; then sed -i 's/^power_level_0_to_4=0$/power_level_0_to_4=3/' /etc/alink.conf; fi; \
+             if [ -f /etc/alink.conf ]; then sed -i \"s/^power_level_0_to_4=0$/power_level_0_to_4=3/\" /etc/alink.conf; fi; \
              nohup /usr/bin/alink_drone >/dev/null 2>&1 </dev/null & \
              sleep 0.2; pidof alink_drone >/dev/null"
                 .to_string()
@@ -121,32 +168,25 @@ pub fn apply_vtx_txpower_ssh(
     };
 
     let radxa_hop_cmd = format!(
-        "ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=no root@{VTX_TUNNEL_IP} '{vtx_cmd}'"
+        "ssh -o BatchMode=yes -o ConnectTimeout=2 -o ServerAliveInterval=2 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=accept-new -- root@{VTX_TUNNEL_IP} '{vtx_cmd}'"
     );
 
-    let res = std::process::Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=3",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "--",
-            &format!("root@{}", radxa_ip),
-            &radxa_hop_cmd,
-        ])
-        .output();
-
-    match res {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err(format!(
-            "exit={}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Err(e) => Err(format!("erreur exécution ssh: {}", e)),
-    }
+    let target = format!("root@{}", radxa_ip);
+    run_ssh_with_timeout(&[
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=3",
+        "-o",
+        "ServerAliveInterval=2",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "--",
+        &target,
+        &radxa_hop_cmd,
+    ])
 }
 
 /// Lance en arrière-plan la mise à jour du canal 5.8 GHz sur la Radxa Zero 3W via SSH sécurisé.
@@ -161,29 +201,36 @@ pub fn spawn_apply_radxa_channel(
         menu_ref.lock().set_feedback("SSH DEJA EN COURS", true);
         return;
     }
+    let guard = BusyGuard(ssh_busy);
 
     let Ok(ip) = ip_str.trim().parse::<std::net::IpAddr>() else {
-        ssh_busy.store(false, Ordering::Release);
         menu_ref.lock().set_feedback("IP RADXA INVALIDE", true);
         return;
     };
 
     menu_ref.lock().set_feedback("ENVOI CANAL SSH...", false);
 
-    thread::spawn(move || {
-        let res = apply_radxa_wifi_channel_ssh(ch, ip);
-        ssh_busy.store(false, Ordering::Release);
-        match res {
-            Ok(()) => {
-                log::info!("[Menu VR] Canal 5.8GHz {} appliqué sur Radxa {}", ch, ip);
-                menu_ref.lock().set_feedback("CANAL RADXA OK", false);
+    let menu_bg = Arc::clone(&menu_ref);
+    if let Err(e) = thread::Builder::new()
+        .name("radxa-ssh-ch".into())
+        .spawn(move || {
+            let _guard = guard;
+            let res = apply_radxa_wifi_channel_ssh(ch, ip);
+            match res {
+                Ok(()) => {
+                    log::info!("[Menu VR] Canal 5.8GHz {} appliqué sur Radxa {}", ch, ip);
+                    menu_bg.lock().set_feedback("CANAL RADXA OK", false);
+                }
+                Err(err_msg) => {
+                    log::warn!("[Menu VR] Échec SSH canal Radxa ({})", err_msg);
+                    menu_bg.lock().set_feedback("ECHEC SSH RADXA", true);
+                }
             }
-            Err(err_msg) => {
-                log::warn!("[Menu VR] Échec SSH canal Radxa ({})", err_msg);
-                menu_ref.lock().set_feedback("ECHEC SSH RADXA", true);
-            }
-        }
-    });
+        })
+    {
+        log::warn!("[Menu VR] Échec spawn thread SSH canal : {}", e);
+        menu_ref.lock().set_feedback("ECHEC THREAD SSH", true);
+    }
 }
 
 /// Lance en arrière-plan le réglage à chaud de la puissance VTX (ou mode `AUTO`) via Radxa -> VTX.
@@ -197,35 +244,42 @@ pub fn spawn_apply_vtx_txpower(
         menu_ref.lock().set_feedback("SSH DEJA EN COURS", true);
         return;
     }
+    let guard = BusyGuard(ssh_busy);
 
     let Ok(ip) = ip_str.trim().parse::<std::net::IpAddr>() else {
-        ssh_busy.store(false, Ordering::Release);
         menu_ref.lock().set_feedback("IP RADXA INVALIDE", true);
         return;
     };
 
     menu_ref.lock().set_feedback("ENVOI VTX PWR...", false);
 
-    thread::spawn(move || {
-        let res = apply_vtx_txpower_ssh(mode, ip);
-        ssh_busy.store(false, Ordering::Release);
-        match res {
-            Ok(()) => {
-                log::info!(
-                    "[Menu VR] Puissance VTX ({}) appliquée à chaud via Radxa {}",
-                    mode.label(),
-                    ip
-                );
-                let msg = match mode {
-                    VtxTxPowerMode::Auto => "VTX AUTO (ALINK) OK".to_string(),
-                    VtxTxPowerMode::Manual(p) => format!("VTX PWR {} OK", p),
-                };
-                menu_ref.lock().set_feedback(msg, false);
+    let menu_bg = Arc::clone(&menu_ref);
+    if let Err(e) = thread::Builder::new()
+        .name("radxa-ssh-vtx".into())
+        .spawn(move || {
+            let _guard = guard;
+            let res = apply_vtx_txpower_ssh(mode, ip);
+            match res {
+                Ok(()) => {
+                    log::info!(
+                        "[Menu VR] Puissance VTX ({}) appliquée à chaud via Radxa {}",
+                        mode.label(),
+                        ip
+                    );
+                    let msg = match mode {
+                        VtxTxPowerMode::Auto => "VTX AUTO (ALINK) OK".to_string(),
+                        VtxTxPowerMode::Manual(p) => format!("VTX PWR {} OK", p),
+                    };
+                    menu_bg.lock().set_feedback(msg, false);
+                }
+                Err(err_msg) => {
+                    log::warn!("[Menu VR] Échec SSH puissance VTX ({})", err_msg);
+                    menu_bg.lock().set_feedback("ECHEC SSH VTX", true);
+                }
             }
-            Err(err_msg) => {
-                log::warn!("[Menu VR] Échec SSH puissance VTX ({})", err_msg);
-                menu_ref.lock().set_feedback("ECHEC SSH VTX", true);
-            }
-        }
-    });
+        })
+    {
+        log::warn!("[Menu VR] Échec spawn thread SSH VTX : {}", e);
+        menu_ref.lock().set_feedback("ECHEC THREAD SSH", true);
+    }
 }

@@ -8,6 +8,7 @@ via l'interface USB Gadget RNDIS (usb0) sans aucune dépendance externe (stdlib 
 import errno
 import fcntl
 import glob
+import ipaddress
 import json
 import os
 import select
@@ -270,6 +271,10 @@ class VtxTempPoller:
             return self._temp_c
 
     def _run(self) -> None:
+        try:
+            validated_ip = str(ipaddress.ip_address(self.vtx_ip.strip()))
+        except ValueError:
+            return
         cmd = [
             "ssh",
             "-o",
@@ -277,8 +282,15 @@ class VtxTempPoller:
             "-o",
             "ConnectTimeout=2",
             "-o",
+            "ServerAliveInterval=2",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
             "StrictHostKeyChecking=no",
-            f"root@{self.vtx_ip}",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "--",
+            f"root@{validated_ip}",
             "ipcinfo -t 2>/dev/null || awk '{print $2}' /sys/devices/virtual/mstar/msys/TEMP_R 2>/dev/null",
         ]
         while True:

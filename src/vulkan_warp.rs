@@ -496,8 +496,19 @@ impl VulkanWarpPipeline {
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
         let ds_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        let descriptor_set_layout =
-            unsafe { vk_device.create_descriptor_set_layout(&ds_layout_info, None)? };
+        let descriptor_set_layout = match unsafe {
+            vk_device.create_descriptor_set_layout(&ds_layout_info, None)
+        } {
+            Ok(l) => l,
+            Err(e) => {
+                unsafe {
+                    vk_device.destroy_image_view(output_view, None);
+                    vk_device.destroy_image(output_image, None);
+                    vk_device.free_memory(output_memory, None);
+                }
+                return Err(e.into());
+            }
+        };
 
         let push_range = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::COMPUTE,
@@ -508,11 +519,47 @@ impl VulkanWarpPipeline {
         let pl_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&layouts)
             .push_constant_ranges(&push_range);
-        let pipeline_layout = unsafe { vk_device.create_pipeline_layout(&pl_info, None)? };
+        let pipeline_layout = match unsafe { vk_device.create_pipeline_layout(&pl_info, None) } {
+            Ok(l) => l,
+            Err(e) => {
+                unsafe {
+                    vk_device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                    vk_device.destroy_image_view(output_view, None);
+                    vk_device.destroy_image(output_image, None);
+                    vk_device.free_memory(output_memory, None);
+                }
+                return Err(e.into());
+            }
+        };
 
         let shader_info = vk::ShaderModuleCreateInfo::default().code(&spirv);
-        let shader_module = unsafe { vk_device.create_shader_module(&shader_info, None)? };
-        let entry_name = std::ffi::CString::new("main")?;
+        let shader_module = match unsafe { vk_device.create_shader_module(&shader_info, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe {
+                    vk_device.destroy_pipeline_layout(pipeline_layout, None);
+                    vk_device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                    vk_device.destroy_image_view(output_view, None);
+                    vk_device.destroy_image(output_image, None);
+                    vk_device.free_memory(output_memory, None);
+                }
+                return Err(e.into());
+            }
+        };
+        let entry_name = match std::ffi::CString::new("main") {
+            Ok(n) => n,
+            Err(e) => {
+                unsafe {
+                    vk_device.destroy_shader_module(shader_module, None);
+                    vk_device.destroy_pipeline_layout(pipeline_layout, None);
+                    vk_device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                    vk_device.destroy_image_view(output_view, None);
+                    vk_device.destroy_image(output_image, None);
+                    vk_device.free_memory(output_memory, None);
+                }
+                return Err(e.into());
+            }
+        };
         let stage_info = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader_module)
@@ -552,7 +599,20 @@ impl VulkanWarpPipeline {
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .max_sets(4)
             .pool_sizes(&pool_sizes);
-        let descriptor_pool = unsafe { vk_device.create_descriptor_pool(&pool_info, None)? };
+        let descriptor_pool = match unsafe { vk_device.create_descriptor_pool(&pool_info, None) } {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe {
+                    vk_device.destroy_pipeline(pipeline, None);
+                    vk_device.destroy_pipeline_layout(pipeline_layout, None);
+                    vk_device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                    vk_device.destroy_image_view(output_view, None);
+                    vk_device.destroy_image(output_image, None);
+                    vk_device.free_memory(output_memory, None);
+                }
+                return Err(e.into());
+            }
+        };
 
         let set_layouts = [
             descriptor_set_layout,
@@ -563,7 +623,21 @@ impl VulkanWarpPipeline {
         let alloc_sets = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(descriptor_pool)
             .set_layouts(&set_layouts);
-        let sets_vec = unsafe { vk_device.allocate_descriptor_sets(&alloc_sets)? };
+        let sets_vec = match unsafe { vk_device.allocate_descriptor_sets(&alloc_sets) } {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe {
+                    vk_device.destroy_descriptor_pool(descriptor_pool, None);
+                    vk_device.destroy_pipeline(pipeline, None);
+                    vk_device.destroy_pipeline_layout(pipeline_layout, None);
+                    vk_device.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                    vk_device.destroy_image_view(output_view, None);
+                    vk_device.destroy_image(output_image, None);
+                    vk_device.free_memory(output_memory, None);
+                }
+                return Err(e.into());
+            }
+        };
         let descriptor_sets = [sets_vec[0], sets_vec[1]];
         let external_descriptor_sets = [sets_vec[2], sets_vec[3]];
 
@@ -718,17 +792,19 @@ impl VulkanWarpPipeline {
         };
 
         // 1. Transition output_image -> GENERAL (pour écriture Compute Storage)
+        // Barrière TRANSFER -> COMPUTE_SHADER pour sérialiser avec le cmd_copy_image (TRANSFER_READ)
+        // d'une frame précédente encore en vol sur la même file (évite le hazard Write-After-Read).
         let barrier_out_general = vk::ImageMemoryBarrier::default()
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::GENERAL)
-            .src_access_mask(vk::AccessFlags::empty())
+            .src_access_mask(vk::AccessFlags::TRANSFER_READ)
             .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
             .image(self.output_image)
             .subresource_range(subresource);
 
         vk_device.cmd_pipeline_barrier(
             cmd,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::DependencyFlags::empty(),
             &[],

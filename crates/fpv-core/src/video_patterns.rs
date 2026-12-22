@@ -185,12 +185,22 @@ pub fn nv12_to_rgba_or_bgra(
 ) {
     let w = width as usize;
     let h = height as usize;
-    let y_len = w * h;
-    let uv_len = y_len / 2;
-    if nv12.len() < y_len + uv_len || w == 0 || h == 0 {
+    if w < 2 || h < 2 || (w & 1) != 0 || (h & 1) != 0 {
         return;
     }
-    let out_len = y_len * 4;
+    let Some(y_len) = w.checked_mul(h) else {
+        return;
+    };
+    let uv_len = y_len / 2;
+    let Some(total_in) = y_len.checked_add(uv_len) else {
+        return;
+    };
+    if nv12.len() < total_in {
+        return;
+    }
+    let Some(out_len) = y_len.checked_mul(4) else {
+        return;
+    };
     if out.len() != out_len {
         out.resize(out_len, 255);
     }

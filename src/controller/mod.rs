@@ -638,11 +638,11 @@ impl SteamControllerWorker {
             {
                 let now_tick = Instant::now();
                 last_haptics_tick = Some(now_tick);
+                let (cells, crit_v) = control.battery_alert_params();
                 let (roughness, bat_crit, link_crit) = telemetry_state_opt
                     .as_ref()
                     .map(|t| {
                         let st = t.lock();
-                        let (cells, crit_v) = control.battery_alert_params();
                         (
                             st.effective_terrain_roughness(),
                             st.is_battery_critical(cells, crit_v),
@@ -660,6 +660,7 @@ impl SteamControllerWorker {
                         st.brake_pct,
                     )
                 };
+                control.set_controller_armed(armed);
                 let base_rumble = haptics.compute(
                     now_tick,
                     desired_source == ControlSource::SteamController,

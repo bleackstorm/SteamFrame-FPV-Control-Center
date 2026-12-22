@@ -1,11 +1,11 @@
 use super::hidraw_ibex::OpenIbexHidraw;
 use super::types::VALVE_VENDOR_ID;
-use parking_lot::Mutex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Niveau de batterie lu depuis `/sys/class/power_supply/`, BlueZ D-Bus (`org.bluez.Battery1`)
 /// ou UPower (Steam Controller USB/Puck/BLE ou batterie interne du casque Steam Frame).
@@ -16,24 +16,42 @@ pub struct ControllerBatteryInfo {
 }
 
 const HOST_BATTERY_CACHE_TTL: Duration = Duration::from_secs(5);
+const HOST_BATTERY_NONE: u16 = u16::MAX;
 
-type HostBatteryCache = Mutex<(Option<Instant>, Option<(u8, bool)>)>;
-
-/// Lit le niveau de batterie interne du casque Steam Frame (ou PC portable) depuis `/sys/class/power_supply/`
-/// avec mise en cache légère (5 s) pour pouvoir être appelé librement depuis la boucle OSD / UI.
-pub fn read_host_battery_cached() -> Option<(u8, bool)> {
-    static CACHE: OnceLock<HostBatteryCache> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new((None, None)));
-    let mut guard = lock.lock();
-    if guard
-        .0
-        .is_some_and(|t| t.elapsed() < HOST_BATTERY_CACHE_TTL)
-    {
-        return guard.1;
+#[inline]
+fn encode_host_battery(val: Option<(u8, bool)>) -> u16 {
+    match val {
+        Some((pct, charging)) => ((charging as u16) << 8) | (pct as u16),
+        None => HOST_BATTERY_NONE,
     }
-    let fresh = read_host_battery().map(|b| (b.percent, b.charging));
-    *guard = (Some(Instant::now()), fresh);
-    fresh
+}
+
+#[inline]
+fn decode_host_battery(raw: u16) -> Option<(u8, bool)> {
+    if raw == HOST_BATTERY_NONE {
+        None
+    } else {
+        Some(((raw & 0xFF) as u8, (raw >> 8) != 0))
+    }
+}
+
+/// Lit le niveau de batterie interne du casque Steam Frame (ou PC portable) de manière
+/// strictement non bloquante pour la boucle de rendu VR / OSD.
+/// Un thread d'arrière-plan dédié rafraîchit la valeur toutes les 5 s via UPower / sysfs.
+pub fn read_host_battery_cached() -> Option<(u8, bool)> {
+    static CACHE: OnceLock<&'static AtomicU16> = OnceLock::new();
+    let slot = *CACHE.get_or_init(|| {
+        let cell: &'static AtomicU16 = Box::leak(Box::new(AtomicU16::new(HOST_BATTERY_NONE)));
+        let _ = std::thread::Builder::new()
+            .name("host-battery-poll".into())
+            .spawn(move || loop {
+                let fresh = read_host_battery().map(|b| (b.percent, b.charging));
+                cell.store(encode_host_battery(fresh), Ordering::Relaxed);
+                std::thread::sleep(HOST_BATTERY_CACHE_TTL);
+            });
+        cell
+    });
+    decode_host_battery(slot.load(Ordering::Relaxed))
 }
 
 /// Lit la batterie système interne du casque Steam Frame / Steam Deck / PC portable.

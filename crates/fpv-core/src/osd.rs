@@ -1529,7 +1529,7 @@ impl OsdOverlay {
         opacity_pct: u8,
     ) {
         let clamped = opacity_pct.min(100);
-        if clamped == 0 {
+        if clamped == 0 || w <= 0 || h <= 0 {
             return;
         }
         let alpha = ((clamped as u32 * 255) / 100) as u8;
@@ -1537,8 +1537,11 @@ impl OsdOverlay {
         let a32 = alpha as u32;
         let x0 = x.clamp(0, width as i32) as u32;
         let y0 = y.clamp(0, height as i32) as u32;
-        let x1 = (x + w).clamp(0, width as i32) as u32;
-        let y1 = (y + h).clamp(0, height as i32) as u32;
+        let x1 = x.saturating_add(w).clamp(0, width as i32) as u32;
+        let y1 = y.saturating_add(h).clamp(0, height as i32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
         for row in y0..y1 {
             let row_start = (row * width + x0) as usize * 4;
             let row_end = (row * width + x1) as usize * 4;
@@ -1607,10 +1610,16 @@ impl OsdOverlay {
         h: i32,
         tint: [u8; 3],
     ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let x0 = x.clamp(0, width as i32) as u32;
         let y0 = y.clamp(0, height as i32) as u32;
-        let x1 = (x + w).clamp(0, width as i32) as u32;
-        let y1 = (y + h).clamp(0, height as i32) as u32;
+        let x1 = x.saturating_add(w).clamp(0, width as i32) as u32;
+        let y1 = y.saturating_add(h).clamp(0, height as i32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
         for row in y0..y1 {
             let row_start = (row * width + x0) as usize * 4;
             let row_end = (row * width + x1) as usize * 4;
@@ -1644,10 +1653,16 @@ impl OsdOverlay {
         h: i32,
         color: [u8; 4],
     ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
         let x0 = x.clamp(0, width as i32) as u32;
         let y0 = y.clamp(0, height as i32) as u32;
-        let x1 = (x + w).clamp(0, width as i32) as u32;
-        let y1 = (y + h).clamp(0, height as i32) as u32;
+        let x1 = x.saturating_add(w).clamp(0, width as i32) as u32;
+        let y1 = y.saturating_add(h).clamp(0, height as i32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
         for row in y0..y1 {
             let row_start = (row * width + x0) as usize * 4;
             let row_end = (row * width + x1) as usize * 4;
@@ -1671,7 +1686,8 @@ impl OsdOverlay {
         if let Some(toast) = g29.active_toast() {
             let mut toast_buf = StackStr::<32>::new();
             let _ = write!(toast_buf, "[ {} ]", toast);
-            let tx = (width as i32 / 2) - ((toast_buf.as_str().len() as i32 * 6 * scale as i32) / 2);
+            let tx = (width as i32 / 2)
+                - ((toast_buf.as_str().chars().count() as i32 * 6 * scale as i32) / 2);
             let ty = 48 + 46 * scale as i32 / 2;
             Self::draw_text_with_bg(
                 rgba,

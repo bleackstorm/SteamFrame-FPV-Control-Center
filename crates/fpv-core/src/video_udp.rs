@@ -234,6 +234,7 @@ impl RtpDepacketizer {
                 let end_bit = (fu_header & 0x40) != 0;
                 let orig_nal_hdr = (fu_indicator & 0xE0) | (fu_header & 0x1F);
 
+                const MAX_FU_BUF_BYTES: usize = 512 * 1024;
                 if start_bit {
                     self.fu_buf.clear();
                     self.fu_buf.extend_from_slice(&ANNEX_B_START_CODE);
@@ -244,6 +245,11 @@ impl RtpDepacketizer {
                     self.fu_config = is_cfg;
                     self.fu_active = true;
                 } else if self.fu_active {
+                    if self.fu_buf.len().saturating_add(payload.len() - 2) > MAX_FU_BUF_BYTES {
+                        self.fu_active = false;
+                        self.fu_buf.clear();
+                        return;
+                    }
                     self.fu_buf.extend_from_slice(&payload[2..]);
                 }
 
@@ -322,6 +328,7 @@ impl RtpDepacketizer {
                 let orig_hdr0 = (payload[0] & 0x81) | (orig_type << 1);
                 let orig_hdr1 = payload[1];
 
+                const MAX_FU_BUF_BYTES: usize = 512 * 1024;
                 if start_bit {
                     self.fu_buf.clear();
                     self.fu_buf.extend_from_slice(&ANNEX_B_START_CODE);
@@ -333,6 +340,11 @@ impl RtpDepacketizer {
                     self.fu_config = is_cfg;
                     self.fu_active = true;
                 } else if self.fu_active {
+                    if self.fu_buf.len().saturating_add(payload.len() - 3) > MAX_FU_BUF_BYTES {
+                        self.fu_active = false;
+                        self.fu_buf.clear();
+                        return;
+                    }
                     self.fu_buf.extend_from_slice(&payload[3..]);
                 }
 

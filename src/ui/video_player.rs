@@ -152,7 +152,13 @@ impl InAppVideoPlayer {
                     if w == 0 || h == 0 {
                         return Ok(gst::FlowSuccess::Ok);
                     }
-                    let stride = vframe.plane_stride()[0] as usize;
+                    let Some(&raw_stride) = vframe.plane_stride().first() else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
+                    if raw_stride <= 0 {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                    let stride = raw_stride as usize;
                     let row_bytes = (w as usize) * 4;
                     let data = vframe.plane_data(0).unwrap_or(&[]);
 
@@ -182,9 +188,10 @@ impl InAppVideoPlayer {
                 .build(),
         );
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| anyhow!("Impossible de démarrer la lecture vidéo : {}", e))?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(anyhow!("Impossible de démarrer la lecture vidéo : {}", e));
+        }
 
         let srt_path = path.with_extension("srt");
         let srt_cues = if srt_path.is_file() {

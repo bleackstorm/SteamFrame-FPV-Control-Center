@@ -124,6 +124,11 @@ impl UpdateManager {
         self.revision.load(Ordering::Acquire)
     }
 
+    /// Retourne uniquement le statut courant sous verrou (aucun syscall fichier — sûr pour la boucle VR).
+    pub fn status_clone(&self) -> UpdateStatus {
+        self.state.lock().clone()
+    }
+
     pub fn snapshot(&self) -> UpdateSnapshot {
         let status = self.state.lock().clone();
         let current_exe = current_exe_path().ok();
@@ -425,18 +430,50 @@ fn resolve_github_token() -> Option<String> {
     github_token_file_path().and_then(|p| read_token_from_file(&p))
 }
 
+fn is_allowed_github_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if url.bytes().any(|b| b.is_ascii_control() || b == b' ' || b == b'"') {
+        return false;
+    }
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("");
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "api.github.com"
+            | "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "uploads.github.com"
+            | "codeload.github.com"
+    )
+}
+
+fn is_safe_asset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && Path::new(name).file_name().and_then(|s| s.to_str()) == Some(name)
+}
+
 fn curl_fetch_text(
     url: &str,
     timeout_secs: u64,
     accept_header: &str,
     token: Option<&str>,
 ) -> Result<String> {
-    if !url.starts_with("https://") {
-        bail!("URL non sécurisée refusée : {}", url);
+    if !is_allowed_github_url(url) {
+        bail!("URL non autorisée ou non HTTPS refusée : {}", url);
     }
     let mut cmd = Command::new("curl");
     cmd.args([
         "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
         "--connect-timeout",
         "8",
         "--max-time",
@@ -448,13 +485,35 @@ fn curl_fetch_text(
         "-H",
         &format!("User-Agent: SteamFrame-FPV/{}", CURRENT_VERSION),
     ]);
-    if let Some(tok) = token {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok));
-    }
-    let out = cmd
+    let stdin_cfg = if let Some(tok) = token {
+        if tok.bytes().any(|b| b.is_ascii_control() || b == b'"') {
+            bail!("Token GitHub invalide (caractères de contrôle)");
+        }
+        cmd.args(["--config", "-"]);
+        Some(format!("header = \"Authorization: Bearer {}\"\n", tok))
+    } else {
+        None
+    };
+    let mut child = cmd
         .arg(url)
-        .output()
+        .stdin(if stdin_cfg.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("Impossible de lancer `curl` (vérifiez que curl est installé)")?;
+    if let Some(cfg_line) = stdin_cfg {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(cfg_line.as_bytes());
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .context("Échec d'attente du processus `curl`")?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -532,12 +591,16 @@ fn download_file_with_progress(
     state: &Arc<Mutex<UpdateStatus>>,
     rev: &Arc<AtomicU64>,
 ) -> Result<()> {
-    if !url.starts_with("https://") {
-        bail!("URL de téléchargement non HTTPS refusée");
+    if !is_allowed_github_url(url) {
+        bail!("URL de téléchargement non autorisée ou non HTTPS refusée");
     }
     let mut cmd = Command::new("curl");
     cmd.args([
-        "-fSL",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
         "--connect-timeout",
         "10",
         "--max-time",
@@ -548,18 +611,34 @@ fn download_file_with_progress(
     if use_octet_stream {
         cmd.args(["-H", "Accept: application/octet-stream"]);
     }
-    if let Some(tok) = token {
-        cmd.args(["-H", "X-GitHub-Api-Version: 2022-11-28"]);
-        cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok));
-    }
+    let stdin_cfg = if let Some(tok) = token {
+        if tok.bytes().any(|b| b.is_ascii_control() || b == b'"') {
+            bail!("Token GitHub invalide (caractères de contrôle)");
+        }
+        cmd.args(["-H", "X-GitHub-Api-Version: 2022-11-28", "--config", "-"]);
+        Some(format!("header = \"Authorization: Bearer {}\"\n", tok))
+    } else {
+        None
+    };
     let mut child = cmd
         .arg("-o")
         .arg(dest)
         .arg(url)
+        .stdin(if stdin_cfg.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .context("Impossible de lancer `curl` pour le téléchargement")?;
+    if let Some(cfg_line) = stdin_cfg {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(cfg_line.as_bytes());
+        }
+    }
 
     let mut last_bytes = 0u64;
     loop {
@@ -630,11 +709,29 @@ fn find_extracted_binary(staging_dir: &Path) -> Option<PathBuf> {
 
 fn verify_elf_magic(path: &Path) -> Result<()> {
     let mut f = fs::File::open(path)?;
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic)
+    let mut hdr = [0u8; 20];
+    let n = f
+        .read(&mut hdr)
         .context("Binaire extrait trop petit ou corrompu")?;
-    if &magic != b"\x7fELF" {
+    if n < 4 || &hdr[..4] != b"\x7fELF" {
         bail!("Le fichier extrait n'est pas un exécutable Linux ELF valide");
+    }
+    if n >= 20 {
+        let e_machine = u16::from_le_bytes([hdr[18], hdr[19]]);
+        let expected_machine: Option<u16> = match target_arch_token() {
+            "x86_64" => Some(0x003E),
+            "arm64" => Some(0x00B7),
+            _ => None,
+        };
+        if let Some(exp) = expected_machine {
+            if e_machine != 0 && e_machine != exp {
+                bail!(
+                    "Architecture ELF incompatible (e_machine=0x{:04x}, attendu 0x{:04x})",
+                    e_machine,
+                    exp
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -653,11 +750,19 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            log::warn!(
+                "[Updater] Lien symbolique ignoré dans l'archive : {:?}",
+                entry.path()
+            );
+            continue;
+        }
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
+        if ftype.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
-        } else if src_path.is_file() {
+        } else if ftype.is_file() {
             let tmp = dst_path.with_extension("tmp");
             fs::copy(&src_path, &tmp)?;
             if let Ok(meta) = fs::metadata(&src_path) {
@@ -764,6 +869,9 @@ fn perform_download_and_install(
         _ => (info.asset_url.as_str(), false),
     };
 
+    if !is_safe_asset_filename(&info.asset_name) {
+        bail!("Nom d'archive invalide ou dangereux : {}", info.asset_name);
+    }
     let archive_path = staging_dir.join(&info.asset_name);
     download_file_with_progress(
         download_url,
@@ -805,8 +913,8 @@ fn perform_download_and_install(
             }
             log::info!("[Updater] Empreinte SHA-256 vérifiée OK ({})", &actual[..12]);
         } else {
-            log::warn!(
-                "[Updater] Aucune entrée pour {} dans SHA256SUMS.txt, vérification ELF uniquement.",
+            bail!(
+                "SHA256SUMS.txt ne contient aucune empreinte pour {} — installation annulée par sécurité",
                 info.asset_name
             );
         }

@@ -6,11 +6,53 @@ use openxr as xr;
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, IntoRawFd};
 
+/// Timeout maximal d'attente d'une fence Vulkan (2 s) afin qu'un `VK_ERROR_DEVICE_LOST`
+/// remonte proprement au lieu de bloquer le thread de rendu VR indéfiniment.
+const FENCE_WAIT_TIMEOUT_NS: u64 = 2_000_000_000;
+
+/// Guard RAII pour garantir la libération d'un buffer/mémoire DMA-BUF importé
+/// si une erreur survient avant le transfert de propriété vers `pending_dmabuf_cleanup`.
+struct DmaBufImportGuard<'a> {
+    device: &'a ash::Device,
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    armed: bool,
+}
+
+impl<'a> DmaBufImportGuard<'a> {
+    fn new(device: &'a ash::Device, buf: vk::Buffer, mem: vk::DeviceMemory) -> Self {
+        Self {
+            device,
+            buf,
+            mem,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DmaBufImportGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            unsafe {
+                self.device.free_memory(self.mem, None);
+                self.device.destroy_buffer(self.buf, None);
+            }
+        }
+    }
+}
+
 /// Un slot de staging double-bufférisé : tampon HOST_VISIBLE + command buffer + fence dédiée.
 /// La fence est créée SIGNALED et attendue au DÉBUT de la frame N+2, permettant un recouvrement CPU/GPU complet.
 pub struct StagingSlot {
     pub command_buffer: vk::CommandBuffer,
     pub fence: vk::Fence,
+    /// `true` lorsque la fence est signalée ou qu'un `queue_submit` est en cours dessus.
+    /// Passe à `false` entre `reset_fences` et `queue_submit` réussi pour éviter un deadlock si `queue_submit` échoue.
+    pub fence_waitable: bool,
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
     pub mapped_ptr: *mut u8,
@@ -49,17 +91,21 @@ impl StagingSlot {
 
         let mem_reqs = vk_device.get_buffer_memory_requirements(buffer);
         let mem_props = vk_instance.get_physical_device_memory_properties(phys_device);
-        let memory_type_index = (0..mem_props.memory_type_count)
-            .find(|&i| {
-                let suitable = (mem_reqs.memory_type_bits & (1 << i)) != 0;
-                let flags = mem_props.memory_types[i as usize].property_flags;
-                suitable
-                    && flags.contains(
-                        vk::MemoryPropertyFlags::HOST_VISIBLE
-                            | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    )
-            })
-            .ok_or_else(|| anyhow!("Aucune mémoire Vulkan HOST_VISIBLE | HOST_COHERENT trouvée"))?;
+        let Some(memory_type_index) = (0..mem_props.memory_type_count).find(|&i| {
+            let suitable = (mem_reqs.memory_type_bits & (1 << i)) != 0;
+            let flags = mem_props.memory_types[i as usize].property_flags;
+            suitable
+                && flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+        }) else {
+            vk_device.destroy_buffer(buffer, None);
+            vk_device.destroy_fence(fence, None);
+            return Err(anyhow!(
+                "Aucune mémoire Vulkan HOST_VISIBLE | HOST_COHERENT trouvée"
+            ));
+        };
 
         let mem_alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(mem_reqs.size)
@@ -93,6 +139,7 @@ impl StagingSlot {
         Ok(Self {
             command_buffer,
             fence,
+            fence_waitable: true,
             buffer,
             memory,
             mapped_ptr,
@@ -525,7 +572,10 @@ impl VulkanXrContext {
         }
 
         // 2 slots OSD/Menu (TRANSFER_SRC, dimensionnés à osd_width × osd_height)
-        let osd_staging_size = (osd_width as usize) * (osd_height as usize) * 4;
+        let osd_staging_size = (osd_width as usize)
+            .checked_mul(osd_height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| anyhow!("Débordement taille tampon staging OSD"))?;
         for _ in 0..2 {
             let slot = unsafe {
                 StagingSlot::create(
@@ -639,6 +689,15 @@ impl VulkanXrContext {
         if !self.supports_dmabuf() {
             return Err(anyhow!("Import DMA-BUF Vulkan indisponible sur ce GPU"));
         }
+        if dmabuf.width != self.width || dmabuf.height != self.height {
+            return Err(anyhow!(
+                "Dimensions DMA-BUF ({}x{}) incompatibles avec la swapchain ({}x{})",
+                dmabuf.width,
+                dmabuf.height,
+                self.width,
+                self.height
+            ));
+        }
         let dup_fd = dmabuf
             .fd
             .try_clone()
@@ -661,11 +720,15 @@ impl VulkanXrContext {
 
         let slot_idx = self.video_slot_cursor % 2;
         self.video_slot_cursor = self.video_slot_cursor.wrapping_add(1);
-        let slot = &self.video_slots[slot_idx];
+        let slot_cmd = self.video_slots[slot_idx].command_buffer;
+        let slot_fence = self.video_slots[slot_idx].fence;
+        let slot_waitable = self.video_slots[slot_idx].fence_waitable;
 
         let vk_res: Result<()> = (|| unsafe {
-            self.vk_device
-                .wait_for_fences(&[slot.fence], true, u64::MAX)?;
+            if slot_waitable {
+                self.vk_device
+                    .wait_for_fences(&[slot_fence], true, FENCE_WAIT_TIMEOUT_NS)?;
+            }
             if let Some((old_buf, old_mem)) = self.pending_dmabuf_cleanup[slot_idx].take() {
                 self.vk_device.destroy_buffer(old_buf, None);
                 self.vk_device.free_memory(old_mem, None);
@@ -723,18 +786,15 @@ impl VulkanXrContext {
                 }
             };
 
-            if let Err(e) = self.vk_device.bind_buffer_memory(ext_buf, ext_mem, 0) {
-                self.vk_device.free_memory(ext_mem, None);
-                self.vk_device.destroy_buffer(ext_buf, None);
-                return Err(e.into());
-            }
+            let mut dmabuf_guard = DmaBufImportGuard::new(&self.vk_device, ext_buf, ext_mem);
+            self.vk_device.bind_buffer_memory(ext_buf, ext_mem, 0)?;
 
             self.vk_device
-                .reset_command_buffer(slot.command_buffer, vk::CommandBufferResetFlags::empty())?;
+                .reset_command_buffer(slot_cmd, vk::CommandBufferResetFlags::empty())?;
             let begin_info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.vk_device
-                .begin_command_buffer(slot.command_buffer, &begin_info)?;
+                .begin_command_buffer(slot_cmd, &begin_info)?;
 
             if let Some(ref wp) = self.warp_pipeline {
                 wp.bind_external_buffer(&self.vk_device, slot_idx, ext_buf, dmabuf.size as u64);
@@ -753,22 +813,22 @@ impl VulkanXrContext {
                 );
                 wp.record_warp_and_copy_external(
                     &self.vk_device,
-                    slot.command_buffer,
+                    slot_cmd,
                     slot_idx,
                     target_image,
                     &push,
                 );
             }
 
-            self.vk_device.end_command_buffer(slot.command_buffer)?;
-            self.vk_device.reset_fences(&[slot.fence])?;
-            let cmd_buffers = [slot.command_buffer];
+            self.vk_device.end_command_buffer(slot_cmd)?;
+            self.video_slots[slot_idx].fence_waitable = false;
+            self.vk_device.reset_fences(&[slot_fence])?;
+            let cmd_buffers = [slot_cmd];
             let submit_info = [vk::SubmitInfo::default().command_buffers(&cmd_buffers)];
-            if let Err(e) = self.vk_device.queue_submit(self.queue, &submit_info, slot.fence) {
-                self.vk_device.free_memory(ext_mem, None);
-                self.vk_device.destroy_buffer(ext_buf, None);
-                return Err(e.into());
-            }
+            self.vk_device
+                .queue_submit(self.queue, &submit_info, slot_fence)?;
+            self.video_slots[slot_idx].fence_waitable = true;
+            dmabuf_guard.disarm();
             self.pending_dmabuf_cleanup[slot_idx] = Some((ext_buf, ext_mem));
             Ok(())
         })();
@@ -813,7 +873,12 @@ impl VulkanXrContext {
 
         let slot_idx = self.video_slot_cursor % 2;
         self.video_slot_cursor = self.video_slot_cursor.wrapping_add(1);
-        let slot = &self.video_slots[slot_idx];
+        let slot_cmd = self.video_slots[slot_idx].command_buffer;
+        let slot_fence = self.video_slots[slot_idx].fence;
+        let slot_buffer = self.video_slots[slot_idx].buffer;
+        let slot_mapped_ptr = self.video_slots[slot_idx].mapped_ptr;
+        let slot_size = self.video_slots[slot_idx].size;
+        let slot_waitable = self.video_slots[slot_idx].fence_waitable;
 
         let enhance_active = enhance != GpuImageEnhanceParams::default();
         let use_compute = self.warp_pipeline.is_some()
@@ -821,14 +886,16 @@ impl VulkanXrContext {
         let expected_bytes = if is_nv12 {
             (self.width as usize * self.height as usize * 3) / 2
         } else {
-            slot.size
+            slot_size
         };
-        let copy_len = bytes.len().min(expected_bytes).min(slot.size);
+        let copy_len = bytes.len().min(expected_bytes).min(slot_size);
 
         let vk_res: Result<()> = (|| unsafe {
             // Attendre uniquement que CE slot (N-2) ait fini sur le GPU
-            self.vk_device
-                .wait_for_fences(&[slot.fence], true, u64::MAX)?;
+            if slot_waitable {
+                self.vk_device
+                    .wait_for_fences(&[slot_fence], true, FENCE_WAIT_TIMEOUT_NS)?;
+            }
             if let Some((old_buf, old_mem)) = self.pending_dmabuf_cleanup[slot_idx].take() {
                 self.vk_device.destroy_buffer(old_buf, None);
                 self.vk_device.free_memory(old_mem, None);
@@ -836,16 +903,16 @@ impl VulkanXrContext {
 
             if use_compute {
                 // Copie linéaire directe dans le staging (NV12 = 1,5 octet/px, ou RGBA) ; le shader gère YUV/BGRA/Warp
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot.mapped_ptr, copy_len);
-                if copy_len < expected_bytes.min(slot.size) {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot_mapped_ptr, copy_len);
+                if copy_len < expected_bytes.min(slot_size) {
                     std::ptr::write_bytes(
-                        slot.mapped_ptr.add(copy_len),
+                        slot_mapped_ptr.add(copy_len),
                         0,
-                        expected_bytes.min(slot.size) - copy_len,
+                        expected_bytes.min(slot_size) - copy_len,
                     );
                 }
             } else if self.swap_rb {
-                let dst = std::slice::from_raw_parts_mut(slot.mapped_ptr, slot.size);
+                let dst = std::slice::from_raw_parts_mut(slot_mapped_ptr, slot_size);
                 for (src_px, dst_px) in bytes[..copy_len]
                     .as_chunks::<4>()
                     .0
@@ -857,19 +924,22 @@ impl VulkanXrContext {
                     dst_px[2] = src_px[0];
                     dst_px[3] = src_px[3];
                 }
+                if copy_len < slot_size {
+                    std::ptr::write_bytes(slot_mapped_ptr.add(copy_len), 0, slot_size - copy_len);
+                }
             } else {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot.mapped_ptr, copy_len);
-                if copy_len < slot.size {
-                    std::ptr::write_bytes(slot.mapped_ptr.add(copy_len), 0, slot.size - copy_len);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), slot_mapped_ptr, copy_len);
+                if copy_len < slot_size {
+                    std::ptr::write_bytes(slot_mapped_ptr.add(copy_len), 0, slot_size - copy_len);
                 }
             }
 
             self.vk_device
-                .reset_command_buffer(slot.command_buffer, vk::CommandBufferResetFlags::empty())?;
+                .reset_command_buffer(slot_cmd, vk::CommandBufferResetFlags::empty())?;
             let begin_info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.vk_device
-                .begin_command_buffer(slot.command_buffer, &begin_info)?;
+                .begin_command_buffer(slot_cmd, &begin_info)?;
 
             if use_compute {
                 if let Some(ref wp) = self.warp_pipeline {
@@ -885,7 +955,7 @@ impl VulkanXrContext {
                     );
                     wp.record_warp_and_copy(
                         &self.vk_device,
-                        slot.command_buffer,
+                        slot_cmd,
                         slot_idx,
                         target_image,
                         &push,
@@ -894,20 +964,22 @@ impl VulkanXrContext {
             } else {
                 record_buffer_to_image_copy(
                     &self.vk_device,
-                    slot.command_buffer,
-                    slot.buffer,
+                    slot_cmd,
+                    slot_buffer,
                     target_image,
                     self.width,
                     self.height,
                 );
             }
 
-            self.vk_device.end_command_buffer(slot.command_buffer)?;
-            self.vk_device.reset_fences(&[slot.fence])?;
-            let cmd_buffers = [slot.command_buffer];
+            self.vk_device.end_command_buffer(slot_cmd)?;
+            self.video_slots[slot_idx].fence_waitable = false;
+            self.vk_device.reset_fences(&[slot_fence])?;
+            let cmd_buffers = [slot_cmd];
             let submit_info = [vk::SubmitInfo::default().command_buffers(&cmd_buffers)];
             self.vk_device
-                .queue_submit(self.queue, &submit_info, slot.fence)?;
+                .queue_submit(self.queue, &submit_info, slot_fence)?;
+            self.video_slots[slot_idx].fence_waitable = true;
             Ok(())
         })();
 
@@ -954,16 +1026,23 @@ impl VulkanXrContext {
 
         let slot_idx = self.osd_slot_cursor % 2;
         self.osd_slot_cursor = self.osd_slot_cursor.wrapping_add(1);
-        let slot = &self.osd_slots[slot_idx];
-        let copy_len = rgba_bytes.len().min(slot.size);
+        let slot_cmd = self.osd_slots[slot_idx].command_buffer;
+        let slot_fence = self.osd_slots[slot_idx].fence;
+        let slot_buffer = self.osd_slots[slot_idx].buffer;
+        let slot_mapped_ptr = self.osd_slots[slot_idx].mapped_ptr;
+        let slot_size = self.osd_slots[slot_idx].size;
+        let slot_waitable = self.osd_slots[slot_idx].fence_waitable;
+        let copy_len = rgba_bytes.len().min(slot_size);
         let swap_rb = self.swap_rb;
 
         let vk_res: Result<()> = (|| unsafe {
-            self.vk_device
-                .wait_for_fences(&[slot.fence], true, u64::MAX)?;
+            if slot_waitable {
+                self.vk_device
+                    .wait_for_fences(&[slot_fence], true, FENCE_WAIT_TIMEOUT_NS)?;
+            }
 
             if swap_rb {
-                let dst = std::slice::from_raw_parts_mut(slot.mapped_ptr, slot.size);
+                let dst = std::slice::from_raw_parts_mut(slot_mapped_ptr, slot_size);
                 for (src_px, dst_px) in rgba_bytes[..copy_len]
                     .as_chunks::<4>()
                     .0
@@ -976,34 +1055,36 @@ impl VulkanXrContext {
                     dst_px[3] = src_px[3];
                 }
             } else {
-                std::ptr::copy_nonoverlapping(rgba_bytes.as_ptr(), slot.mapped_ptr, copy_len);
+                std::ptr::copy_nonoverlapping(rgba_bytes.as_ptr(), slot_mapped_ptr, copy_len);
             }
-            if copy_len < slot.size {
-                std::ptr::write_bytes(slot.mapped_ptr.add(copy_len), 0, slot.size - copy_len);
+            if copy_len < slot_size {
+                std::ptr::write_bytes(slot_mapped_ptr.add(copy_len), 0, slot_size - copy_len);
             }
 
             self.vk_device
-                .reset_command_buffer(slot.command_buffer, vk::CommandBufferResetFlags::empty())?;
+                .reset_command_buffer(slot_cmd, vk::CommandBufferResetFlags::empty())?;
             let begin_info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.vk_device
-                .begin_command_buffer(slot.command_buffer, &begin_info)?;
+                .begin_command_buffer(slot_cmd, &begin_info)?;
 
             record_buffer_to_image_copy(
                 &self.vk_device,
-                slot.command_buffer,
-                slot.buffer,
+                slot_cmd,
+                slot_buffer,
                 target_image,
                 self.osd_width,
                 self.osd_height,
             );
 
-            self.vk_device.end_command_buffer(slot.command_buffer)?;
-            self.vk_device.reset_fences(&[slot.fence])?;
-            let cmd_buffers = [slot.command_buffer];
+            self.vk_device.end_command_buffer(slot_cmd)?;
+            self.osd_slots[slot_idx].fence_waitable = false;
+            self.vk_device.reset_fences(&[slot_fence])?;
+            let cmd_buffers = [slot_cmd];
             let submit_info = [vk::SubmitInfo::default().command_buffers(&cmd_buffers)];
             self.vk_device
-                .queue_submit(self.queue, &submit_info, slot.fence)?;
+                .queue_submit(self.queue, &submit_info, slot_fence)?;
+            self.osd_slots[slot_idx].fence_waitable = true;
             Ok(())
         })();
 
@@ -1039,16 +1120,20 @@ impl VulkanXrContext {
             }
         };
 
-        let slot = &self.osd_slots[0];
+        let slot_cmd = self.osd_slots[0].command_buffer;
+        let slot_fence = self.osd_slots[0].fence;
+        let slot_waitable = self.osd_slots[0].fence_waitable;
         let vk_res: Result<()> = (|| unsafe {
+            if slot_waitable {
+                self.vk_device
+                    .wait_for_fences(&[slot_fence], true, FENCE_WAIT_TIMEOUT_NS)?;
+            }
             self.vk_device
-                .wait_for_fences(&[slot.fence], true, u64::MAX)?;
-            self.vk_device
-                .reset_command_buffer(slot.command_buffer, vk::CommandBufferResetFlags::empty())?;
+                .reset_command_buffer(slot_cmd, vk::CommandBufferResetFlags::empty())?;
             let begin_info = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.vk_device
-                .begin_command_buffer(slot.command_buffer, &begin_info)?;
+                .begin_command_buffer(slot_cmd, &begin_info)?;
 
             let subresource_range = vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1065,7 +1150,7 @@ impl VulkanXrContext {
                 .image(target_image)
                 .subresource_range(subresource_range);
             self.vk_device.cmd_pipeline_barrier(
-                slot.command_buffer,
+                slot_cmd,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
@@ -1078,7 +1163,7 @@ impl VulkanXrContext {
                 float32: [0.0, 0.0, 0.0, 0.0],
             };
             self.vk_device.cmd_clear_color_image(
-                slot.command_buffer,
+                slot_cmd,
                 target_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &clear_color,
@@ -1093,7 +1178,7 @@ impl VulkanXrContext {
                 .image(target_image)
                 .subresource_range(subresource_range);
             self.vk_device.cmd_pipeline_barrier(
-                slot.command_buffer,
+                slot_cmd,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                 vk::DependencyFlags::empty(),
@@ -1102,14 +1187,16 @@ impl VulkanXrContext {
                 &[to_color],
             );
 
-            self.vk_device.end_command_buffer(slot.command_buffer)?;
-            self.vk_device.reset_fences(&[slot.fence])?;
-            let cmd_buffers = [slot.command_buffer];
+            self.vk_device.end_command_buffer(slot_cmd)?;
+            self.osd_slots[0].fence_waitable = false;
+            self.vk_device.reset_fences(&[slot_fence])?;
+            let cmd_buffers = [slot_cmd];
             let submit_info = [vk::SubmitInfo::default().command_buffers(&cmd_buffers)];
             self.vk_device
-                .queue_submit(self.queue, &submit_info, slot.fence)?;
+                .queue_submit(self.queue, &submit_info, slot_fence)?;
+            self.osd_slots[0].fence_waitable = true;
             self.vk_device
-                .wait_for_fences(&[slot.fence], true, u64::MAX)?;
+                .wait_for_fences(&[slot_fence], true, FENCE_WAIT_TIMEOUT_NS)?;
             Ok(())
         })();
 

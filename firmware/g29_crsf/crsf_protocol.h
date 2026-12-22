@@ -296,8 +296,8 @@ void emettreLigneCockpit(const char* ligne) {
     }
   }
   int needed = (int)strlen(toSend) + 2;
-  // SerialUART::availableForWrite() sur arduino-pico renvoie >= 1 si de la place est libre en FIFO
-  if (Serial2.availableForWrite() > 0) {
+  // Vérifier que le FIFO TX dispose de suffisamment d'octets pour éviter de bloquer la boucle CRSF 166,7 Hz
+  if (Serial2.availableForWrite() >= needed) {
     Serial2.println(toSend);
   }
   if (cockpitEchoUSB && Serial && Serial.availableForWrite() >= needed) {
@@ -395,6 +395,7 @@ void gererTimeoutRcExterne() {
   if (sourceActive == SRC_EXT && extRcActif && (millis() - dernierPaquetRC_ms > TIMEOUT_RC_EXT_MS)) {
     extRcActif = false;
     extArme = false;
+    __atomic_store_n(&extRapport, 0, __ATOMIC_RELEASE);
     extAccelPct = 0;
     extFreinPct = 0;
     extEmbrayagePct = 0;

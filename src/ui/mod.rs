@@ -111,6 +111,7 @@ pub struct SteamFrameGpuiApp {
     host_battery: Option<(u8, bool)>,
     control_switch_error: String,
     profile_feedback: String,
+    cached_profiles: Vec<crate::config::VehicleProfile>,
     ping_result_text: Arc<Mutex<String>>,
     ping_busy: Arc<AtomicBool>,
     vtx_tx_power: crate::engine::VtxTxPowerMode,
@@ -233,6 +234,7 @@ impl SteamFrameGpuiApp {
             host_battery: None,
             control_switch_error: String::new(),
             profile_feedback: String::new(),
+            cached_profiles: crate::config::VehicleProfile::list_all(),
             ping_result_text: Arc::new(Mutex::new("Non testé".to_string())),
             ping_busy: Arc::new(AtomicBool::new(false)),
             vtx_tx_power: crate::engine::VtxTxPowerMode::default(),
@@ -301,7 +303,7 @@ impl SteamFrameGpuiApp {
         let prev_dvr_recording = self.dvr_recording;
         let prev_replay_status = self.replay_status_text.clone();
         let (preview_frame_seq, new_frame_data) = {
-            let mon = self.engine_monitor.lock();
+            let mut mon = self.engine_monitor.lock();
 
             if self.usb_status != mon.usb_video_status {
                 self.usb_status = mon.usb_video_status.clone();
@@ -419,19 +421,23 @@ impl SteamFrameGpuiApp {
             self.latest_controller = mon.latest_controller.clone();
             self.host_battery = mon.host_battery;
 
-            // Récupération directe du tampon BGRA pré-converti par le worker (zéro swizzle UI)
+            // Récupération directe par déplacement du tampon BGRA (zéro swizzle et zéro clone sur thread UI)
             let frame_data = if self.active_tab == ActiveTab::Cockpit
                 && mon.preview_frame_seq != self.last_frame_seq
-                && !mon.preview_bgra.is_empty()
                 && mon.preview_width > 0
                 && mon.preview_height > 0
             {
-                Some((
-                    mon.preview_width,
-                    mon.preview_height,
-                    Arc::clone(&mon.preview_bgra),
-                    mon.preview_received_at,
-                ))
+                mon.preview_bgra
+                    .take()
+                    .filter(|b| !b.is_empty())
+                    .map(|bgra_buf| {
+                        (
+                            mon.preview_width,
+                            mon.preview_height,
+                            bgra_buf,
+                            mon.preview_received_at,
+                        )
+                    })
             } else {
                 None
             };
@@ -458,12 +464,8 @@ impl SteamFrameGpuiApp {
             }
         }
 
-        // 2. Upload RenderImage GPU direct (pixels déjà en BGRA — plus de swizzle CPU sur thread UI)
-        if let Some((w, h, bgra_arc, recv_at_opt)) = new_frame_data {
-            let bgra_buf = match Arc::try_unwrap(bgra_arc) {
-                Ok(v) => v,
-                Err(shared) => (*shared).clone(),
-            };
+        // 2. Upload RenderImage GPU direct (pixels déjà en BGRA — zéro swizzle ni clone sur thread UI)
+        if let Some((w, h, bgra_buf, recv_at_opt)) = new_frame_data {
             if let Some(img_buf) = RgbaImage::from_raw(w, h, bgra_buf) {
                 let frame = Frame::new(img_buf);
                 let new_render_image = Arc::new(RenderImage::new(smallvec![frame]));

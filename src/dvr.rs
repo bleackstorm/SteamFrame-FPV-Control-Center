@@ -435,9 +435,10 @@ impl ReplayRingBuffer {
                 .ok_or_else(|| anyhow!("Chemin Replay invalide"))?,
         );
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| anyhow!("Démarrage pipeline Replay échoué : {}", e))?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(anyhow!("Démarrage pipeline Replay échoué : {}", e));
+        }
 
         let pkt_count = snapshot.len();
         for pkt in snapshot {
@@ -497,6 +498,7 @@ pub struct DvrRecorder {
     bytes_written: Arc<AtomicU64>,
     frames_recorded: Arc<AtomicU64>,
     is_recording: Arc<AtomicBool>,
+    finalized: AtomicBool,
     srt_writer: Mutex<SrtWriterState>,
     gpx_writer: Mutex<GpxWriterState>,
 }
@@ -627,9 +629,10 @@ impl DvrRecorder {
             .ok_or_else(|| anyhow!("Chemin DVR invalide"))?;
         filesink.set_property("location", path_str);
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| anyhow!("Impossible de démarrer le pipeline DVR : {}", e))?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(anyhow!("Impossible de démarrer le pipeline DVR : {}", e));
+        }
 
         let srt_writer = Mutex::new(SrtWriterState::open_for_video(&file_path));
         let gpx_writer = Mutex::new(GpxWriterState::open_for_video(&file_path));
@@ -643,6 +646,7 @@ impl DvrRecorder {
             bytes_written: Arc::new(AtomicU64::new(0)),
             frames_recorded: Arc::new(AtomicU64::new(0)),
             is_recording: Arc::new(AtomicBool::new(true)),
+            finalized: AtomicBool::new(false),
             srt_writer,
             gpx_writer,
         }))
@@ -782,7 +786,8 @@ impl DvrRecorder {
 
     /// Arrête proprement l'enregistrement en envoyant un signal EOS pour finaliser les en-têtes + `.srt`.
     pub fn stop(&self) {
-        if !self.is_recording.swap(false, Ordering::SeqCst) {
+        self.is_recording.store(false, Ordering::SeqCst);
+        if self.finalized.swap(true, Ordering::SeqCst) {
             return;
         }
 
@@ -874,6 +879,7 @@ pub struct RecordingEntry {
     pub extension: String,
     pub kind: RecordingKind,
     pub size_bytes: u64,
+    pub companion_size_bytes: u64,
     pub modified_secs: i64,
     pub modified_display: String,
     pub srt_path: Option<PathBuf>,
@@ -891,20 +897,9 @@ impl RecordingEntry {
         }
     }
 
-    /// Taille cumulée du fichier vidéo et de ses fichiers compagnons (.srt / .gpx).
+    /// Taille cumulée du fichier vidéo et de ses fichiers compagnons (.srt / .gpx) — précalculée au scan.
     pub fn total_size_bytes(&self) -> u64 {
-        let mut total = self.size_bytes;
-        if let Some(ref srt) = self.srt_path {
-            if let Ok(m) = fs::metadata(srt) {
-                total = total.saturating_add(m.len());
-            }
-        }
-        if let Some(ref gpx) = self.gpx_path {
-            if let Ok(m) = fs::metadata(gpx) {
-                total = total.saturating_add(m.len());
-            }
-        }
-        total
+        self.size_bytes.saturating_add(self.companion_size_bytes)
     }
 }
 
@@ -986,9 +981,16 @@ pub fn scan_recordings(dir: &str, active_filename: Option<&str>) -> Result<Vec<R
         };
 
         let srt_candidate = path.with_extension("srt");
-        let srt_path = srt_candidate.is_file().then_some(srt_candidate);
+        let (srt_path, srt_size) = match fs::metadata(&srt_candidate) {
+            Ok(m) if m.is_file() => (Some(srt_candidate), m.len()),
+            _ => (None, 0),
+        };
         let gpx_candidate = path.with_extension("gpx");
-        let gpx_path = gpx_candidate.is_file().then_some(gpx_candidate);
+        let (gpx_path, gpx_size) = match fs::metadata(&gpx_candidate) {
+            Ok(m) if m.is_file() => (Some(gpx_candidate), m.len()),
+            _ => (None, 0),
+        };
+        let companion_size_bytes = srt_size.saturating_add(gpx_size);
 
         let is_active = active_filename
             .map(|act| !act.is_empty() && act == filename)
@@ -1002,6 +1004,7 @@ pub fn scan_recordings(dir: &str, active_filename: Option<&str>) -> Result<Vec<R
             extension,
             kind,
             size_bytes,
+            companion_size_bytes,
             modified_secs,
             modified_display,
             srt_path,
@@ -1170,7 +1173,10 @@ pub fn parse_srt_timestamp_ms(raw: &str) -> Option<u64> {
     let m: u64 = parts.next()?.trim().parse().ok()?;
     let s: u64 = parts.next()?.trim().parse().ok()?;
     let ms: u64 = ms_str.trim().parse().ok()?;
-    Some(h * 3_600_000 + m * 60_000 + s * 1_000 + ms)
+    let h_ms = h.checked_mul(3_600_000)?;
+    let m_ms = m.checked_mul(60_000)?;
+    let s_ms = s.checked_mul(1_000)?;
+    h_ms.checked_add(m_ms)?.checked_add(s_ms)?.checked_add(ms)
 }
 
 /// Parse un contenu `.srt` en liste de sous-titres horodatés.
@@ -1343,7 +1349,13 @@ impl VrDvrPlayer {
                     if w != target_w || h != target_h {
                         return Ok(gst::FlowSuccess::Ok);
                     }
-                    let stride = vframe.plane_stride()[0] as usize;
+                    let Some(&raw_stride) = vframe.plane_stride().first() else {
+                        return Ok(gst::FlowSuccess::Ok);
+                    };
+                    if raw_stride <= 0 {
+                        return Ok(gst::FlowSuccess::Ok);
+                    }
+                    let stride = raw_stride as usize;
                     let row_bytes = (w as usize) * 4;
                     let data = vframe.plane_data(0).unwrap_or(&[]);
 
@@ -1367,9 +1379,10 @@ impl VrDvrPlayer {
                 .build(),
         );
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| anyhow!("Impossible de démarrer la lecture VR : {}", e))?;
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(anyhow!("Impossible de démarrer la lecture VR : {}", e));
+        }
 
         let srt_path = path.with_extension("srt");
         let srt_cues = if srt_path.is_file() {

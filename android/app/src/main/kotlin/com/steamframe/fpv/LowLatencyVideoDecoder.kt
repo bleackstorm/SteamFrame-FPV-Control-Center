@@ -46,6 +46,7 @@ class LowLatencyVideoDecoder(private val context: Context) {
     private var muxerTrackIndex = -1
     private var muxerStarted = false
     private var dvrStartPtsUs = -1L
+    private var dvrStartMonoNs = -1L
     private var dvrFile: File? = null
     private var srtWriter: BufferedWriter? = null
     private var srtSeq = 0
@@ -58,10 +59,14 @@ class LowLatencyVideoDecoder(private val context: Context) {
         synchronized(lock) {
             releaseCodecLocked()
             surface = newSurface
-            mimeType = if (codecName.equals("h265", ignoreCase = true) || codecName.equals("hevc", ignoreCase = true)) {
+            val newMime = if (codecName.equals("h265", ignoreCase = true) || codecName.equals("hevc", ignoreCase = true)) {
                 MediaFormat.MIMETYPE_VIDEO_HEVC
             } else {
                 MediaFormat.MIMETYPE_VIDEO_AVC
+            }
+            if (newMime != mimeType) {
+                cachedConfigNals.clear()
+                mimeType = newMime
             }
             if (newSurface != null && newSurface.isValid) {
                 initCodecLocked(newSurface)
@@ -258,8 +263,8 @@ class LowLatencyVideoDecoder(private val context: Context) {
         if (!dvrRecording.get() || caption.isBlank()) return
         synchronized(lock) {
             val w = srtWriter ?: return
-            if (dvrStartPtsUs < 0L) return
-            val elapsedMs = ((System.nanoTime() / 1000L) - dvrStartPtsUs).coerceAtLeast(0L) / 1000L
+            if (dvrStartMonoNs < 0L) return
+            val elapsedMs = ((System.nanoTime() - dvrStartMonoNs) / 1_000_000L).coerceAtLeast(0L)
             if (elapsedMs - lastSrtMs < 950L) return
             lastSrtMs = elapsedMs
             srtSeq += 1
@@ -292,11 +297,12 @@ class LowLatencyVideoDecoder(private val context: Context) {
             }
             srtWriter = null
 
-            // Publier dans la Galerie Samsung (MediaStore) si le fichier est non vide
-            dvrFile?.let { f ->
-                if (f.exists() && f.length() > 4096) {
-                    exportToGallery(f)
-                }
+            // Publier dans la Galerie Samsung (MediaStore) en arrière-plan (sans bloquer le thread UI)
+            val fileToExport = dvrFile
+            dvrStartPtsUs = -1L
+            dvrStartMonoNs = -1L
+            if (fileToExport != null && fileToExport.exists() && fileToExport.length() > 4096) {
+                Thread({ exportToGallery(fileToExport) }, "fpv-gallery-export").start()
             }
             return savedPath
         }
@@ -319,6 +325,7 @@ class LowLatencyVideoDecoder(private val context: Context) {
                 mx.start()
                 muxerStarted = true
                 dvrStartPtsUs = ptsUs
+                dvrStartMonoNs = System.nanoTime()
             } catch (e: Exception) {
                 Log.w(TAG, "Init MediaMuxer track échouée : ${e.message}")
                 return

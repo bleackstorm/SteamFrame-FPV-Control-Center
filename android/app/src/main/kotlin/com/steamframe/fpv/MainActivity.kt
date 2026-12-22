@@ -22,12 +22,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
     private lateinit var decoder: LowLatencyVideoDecoder
     private lateinit var connectivityManager: ConnectivityManager
     private var ethCallback: ConnectivityManager.NetworkCallback? = null
     private val nativeLock = Any()
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private var nativeHandle: Long = 0L
     @Volatile
     private var isDestroyedFlag: Boolean = false
@@ -138,18 +140,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun restartNativeEngine() {
-        synchronized(nativeLock) {
-            if (isDestroyedFlag) return
-            stopNativeEngineLocked()
-            nativeHandle = NativeFpvEngine.nativeStart(
-                callback = nativeCallback,
-                videoPort = videoPort,
-                codec = codecName,
-                transport = transportName,
-                g29Port = g29Port,
-                telemetryPort = telemetryPort,
-            )
-            syncNativeFlagsLocked()
+        ioExecutor.execute {
+            synchronized(nativeLock) {
+                if (isDestroyedFlag) return@execute
+                stopNativeEngineLocked()
+                nativeHandle = NativeFpvEngine.nativeStart(
+                    callback = nativeCallback,
+                    videoPort = videoPort,
+                    codec = codecName,
+                    transport = transportName,
+                    g29Port = g29Port,
+                    telemetryPort = telemetryPort,
+                )
+                syncNativeFlagsLocked()
+            }
         }
     }
 
@@ -192,16 +196,18 @@ class MainActivity : ComponentActivity() {
 
     private fun runPingRadxa() {
         pingStatus = "Ping..."
-        Thread {
+        ioExecutor.execute {
+            if (isDestroyedFlag) return@execute
             val rtt = NativeFpvEngine.nativePingRadxa(radxaIp, g29Port)
             runOnUiThread {
+                if (isDestroyedFlag) return@runOnUiThread
                 pingStatus = if (rtt >= 0f) {
                     String.format(Locale.US, "Radxa %.1f ms", rtt)
                 } else {
                     "Radxa hors ligne"
                 }
             }
-        }.start()
+        }
     }
 
     private fun bindEthernetNetwork() {
@@ -249,6 +255,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         connectivityManager.bindProcessToNetwork(null)
+        ioExecutor.shutdownNow()
         stopNativeEngine()
         decoder.release()
         super.onDestroy()

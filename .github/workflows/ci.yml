@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -41,10 +44,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run cargo clippy (strict)
-        run: cargo clippy --workspace --no-deps --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --no-deps --all-targets -- -D warnings
 
       - name: Run cargo test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   scripts-and-python:
     name: Shell & Python Validation
@@ -121,7 +124,7 @@ jobs:
       - name: Build Rust native library (arm64-v8a)
         run: |
           mkdir -p android/app/src/main/jniLibs
-          cargo ndk -t arm64-v8a --platform 31 -o android/app/src/main/jniLibs build -p fpv-android-ffi --release
+          cargo ndk -t arm64-v8a --platform 31 -o android/app/src/main/jniLibs build -p fpv-android-ffi --release --locked
 
       - name: Build Android APK (debug, ready to install)
         working-directory: android
