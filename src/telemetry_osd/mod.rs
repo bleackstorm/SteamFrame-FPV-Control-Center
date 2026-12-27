@@ -46,6 +46,7 @@ mod tests {
             vr_osd_scale_pct: 78,
             osd_bg_opacity_pct: 40,
             test_pattern_on: false,
+            live_video_test_on: false,
             lens_k1: -0.14,
             camera_fov_deg: 140.0,
             dvr_recording: false,

@@ -618,6 +618,85 @@ impl EngineControlHandle {
         next
     }
 
+    pub fn is_live_video_test_enabled(&self) -> bool {
+        self.shared.live_video_test_enabled.load(Ordering::Acquire)
+    }
+
+    pub fn set_live_video_test_enabled(&self, enabled: bool) -> Result<bool, String> {
+        if !enabled {
+            self.shared
+                .live_video_test_enabled
+                .store(false, Ordering::Release);
+            *self.shared.live_test_stream.lock() = None;
+            return Ok(false);
+        }
+
+        let (usb_video_mode, bind_ip, port, codec, transport, width, height) = self
+            .shared
+            .persisted_cfg
+            .lock()
+            .as_ref()
+            .map(|c| {
+                (
+                    c.usb_video_mode.clone(),
+                    c.usb_bind_ip.clone(),
+                    c.video_udp_port,
+                    c.codec.clone(),
+                    c.stream_transport.clone(),
+                    c.video_width,
+                    c.video_height,
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    "rndis".to_string(),
+                    "0.0.0.0".to_string(),
+                    5600,
+                    "h265".to_string(),
+                    "rtp".to_string(),
+                    1280,
+                    720,
+                )
+            });
+
+        if usb_video_mode.eq_ignore_ascii_case("uvc") {
+            let msg = "Mode UVC actif : passez en mode RNDIS/UDP pour le test vidéo live".to_string();
+            log::warn!("[Test Vidéo Live] {}", msg);
+            return Err(msg);
+        }
+
+        // Désactiver la mire statique si elle était active afin d'afficher directement le flux décodé.
+        if self.is_test_pattern_enabled() {
+            self.set_test_pattern_enabled(false);
+        }
+
+        let stream = crate::video_usb::LiveTestStream::start(
+            &bind_ip,
+            port,
+            &codec,
+            &transport,
+            width,
+            height,
+        )
+        .map_err(|e| {
+            let msg = format!("{:#}", e);
+            log::error!("[Test Vidéo Live] Échec de démarrage : {}", msg);
+            msg
+        })?;
+
+        log::info!("[Test Vidéo Live] Actif ({})", stream.summary());
+        *self.shared.live_test_stream.lock() = Some(stream);
+        self.shared
+            .live_video_test_enabled
+            .store(true, Ordering::Release);
+        Ok(true)
+    }
+
+    pub fn toggle_live_video_test(&self) -> Result<bool, String> {
+        let next = !self.is_live_video_test_enabled();
+        self.set_live_video_test_enabled(next)
+    }
+
     fn current_dvr_dir_and_active(&self) -> (String, Option<String>) {
         let dir = self.shared.dvr_config.lock().dir.clone();
         let active = if self.shared.dvr_recording_flag.load(Ordering::Relaxed) {
@@ -1280,7 +1359,7 @@ impl EngineControlHandle {
                     }
                 }
             }
-            // --- ONGLET SYSTEME & CALIBRATION (3 entrées) ---
+            // --- ONGLET SYSTEME & CALIBRATION (4 entrées) ---
             (VrMenuPage::System, 0) => {
                 let next = self.toggle_test_pattern();
                 self.shared.vr_menu_state.lock().set_feedback(
@@ -1288,7 +1367,27 @@ impl EngineControlHandle {
                     false,
                 );
             }
-            (VrMenuPage::System, 1) => {
+            (VrMenuPage::System, 1) => match self.toggle_live_video_test() {
+                Ok(true) => {
+                    self.shared
+                        .vr_menu_state
+                        .lock()
+                        .set_feedback("TEST LIVE : ON", false);
+                }
+                Ok(false) => {
+                    self.shared
+                        .vr_menu_state
+                        .lock()
+                        .set_feedback("TEST LIVE : OFF", false);
+                }
+                Err(_) => {
+                    self.shared
+                        .vr_menu_state
+                        .lock()
+                        .set_feedback("ECHEC TEST LIVE!", true);
+                }
+            },
+            (VrMenuPage::System, 2) => {
                 if !is_activate {
                     return;
                 }
@@ -1439,6 +1538,7 @@ impl EngineControlHandle {
             vr_osd_scale_pct: (opt.vr_osd_scale.clamp(0.55, 1.0) * 100.0).round() as u8,
             osd_bg_opacity_pct: opt.osd_bg_opacity_pct.min(100),
             test_pattern_on: self.is_test_pattern_enabled(),
+            live_video_test_on: self.is_live_video_test_enabled(),
             lens_k1: opt.lens_k1,
             camera_fov_deg: opt.camera_fov_deg,
             dvr_recording: self.shared.dvr_recording_flag.load(Ordering::Relaxed),

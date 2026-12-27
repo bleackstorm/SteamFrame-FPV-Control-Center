@@ -2,8 +2,9 @@ use super::theme::*;
 use super::video_player::{format_playback_time, InAppVideoPlayer};
 use super::SteamFrameGpuiApp;
 use crate::dvr::{
-    delete_recording, format_file_size, rename_recording, scan_recordings, sort_recordings,
-    RecordingEntry, RecordingFilter, RecordingKind, RecordingSortOrder,
+    delete_recording, format_file_size, generate_test_recording_file, rename_recording,
+    scan_recordings, sort_recordings, DvrContainer, RecordingEntry, RecordingFilter,
+    RecordingKind, RecordingSortOrder,
 };
 use gpui::{
     div, img, prelude::*, px, rgb, rgba, Context, DefiniteLength, IntoElement, KeyDownEvent,
@@ -316,6 +317,60 @@ impl SteamFrameGpuiApp {
                                         cx.notify();
                                     }))
                                     .child("📂 Ouvrir dossier"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn_rec_create_test_video")
+                                    .px_3()
+                                    .py_1()
+                                    .bg(if self.test_video_gen_pending.is_some() {
+                                        rgb(0x132738)
+                                    } else {
+                                        rgb(COLOR_SURFACE_ELEVATED)
+                                    })
+                                    .border_1()
+                                    .border_color(if self.test_video_gen_pending.is_some() {
+                                        rgb(COLOR_CYAN)
+                                    } else {
+                                        rgb(COLOR_GREEN)
+                                    })
+                                    .rounded_md()
+                                    .text_xs()
+                                    .text_color(if self.test_video_gen_pending.is_some() {
+                                        rgb(COLOR_CYAN)
+                                    } else {
+                                        rgb(COLOR_GREEN)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.test_video_gen_pending.is_some() {
+                                            return;
+                                        }
+                                        let dir = this.cfg.dvr_dir.clone();
+                                        let container = DvrContainer::from_str(&this.cfg.dvr_format);
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        this.test_video_gen_pending = Some(rx);
+                                        this.recordings_feedback = Some((
+                                            "Création d'une vidéo de test (8s + SRT)...".to_string(),
+                                            false,
+                                        ));
+                                        std::thread::Builder::new()
+                                            .name("dvr-test-video-gen".into())
+                                            .spawn(move || {
+                                                let res = generate_test_recording_file(
+                                                    &dir, container, 8,
+                                                )
+                                                .map_err(|e| format!("{:#}", e));
+                                                let _ = tx.send(res);
+                                            })
+                                            .ok();
+                                        cx.notify();
+                                    }))
+                                    .child(if self.test_video_gen_pending.is_some() {
+                                        "⏳ Création..."
+                                    } else {
+                                        "🎬 Créer vidéo test"
+                                    }),
                             )
                             .child(
                                 div()

@@ -153,6 +153,7 @@ pub struct SteamFrameGpuiApp {
     recording_delete_confirm: Option<PathBuf>,
     recordings_feedback: Option<(String, bool)>,
     recording_focus_handle: Option<FocusHandle>,
+    test_video_gen_pending: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     // Lecteur vidéo intégré dans l'onglet Enregistrements
     in_app_player: Option<InAppVideoPlayer>,
     player_render_image: Option<Arc<RenderImage>>,
@@ -273,6 +274,7 @@ impl SteamFrameGpuiApp {
             recording_delete_confirm: None,
             recordings_feedback: None,
             recording_focus_handle: None,
+            test_video_gen_pending: None,
             in_app_player: None,
             player_render_image: None,
             player_images_to_drop: Vec::new(),
@@ -288,6 +290,39 @@ impl SteamFrameGpuiApp {
         let mut changed = false;
         self.controls
             .set_preview_active(self.active_tab == ActiveTab::Cockpit);
+
+        // Vérification de fin de génération de vidéo de test (onglet Enregistrements bureau)
+        if let Some(ref rx) = self.test_video_gen_pending {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.test_video_gen_pending = None;
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("video")
+                        .to_string();
+                    self.refresh_recordings();
+                    self.recordings_feedback =
+                        Some((format!("Vidéo de test créée : {}", name), false));
+                    changed = true;
+                }
+                Ok(Err(err)) => {
+                    self.test_video_gen_pending = None;
+                    self.recordings_feedback =
+                        Some((format!("Échec création vidéo : {}", err), true));
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.test_video_gen_pending = None;
+                    self.recordings_feedback = Some((
+                        "Création vidéo interrompue".to_string(),
+                        true,
+                    ));
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
 
         // Synchroniser les réglages éventuellement modifiés depuis le Menu VR / G29 / Steam Controller
         let cfg_rev = self.controls.config_revision();
@@ -1181,6 +1216,20 @@ impl SteamFrameGpuiApp {
                                 "🧪 Mire",
                                 self.controls.is_test_pattern_enabled(),
                                 rgb(COLOR_GREEN),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("btn_live_video_test_quick")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.controls.toggle_live_video_test();
+                                cx.notify();
+                            }))
+                            .child(self.render_toggle_pill(
+                                "📡 Test Live",
+                                self.controls.is_live_video_test_enabled(),
+                                rgb(COLOR_CYAN),
                             )),
                     )
                     .child(

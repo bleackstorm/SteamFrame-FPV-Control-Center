@@ -720,7 +720,28 @@ self.render_settings_card(
                                             }))
                                             .child("🎬 Enregistrements"),
                                     ),
-                            ),
+                            )
+                            // Simulateur de flux vidéo live (test sans voiture)
+                            .child(self.render_setting_row(
+                                "Test Vidéo Live (Loopback)",
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.render_selectable_pill(
+                                        "pill_live_video_test_dvr",
+                                        if self.controls.is_live_video_test_enabled() {
+                                            "📡 Flux Test ACTIF (Arrêter)"
+                                        } else {
+                                            "📡 Simuler Flux Live"
+                                        },
+                                        self.controls.is_live_video_test_enabled(),
+                                        cx.listener(|this, _, _, cx| {
+                                            let _ = this.controls.toggle_live_video_test();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )),
                     )
     }
 }

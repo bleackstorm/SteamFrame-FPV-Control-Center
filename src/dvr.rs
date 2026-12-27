@@ -1151,6 +1151,164 @@ pub fn rename_recording(entry: &RecordingEntry, new_stem_raw: &str) -> Result<Pa
     Ok(new_video_path)
 }
 
+/// Génère une courte vidéo DVR de test locale (avec sous-titres de télémétrie `.srt`)
+/// directement dans le répertoire DVR, sans avoir besoin de la voiture ni du Radxa.
+pub fn generate_test_recording_file(
+    dir: &str,
+    container: DvrContainer,
+    duration_secs: u32,
+) -> Result<PathBuf> {
+    gst::init().context("Impossible d'initialiser GStreamer pour la création de vidéo de test")?;
+
+    let dir_path = Path::new(dir);
+    fs::create_dir_all(dir_path)
+        .with_context(|| format!("Impossible de créer le répertoire DVR '{}'", dir))?;
+
+    let duration_secs = duration_secs.clamp(2, 30);
+    let fps = 30u32;
+    let num_buffers = duration_secs * fps;
+    let ts = Local::now().format("%Y%m%d_%H%M%S");
+    let stem = format!("fpv_test_{}", ts);
+    let mut video_path = dir_path.join(format!("{}.{}", stem, container.extension()));
+    if video_path.exists() {
+        let ms = Local::now().timestamp_subsec_millis();
+        video_path = dir_path.join(format!("{}_{:03}.{}", stem, ms, container.extension()));
+    }
+    let srt_path = video_path.with_extension("srt");
+
+    // Auto-détection d'un encodeur vidéo disponible (H.264 prioritaire pour compatibilité universelle)
+    let encoder_candidates: &[(&str, &str, &str)] = &[
+        (
+            "x264enc",
+            "x264enc tune=zerolatency speed-preset=ultrafast bitrate=3500 key-int-max=30",
+            "h264parse",
+        ),
+        (
+            "openh264enc",
+            "openh264enc bitrate=3500000 gop-size=30",
+            "h264parse",
+        ),
+        (
+            "x265enc",
+            "x265enc tune=zerolatency speed-preset=ultrafast bitrate=3500 key-int-max=30",
+            "h265parse",
+        ),
+        (
+            "vah264enc",
+            "vah264enc target-usage=7 bitrate=3500 key-int-max=30",
+            "h264parse",
+        ),
+        (
+            "vaapih264enc",
+            "vaapih264enc rate-control=cbr bitrate=3500 keyframe-period=30",
+            "h264parse",
+        ),
+    ];
+
+    let (_, encoder_desc, parser_name) = encoder_candidates
+        .iter()
+        .copied()
+        .find(|(factory, _, _)| gst::ElementFactory::find(factory).is_some())
+        .ok_or_else(|| {
+            anyhow!(
+                "Aucun encodeur vidéo GStreamer disponible (installez gst-plugins-ugly ou gst-plugins-bad)"
+            )
+        })?;
+
+    let muxer = match container {
+        DvrContainer::Mkv => "matroskamux",
+        DvrContainer::Mp4 => "mp4mux faststart=true",
+    };
+
+    let desc = format!(
+        "videotestsrc num-buffers={num_buffers} pattern=ball ! \
+         video/x-raw,format=I420,width=1280,height=720,framerate={fps}/1 ! \
+         videoconvert ! \
+         {encoder_desc} ! {parser_name} ! {muxer} ! \
+         filesink name=test_video_sink"
+    );
+
+    let elem = gst::parse::launch(&desc)
+        .with_context(|| format!("Échec de création du pipeline de génération vidéo : {}", desc))?;
+    let pipeline = elem
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("Le pipeline de génération vidéo n'est pas un gst::Pipeline"))?;
+
+    let sink = pipeline
+        .by_name("test_video_sink")
+        .context("Élément 'test_video_sink' introuvable")?;
+    let path_str = video_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Chemin de fichier non UTF-8"))?;
+    sink.set_property("location", path_str);
+
+    pipeline
+        .set_state(gst::State::Playing)
+        .context("Impossible de démarrer la génération de la vidéo de test")?;
+
+    let bus = pipeline
+        .bus()
+        .ok_or_else(|| anyhow!("Bus GStreamer introuvable"))?;
+
+    let mut generation_err: Option<String> = None;
+    for msg in bus.iter_timed(gst::ClockTime::from_seconds(30)) {
+        match msg.view() {
+            gst::MessageView::Eos(_) => break,
+            gst::MessageView::Error(err) => {
+                generation_err = Some(format!(
+                    "{} ({})",
+                    err.error(),
+                    err.debug().unwrap_or_default()
+                ));
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let _ = pipeline.set_state(gst::State::Null);
+
+    if let Some(err) = generation_err {
+        let _ = fs::remove_file(&video_path);
+        return Err(anyhow!("Erreur GStreamer pendant la génération : {}", err));
+    }
+
+    let meta = fs::metadata(&video_path)
+        .with_context(|| format!("Fichier vidéo non créé : {:?}", video_path))?;
+    if meta.len() == 0 {
+        let _ = fs::remove_file(&video_path);
+        return Err(anyhow!("La vidéo de test générée est vide"));
+    }
+
+    // Génère un fichier .srt de télémétrie simulée synchronisé pour tester aussi l'overlay SRT
+    if let Ok(mut srt_file) = File::create(&srt_path) {
+        let mut idx = 1u32;
+        let mut sec = 0u32;
+        while sec < duration_secs {
+            let next_sec = (sec + 2).min(duration_secs);
+            let bat = 16.0 - (sec as f32) * 0.05;
+            let speed = 18 + (sec * 7) % 45;
+            let gear = if speed < 25 { 1 } else if speed < 45 { 2 } else { 3 };
+            let rssi = -54i32 - (sec as i32 % 8);
+            let _ = writeln!(
+                srt_file,
+                "{}\n00:00:{:02},000 --> 00:00:{:02},000\nTEST FPV | BAT {:.2}V | RSSI {} dBm | G{} | {} km/h\n",
+                idx, sec, next_sec, bat, rssi, gear, speed
+            );
+            idx += 1;
+            sec = next_sec;
+        }
+    }
+
+    log::info!(
+        "[DVR] Vidéo de test générée : {:?} ({} o, {}s)",
+        video_path,
+        meta.len(),
+        duration_secs
+    );
+    Ok(video_path)
+}
+
 // =========================================================================
 // Sous-titres .srt & Lecteur Vidéo DVR pour le Casque VR (RGBA redimensionné)
 // =========================================================================
@@ -1682,6 +1840,27 @@ mod tests {
         assert_eq!(format_file_size(2048), "2.0 Ko");
         assert_eq!(format_file_size(5 * 1024 * 1024), "5.0 Mo");
         assert_eq!(format_file_size(2 * 1024 * 1024 * 1024), "2.00 Go");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_generate_test_recording_file_creates_mkv_and_srt() {
+        let dir = std::env::temp_dir().join(format!(
+            "steamframe_gen_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let dir_str = dir.to_string_lossy().to_string();
+
+        let video_path = generate_test_recording_file(&dir_str, DvrContainer::Mkv, 2)
+            .expect("génération vidéo de test");
+        assert!(video_path.is_file());
+        assert!(fs::metadata(&video_path).unwrap().len() > 1000);
+        let srt_path = video_path.with_extension("srt");
+        assert!(srt_path.is_file());
+        let srt_text = fs::read_to_string(&srt_path).unwrap();
+        assert!(srt_text.contains("TEST FPV"));
 
         let _ = fs::remove_dir_all(&dir);
     }

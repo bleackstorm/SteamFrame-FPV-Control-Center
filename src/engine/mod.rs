@@ -102,6 +102,8 @@ impl FpvEngineController {
             vr_passthrough_enabled: Arc::new(AtomicBool::new(false)),
             vr_passthrough_supported: Arc::new(AtomicBool::new(false)),
             test_pattern_enabled: Arc::new(AtomicBool::new(false)),
+            live_test_stream: Arc::new(Mutex::new(None)),
+            live_video_test_enabled: Arc::new(AtomicBool::new(false)),
             exit_requested_flag: Arc::new(AtomicBool::new(false)),
             relaunch_requested_flag: Arc::new(AtomicBool::new(false)),
             update_manager: UpdateManager::new(),
@@ -152,6 +154,8 @@ impl FpvEngineController {
         self.shared.stop_flag.store(true, Ordering::Release);
         self.shared.vr_playback_active.store(false, Ordering::Release);
         *self.shared.vr_playback_player.lock() = None;
+        self.shared.live_video_test_enabled.store(false, Ordering::Release);
+        *self.shared.live_test_stream.lock() = None;
         if let Some(handle) = self.worker_handle.take() {
             log::info!("[Moteur FPV] Arrêt et jonction du thread worker...");
             let _ = handle.join();

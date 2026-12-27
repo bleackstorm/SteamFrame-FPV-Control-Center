@@ -1085,6 +1085,169 @@ fn supervisor_loop(
     }
 }
 
+/// Résout l'adresse IP de destination locale pour le simulateur de flux vidéo live.
+fn resolve_live_test_host(bind_ip: &str) -> String {
+    let trimmed = bind_ip.trim();
+    if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" {
+        "127.0.0.1".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Sélectionne le meilleur encodeur GStreamer disponible pour simuler un flux vidéo live.
+fn select_test_encoder(codec: &str) -> Result<(&'static str, &'static str)> {
+    let is_h264 = codec.eq_ignore_ascii_case("h264");
+    let candidates: &[(&str, &str)] = if is_h264 {
+        &[
+            (
+                "x264enc",
+                "x264enc tune=zerolatency speed-preset=ultrafast bitrate=4000 key-int-max=30",
+            ),
+            ("openh264enc", "openh264enc bitrate=4000000 gop-size=30"),
+            ("vah264enc", "vah264enc target-usage=7 bitrate=4000 key-int-max=30"),
+            (
+                "vaapih264enc",
+                "vaapih264enc rate-control=cbr bitrate=4000 keyframe-period=30",
+            ),
+            ("v4l2h264enc", "v4l2h264enc"),
+        ]
+    } else {
+        &[
+            (
+                "x265enc",
+                "x265enc tune=zerolatency speed-preset=ultrafast bitrate=4000 key-int-max=30",
+            ),
+            ("vah265enc", "vah265enc target-usage=7 bitrate=4000 key-int-max=30"),
+            (
+                "vaapih265enc",
+                "vaapih265enc rate-control=cbr bitrate=4000 keyframe-period=30",
+            ),
+            ("v4l2h265enc", "v4l2h265enc"),
+        ]
+    };
+
+    for &(factory_name, elem_desc) in candidates {
+        if gst::ElementFactory::find(factory_name).is_some() {
+            return Ok((factory_name, elem_desc));
+        }
+    }
+
+    Err(anyhow::anyhow!(
+        "Aucun encodeur GStreamer {} disponible (installez gst-plugins-ugly ou gst-plugins-bad)",
+        if is_h264 { "H.264" } else { "H.265" }
+    ))
+}
+
+fn build_live_test_pipeline_desc(
+    codec: &str,
+    stream_transport: &str,
+    width: u32,
+    height: u32,
+    encoder_desc: &str,
+) -> String {
+    let w = width.clamp(320, 3840);
+    let h = height.clamp(240, 2160);
+    let is_h264 = codec.eq_ignore_ascii_case("h264");
+    let pay_stage = if stream_transport.eq_ignore_ascii_case("rtp") {
+        if is_h264 {
+            "h264parse config-interval=1 ! rtph264pay config-interval=1 pt=96"
+        } else {
+            "h265parse config-interval=1 ! rtph265pay config-interval=1 pt=97"
+        }
+    } else if is_h264 {
+        "h264parse config-interval=1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+    } else {
+        "h265parse config-interval=1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+    };
+    format!(
+        "videotestsrc is-live=true pattern=ball ! \
+         video/x-raw,format=I420,width={w},height={h},framerate=30/1 ! \
+         videoconvert ! \
+         {encoder_desc} ! \
+         {pay_stage} ! \
+         udpsink name=test_udp_sink sync=false async=false"
+    )
+}
+
+/// Générateur GStreamer interne d'un flux vidéo RTP/UDP local (loopback) pour tester
+/// la réception vidéo live, le décodage matériel/logiciel et l'enregistrement DVR sans la voiture.
+pub struct LiveTestStream {
+    pipeline: gst::Pipeline,
+    encoder_name: &'static str,
+    target_host: String,
+    port: u16,
+}
+
+impl LiveTestStream {
+    pub fn start(
+        bind_ip: &str,
+        port: u16,
+        codec: &str,
+        stream_transport: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        gst::init().context(
+            "Impossible d'initialiser GStreamer pour le flux vidéo de test live",
+        )?;
+
+        let (encoder_name, encoder_desc) = select_test_encoder(codec)?;
+        let target_host = resolve_live_test_host(bind_ip);
+        let desc =
+            build_live_test_pipeline_desc(codec, stream_transport, width, height, encoder_desc);
+
+        let elem = gst::parse::launch(&desc)
+            .with_context(|| format!("Échec de création du pipeline test vidéo live : {}", desc))?;
+        let pipeline = elem
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow::anyhow!("Le pipeline test vidéo live n'est pas un gst::Pipeline"))?;
+
+        let udp_sink = pipeline
+            .by_name("test_udp_sink")
+            .context("Élément 'test_udp_sink' introuvable dans le pipeline de test")?;
+        udp_sink.set_property("host", &target_host);
+        udp_sink.set_property("port", port as i32);
+
+        pipeline
+            .set_state(gst::State::Playing)
+            .context("Impossible de démarrer le pipeline de test vidéo live")?;
+
+        log::info!(
+            "[Test Vidéo Live] Flux simulé démarré ({}x{}@30 {} {} via {}) -> {}:{}",
+            width,
+            height,
+            codec.to_uppercase(),
+            stream_transport.to_uppercase(),
+            encoder_name,
+            target_host,
+            port
+        );
+
+        Ok(Self {
+            pipeline,
+            encoder_name,
+            target_host,
+            port,
+        })
+    }
+
+    pub fn summary(&self) -> String {
+        format!("{} -> {}:{}", self.encoder_name, self.target_host, self.port)
+    }
+}
+
+impl Drop for LiveTestStream {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+        log::info!(
+            "[Test Vidéo Live] Flux simulé arrêté ({}:{})",
+            self.target_host,
+            self.port
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1185,5 +1348,22 @@ mod tests {
         let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
         assert_eq!(buf[center_idx + 3], 255);
         assert!(buf[center_idx] > 200);
+    }
+
+    #[test]
+    fn test_live_test_stream_pipeline_and_host() {
+        assert_eq!(resolve_live_test_host("0.0.0.0"), "127.0.0.1");
+        assert_eq!(resolve_live_test_host(""), "127.0.0.1");
+        assert_eq!(resolve_live_test_host("192.168.1.2"), "192.168.1.2");
+
+        let d_h265 = build_live_test_pipeline_desc("h265", "rtp", 1280, 720, "x265enc");
+        assert!(d_h265.contains("videotestsrc is-live=true"));
+        assert!(d_h265.contains("width=1280,height=720"));
+        assert!(d_h265.contains("rtph265pay"));
+        assert!(d_h265.contains("udpsink name=test_udp_sink"));
+
+        let d_h264_raw = build_live_test_pipeline_desc("h264", "raw", 1920, 1080, "x264enc");
+        assert!(d_h264_raw.contains("video/x-h264,stream-format=byte-stream"));
+        assert!(!d_h264_raw.contains("rtph264pay"));
     }
 }

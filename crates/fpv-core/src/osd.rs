@@ -109,7 +109,7 @@ pub const VR_MENU_REC_SLOTS: usize = 6;
 /// Nombre maximal de lignes dans l'onglet Enregistrements VR.
 pub const VR_MENU_REC_COUNT: usize = VR_MENU_REC_HEADER_COUNT + VR_MENU_REC_SLOTS;
 /// Nombre d'entrées dans l'onglet Système & Calibration VR.
-pub const VR_MENU_SYSTEM_COUNT: usize = 3;
+pub const VR_MENU_SYSTEM_COUNT: usize = 4;
 
 /// Entrée d'enregistrement zéro-allocation (`Copy`) pour la sous-page Enregistrements VR.
 #[derive(Debug, Clone, Copy, Default)]
@@ -154,6 +154,7 @@ pub struct VrMenuRenderData {
     pub vr_osd_scale_pct: u8,
     pub osd_bg_opacity_pct: u8,
     pub test_pattern_on: bool,
+    pub live_video_test_on: bool,
     pub lens_k1: f32,
     pub camera_fov_deg: f32,
     pub dvr_recording: bool,
@@ -1274,7 +1275,7 @@ impl OsdOverlay {
                         }
                     }
                 }
-                // --- ONGLET SYSTEME & CALIBRATION (3 entrées) ---
+                // --- ONGLET SYSTEME & CALIBRATION (4 entrées) ---
                 (VrMenuPage::System, 0) => {
                     let _ = write!(label_buf, "{}MIRE DE TEST", prefix);
                     let _ = write!(
@@ -1289,6 +1290,19 @@ impl OsdOverlay {
                     }
                 }
                 (VrMenuPage::System, 1) => {
+                    let _ = write!(label_buf, "{}TEST VIDEO LIVE", prefix);
+                    let _ = write!(
+                        val_buf,
+                        "{}",
+                        if menu.live_video_test_on { "< ON >" } else { "< OFF >" }
+                    );
+                    if menu.live_video_test_on {
+                        [0, 235, 255, 255]
+                    } else {
+                        [160, 175, 195, 255]
+                    }
+                }
+                (VrMenuPage::System, 2) => {
                     let _ = write!(label_buf, "{}MISE A JOUR", prefix);
                     let _ = write!(val_buf, "{}", menu.update_label.as_str());
                     match menu.update_state_kind {

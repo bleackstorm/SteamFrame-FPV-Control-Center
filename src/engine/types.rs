@@ -8,6 +8,7 @@ use crate::g29_bridge::G29State;
 use crate::nomad_elrs::HeadPoseSample;
 use crate::telemetry_osd::TelemetryState;
 use crate::updater::UpdateManager;
+use crate::video_usb::LiveTestStream;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 use std::sync::Arc;
@@ -167,6 +168,9 @@ pub struct EngineSharedState {
     pub vr_passthrough_enabled: Arc<AtomicBool>,
     pub vr_passthrough_supported: Arc<AtomicBool>,
     pub test_pattern_enabled: Arc<AtomicBool>,
+    /// Générateur GStreamer de flux vidéo live simulé (RTP/UDP loopback)
+    pub live_test_stream: Arc<Mutex<Option<LiveTestStream>>>,
+    pub live_video_test_enabled: Arc<AtomicBool>,
     pub exit_requested_flag: Arc<AtomicBool>,
     pub relaunch_requested_flag: Arc<AtomicBool>,
     pub update_manager: UpdateManager,
