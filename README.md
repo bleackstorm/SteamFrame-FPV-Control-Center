@@ -1,4 +1,4 @@
-# SteamFrame FPV (`steamframe-fpv` v0.4.11)
+# SteamFrame FPV (`steamframe-fpv` v0.4.12)
 
 > 🇫🇷 **Français** | 🇬🇧 **[English](README.en.md)**
 
