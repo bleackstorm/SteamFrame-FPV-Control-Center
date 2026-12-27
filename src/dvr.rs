@@ -1413,9 +1413,14 @@ impl VrDvrPlayer {
             )
             .build()
             .context("Élément GStreamer 'filesrc' introuvable")?;
-        let decodebin = gst::ElementFactory::make("decodebin")
+        // Utiliser `decodebin3` en priorité (fallback `decodebin`) : sur V4L2 ARM64 (`v4l2h265dec` /
+        // `v4l2h264dec`), `decodebin` négocie `memory:DMABuf / DMA_DRM` avant liaison avec `videoconvert`,
+        // provoquant `not-negotiated` (`Internal data stream error`). `decodebin3` négocie la sortie
+        // matérielle `video/x-raw, format=NV12` compatible avec `videoconvert`.
+        let decodebin = gst::ElementFactory::make("decodebin3")
             .build()
-            .context("Élément GStreamer 'decodebin' introuvable")?;
+            .or_else(|_| gst::ElementFactory::make("decodebin").build())
+            .context("Élément GStreamer 'decodebin3'/'decodebin' introuvable")?;
         let videoconvert = gst::ElementFactory::make("videoconvert")
             .build()
             .context("Élément GStreamer 'videoconvert' introuvable")?;
@@ -1468,12 +1473,18 @@ impl VrDvrPlayer {
                 return;
             }
             let is_video = new_pad
-                .current_caps()
-                .or_else(|| Some(new_pad.query_caps(None)))
-                .and_then(|caps| caps.structure(0).map(|s| s.name().starts_with("video/")))
-                .unwrap_or(false);
+                .stream()
+                .map(|s| s.stream_type().contains(gst::StreamType::VIDEO))
+                .unwrap_or(false)
+                || new_pad
+                    .current_caps()
+                    .or_else(|| Some(new_pad.query_caps(None)))
+                    .and_then(|caps| caps.structure(0).map(|s| s.name().starts_with("video/")))
+                    .unwrap_or(false);
             if is_video {
-                let _ = new_pad.link(&sink_pad);
+                if let Err(err) = new_pad.link(&sink_pad) {
+                    log::warn!("[Lecture VR] Échec liaison pad vidéo : {:?}", err);
+                }
             }
         });
 
@@ -1609,7 +1620,11 @@ impl VrDvrPlayer {
                         let _ = self.pipeline.set_state(gst::State::Paused);
                     }
                     MessageView::Error(err) => {
-                        log::warn!("[Lecture VR] Erreur pipeline : {}", err.error());
+                        log::warn!(
+                            "[Lecture VR] Erreur pipeline : {} (détail: {:?})",
+                            err.error(),
+                            err.debug()
+                        );
                         self.paused = true;
                         let _ = self.pipeline.set_state(gst::State::Paused);
                     }
@@ -1861,6 +1876,23 @@ mod tests {
         assert!(srt_path.is_file());
         let srt_text = fs::read_to_string(&srt_path).unwrap();
         assert!(srt_text.contains("TEST FPV"));
+
+        // Vérifier également la lecture réelle dans VrDvrPlayer (décodage + RGBA 320x180)
+        let mut vr_player = VrDvrPlayer::open(&video_path, 320, 180).expect("ouverture VrDvrPlayer");
+        let mut rgba = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_frame = false;
+        while Instant::now() < deadline {
+            vr_player.poll_bus();
+            if vr_player.copy_frame_if_newer(&mut rgba, 0).is_some() {
+                assert_eq!(rgba.len(), 320 * 180 * 4);
+                got_frame = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(got_frame, "aucune trame RGBA reçue par VrDvrPlayer");
+        drop(vr_player);
 
         let _ = fs::remove_dir_all(&dir);
     }

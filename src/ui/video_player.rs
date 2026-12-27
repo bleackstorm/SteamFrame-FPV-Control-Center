@@ -34,7 +34,7 @@ struct PlayerFrameSlot {
     seq: u64,
 }
 
-/// Lecteur vidéo intégré GPUI basé sur GStreamer (`filesrc -> decodebin -> videoconvert -> BGRA appsink`).
+/// Lecteur vidéo intégré GPUI basé sur GStreamer (`filesrc -> decodebin3 -> videoconvert -> BGRA appsink`).
 pub struct InAppVideoPlayer {
     path: PathBuf,
     filename: String,
@@ -64,9 +64,14 @@ impl InAppVideoPlayer {
             .property("location", path.to_str().ok_or_else(|| anyhow!("Chemin UTF-8 invalide"))?)
             .build()
             .context("Élément GStreamer 'filesrc' introuvable")?;
-        let decodebin = gst::ElementFactory::make("decodebin")
+        // Utiliser `decodebin3` en priorité (fallback `decodebin`) : sur V4L2 ARM64 (`v4l2h265dec` /
+        // `v4l2h264dec`), `decodebin` négocie `memory:DMABuf / DMA_DRM` avant liaison avec `videoconvert`,
+        // ce qui échoue en `not-negotiated` (`Internal data stream error`). `decodebin3` négocie la sortie
+        // matérielle `video/x-raw, format=NV12` compatible avec `videoconvert`.
+        let decodebin = gst::ElementFactory::make("decodebin3")
             .build()
-            .context("Élément GStreamer 'decodebin' introuvable")?;
+            .or_else(|_| gst::ElementFactory::make("decodebin").build())
+            .context("Élément GStreamer 'decodebin3'/'decodebin' introuvable")?;
         let videoconvert = gst::ElementFactory::make("videoconvert")
             .build()
             .context("Élément GStreamer 'videoconvert' introuvable")?;
@@ -112,12 +117,18 @@ impl InAppVideoPlayer {
                 return;
             }
             let is_video = new_pad
-                .current_caps()
-                .or_else(|| Some(new_pad.query_caps(None)))
-                .and_then(|caps| caps.structure(0).map(|s| s.name().starts_with("video/")))
-                .unwrap_or(false);
+                .stream()
+                .map(|s| s.stream_type().contains(gst::StreamType::VIDEO))
+                .unwrap_or(false)
+                || new_pad
+                    .current_caps()
+                    .or_else(|| Some(new_pad.query_caps(None)))
+                    .and_then(|caps| caps.structure(0).map(|s| s.name().starts_with("video/")))
+                    .unwrap_or(false);
             if is_video {
-                let _ = new_pad.link(&sink_pad);
+                if let Err(err) = new_pad.link(&sink_pad) {
+                    log::warn!("[Lecteur DVR] Échec liaison pad vidéo : {:?}", err);
+                }
             }
         });
 
@@ -269,7 +280,7 @@ impl InAppVideoPlayer {
                     }
                     MessageView::Error(err) => {
                         let msg_str = format!("Erreur lecture : {}", err.error());
-                        log::warn!("[Lecteur DVR] {}", msg_str);
+                        log::warn!("[Lecteur DVR] {} (détail: {:?})", msg_str, err.debug());
                         self.last_error = Some(msg_str);
                         self.paused = true;
                         let _ = self.pipeline.set_state(gst::State::Paused);
@@ -378,5 +389,45 @@ mod tests {
         assert_eq!(format_playback_time(65.9), "01:05");
         assert_eq!(format_playback_time(3661.0), "1:01:01");
         assert_eq!(format_playback_time(-5.0), "00:00");
+    }
+
+    #[test]
+    fn test_in_app_player_decodes_generated_mkv() {
+        let dir = std::env::temp_dir().join(format!(
+            "steamframe_player_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let dir_str = dir.to_string_lossy().to_string();
+
+        let video_path = crate::dvr::generate_test_recording_file(
+            &dir_str,
+            crate::dvr::DvrContainer::Mkv,
+            2,
+        )
+        .expect("génération vidéo de test");
+
+        let mut player = InAppVideoPlayer::open(&video_path).expect("ouverture InAppVideoPlayer");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got_frame = false;
+        while std::time::Instant::now() < deadline {
+            player.poll_bus();
+            assert!(
+                player.last_error().is_none(),
+                "erreur lecture InAppVideoPlayer : {:?}",
+                player.last_error()
+            );
+            if let Some((w, h, bgra, seq)) = player.take_frame_if_newer(0) {
+                assert!(w > 0 && h > 0 && seq > 0);
+                assert_eq!(bgra.len(), (w as usize) * (h as usize) * 4);
+                got_frame = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(got_frame, "aucune trame BGRA reçue par InAppVideoPlayer");
+
+        drop(player);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
